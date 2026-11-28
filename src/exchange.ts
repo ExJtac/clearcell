@@ -1,0 +1,165 @@
+import ExcelJS from 'exceljs';
+import Papa from 'papaparse';
+import { DateSystem, type ICellData, type IStyleData, type IWorkbookData } from '@univerjs/core';
+import { blankWorkbook, cellText, documentFor, uid, type Document, type Result } from './model';
+
+const borders = ['none', 'thin', 'hair', 'dotted', 'dashed', 'dashDot', 'dashDotDot', 'double', 'medium', 'mediumDashed', 'mediumDashDot', 'mediumDashDotDot', 'slantDashDot', 'thick'] as const;
+const importNotice = 'Excel compatibility is partial: cells, formulas, basic styles, merges, dimensions, hidden sheets, and frozen panes are imported. Charts, pivots, macros, queries, external links, validation, conditional formats, names, and other workbook metadata are not imported. The original file is retained separately on this device.';
+export const exportNotice = 'XLSX exports include cells, formulas, basic styles, merges, dimensions, and frozen panes. Clearcell charts, validation rules, conditional formats, images, and other plugin data require the .clearcell format. Excel will recalculate formulas when opened.';
+
+function color(value: Partial<ExcelJS.Color> | undefined): string | undefined {
+  return value?.argb ? `#${value.argb.slice(-6)}` : undefined;
+}
+function argb(value: string | null | undefined | void): string | undefined {
+  if (!value) return undefined;
+  const hex = /^#([\da-f]{6})$/i.exec(value);
+  if (hex) return `FF${hex[1].toUpperCase()}`;
+  const rgb = /^rgba?\((\d+),\s*(\d+),\s*(\d+)/.exec(value);
+  return rgb ? 'FF' + rgb.slice(1, 4).map(v => Number(v).toString(16).padStart(2, '0')).join('').toUpperCase() : undefined;
+}
+function importStyle(cell: ExcelJS.Cell): IStyleData {
+  const f = cell.font; const a = cell.alignment; const style: IStyleData = {};
+  if (f) {
+    style.ff = f.name; style.fs = f.size; style.bl = f.bold ? 1 : 0; style.it = f.italic ? 1 : 0;
+    if (color(f.color)) style.cl = { rgb: color(f.color) };
+    if (f.underline) style.ul = { s: 1 };
+    if (f.strike) style.st = { s: 1 };
+  }
+  if (cell.fill?.type === 'pattern' && cell.fill.pattern === 'solid' && color(cell.fill.fgColor)) style.bg = { rgb: color(cell.fill.fgColor) };
+  if (cell.numFmt) style.n = { pattern: cell.numFmt };
+  if (a) {
+    style.ht = ({ left: 1, center: 2, right: 3, justify: 4, fill: 0, centerContinuous: 2, distributed: 6 } as const)[a.horizontal ?? 'left'];
+    style.vt = ({ top: 1, middle: 2, bottom: 3, distributed: 2, justify: 2 } as const)[a.vertical ?? 'bottom'];
+    style.tb = a.wrapText ? 3 : 1;
+    if (typeof a.textRotation === 'number') style.tr = { a: a.textRotation };
+  }
+  if (cell.border) {
+    style.bd = {};
+    for (const [target, source] of [['t','top'],['b','bottom'],['l','left'],['r','right']] as const) {
+      const edge = cell.border[source];
+      if (edge?.style) style.bd[target] = { s: Math.max(0, borders.indexOf(edge.style)), cl: { rgb: color(edge.color) ?? '#000000' } };
+    }
+  }
+  return style;
+}
+
+export async function importXlsx(bytes: ArrayBuffer, name: string): Promise<Result<Document>> {
+  try {
+    const excel = new ExcelJS.Workbook();
+    await excel.xlsx.load(bytes);
+    if (!excel.worksheets.length) return { ok: false, error: 'This workbook has no worksheets.' };
+    const book = blankWorkbook(name.replace(/\.xlsx$/i, ''));
+    book.sheetOrder = []; book.sheets = {};
+    book.dateSystem = excel.properties.date1904 ? DateSystem.Date1904 : DateSystem.Date1900;
+    const warnings = [importNotice];
+    excel.eachSheet(ws => {
+      const id = uid(); book.sheetOrder.push(id);
+      const sheet = book.sheets[id] = {
+        id, name: ws.name, rowCount: Math.max(1000, ws.rowCount + 20), columnCount: Math.max(52, ws.columnCount + 5),
+        cellData: {} as NonNullable<IWorkbookData['sheets'][string]['cellData']>,
+        rowData: {} as NonNullable<IWorkbookData['sheets'][string]['rowData']>,
+        columnData: {} as NonNullable<IWorkbookData['sheets'][string]['columnData']>,
+        mergeData: [] as NonNullable<IWorkbookData['sheets'][string]['mergeData']>,
+        hidden: ws.state === 'veryHidden' ? 2 as const : ws.state === 'hidden' ? 1 as const : 0 as const,
+        defaultColumnWidth: 110, defaultRowHeight: 25,
+        freeze: { startRow: -1, startColumn: -1, xSplit: 0, ySplit: 0 },
+      };
+      ws.eachRow({ includeEmpty: false }, (row, rn) => {
+        if (row.height || row.hidden) sheet.rowData[rn - 1] = { h: row.height ? row.height * 4 / 3 : undefined, hd: row.hidden ? 1 : 0 };
+        row.eachCell({ includeEmpty: true }, (cell, cn) => {
+          if (cell.isMerged && cell.master.address !== cell.address) return;
+          const data: ICellData = { s: importStyle(cell) };
+          const value = cell.value;
+          if (cell.formula) {
+            data.f = '=' + cell.formula;
+            const result = cell.result;
+            if (typeof result === 'string' || typeof result === 'number' || typeof result === 'boolean') data.v = result;
+          } else if (value instanceof Date) {
+            data.v = value.getTime() / 86400000 + (excel.properties.date1904 ? 24107 : 25569);
+            if (!excel.properties.date1904 && data.v < 61) data.v -= 1;
+            data.t = 2;
+          } else if (typeof value === 'object' && value !== null) {
+            if ('richText' in value) { data.v = value.richText.map(run => run.text).join(''); data.t = 1; }
+            else if ('text' in value) { data.v = value.text; data.t = 1; }
+            else if ('error' in value) { data.v = value.error; data.t = 1; }
+          } else if (value != null) {
+            data.v = value; data.t = typeof value === 'number' ? 2 : typeof value === 'boolean' ? 3 : 1;
+          }
+          (sheet.cellData[rn - 1] ??= {})[cn - 1] = data;
+        });
+      });
+      ws.columns.forEach((column, c) => { if (column.width || column.hidden) sheet.columnData[c] = { w: column.width ? column.width * 7 + 5 : undefined, hd: column.hidden ? 1 : 0 }; });
+      for (const address of ws.model.merges ?? []) {
+        const [start, end = start] = address.split(':');
+        const first = ws.getCell(start), last = ws.getCell(end);
+        sheet.mergeData.push({ startRow: Number(first.row) - 1, endRow: Number(last.row) - 1, startColumn: Number(first.col) - 1, endColumn: Number(last.col) - 1 });
+      }
+      const view = ws.views?.find(v => v.state === 'frozen');
+      if (view?.state === 'frozen') sheet.freeze = { startRow: view.ySplit || -1, startColumn: view.xSplit || -1, xSplit: view.xSplit ?? 0, ySplit: view.ySplit ?? 0 };
+    });
+    if (book.sheetOrder.every(id => book.sheets[id].hidden)) book.sheets[book.sheetOrder[0]].hidden = 0;
+    return { ok: true, value: { ...documentFor(book), warnings } };
+  } catch (error) { return { ok: false, error: `Cannot open this XLSX workbook: ${error instanceof Error ? error.message : 'invalid file'}` }; }
+}
+
+function exportStyle(style: IStyleData, target: ExcelJS.Cell) {
+  target.font = { name: style.ff ?? undefined, size: style.fs, bold: style.bl === 1, italic: style.it === 1, underline: style.ul?.s === 1, strike: style.st?.s === 1, ...(argb(style.cl?.rgb) ? { color: { argb: argb(style.cl?.rgb)! } } : {}) };
+  if (argb(style.bg?.rgb)) target.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: argb(style.bg?.rgb)! } };
+  if (style.n?.pattern) target.numFmt = style.n.pattern;
+  target.alignment = { horizontal: ({ 1: 'left', 2: 'center', 3: 'right', 4: 'justify', 6: 'distributed' } as const)[style.ht as 1] ?? undefined, vertical: ({ 1: 'top', 2: 'middle', 3: 'bottom' } as const)[style.vt as 1] ?? undefined, wrapText: style.tb === 3, textRotation: style.tr?.a };
+  if (style.bd) {
+    const border: Partial<ExcelJS.Borders> = {};
+    for (const [source, key] of [['t','top'],['b','bottom'],['l','left'],['r','right']] as const) {
+      const edge = style.bd[source];
+      if (edge?.s) border[key] = { style: borders[edge.s] as ExcelJS.BorderStyle, color: { argb: argb(edge.cl.rgb) ?? 'FF000000' } };
+    }
+    target.border = border;
+  }
+}
+
+export async function exportXlsx(book: IWorkbookData): Promise<ArrayBuffer> {
+  const excel = new ExcelJS.Workbook();
+  excel.creator = 'Clearcell'; excel.calcProperties.fullCalcOnLoad = true; excel.properties.date1904 = book.dateSystem === DateSystem.Date1904;
+  for (const id of book.sheetOrder) {
+    const source = book.sheets[id];
+    const ws = excel.addWorksheet(source.name ?? 'Sheet', { state: source.hidden === 2 ? 'veryHidden' : source.hidden ? 'hidden' : 'visible' });
+    for (const [r, row] of Object.entries(source.cellData ?? {})) for (const [c, data] of Object.entries(row as Record<string, ICellData | null>)) {
+      if (!data) continue;
+      const target = ws.getCell(Number(r) + 1, Number(c) + 1);
+      const value = cellText(data);
+      target.value = data.f ? { formula: data.f.replace(/^=/, ''), result: value === '' ? undefined : value } : value;
+      const resolve = (s: IStyleData | string | null | undefined | void) => typeof s === 'string' ? book.styles[s] ?? {} : s ?? {};
+      const style = { ...resolve(book.defaultStyle), ...resolve(source.defaultStyle), ...resolve(source.columnData?.[Number(c)]?.s), ...resolve(source.rowData?.[Number(r)]?.s), ...resolve(data.s) };
+      exportStyle(style, target);
+    }
+    for (const [r, data] of Object.entries(source.rowData ?? {})) { const row = ws.getRow(Number(r) + 1); if (data.h) row.height = data.h * 3 / 4; row.hidden = data.hd === 1; }
+    for (const [c, data] of Object.entries(source.columnData ?? {})) { const col = ws.getColumn(Number(c) + 1); if (data.w) col.width = Math.max(1, (data.w - 5) / 7); col.hidden = data.hd === 1; }
+    for (const range of source.mergeData ?? []) ws.mergeCells(range.startRow + 1, range.startColumn + 1, range.endRow + 1, range.endColumn + 1);
+    if (source.freeze?.xSplit || source.freeze?.ySplit) ws.views = [{ state: 'frozen', xSplit: source.freeze.xSplit, ySplit: source.freeze.ySplit }];
+  }
+  return await excel.xlsx.writeBuffer() as unknown as ArrayBuffer;
+}
+
+export function importCsv(text: string, name: string): Result<Document> {
+  const result = Papa.parse<string[]>(text, { skipEmptyLines: false });
+  if (result.errors.some(e => e.code !== 'UndetectableDelimiter')) return { ok: false, error: result.errors.map(e => e.message).join('; ') };
+  const book = blankWorkbook(name.replace(/\.(csv|tsv)$/i, ''));
+  const sheet = book.sheets[book.sheetOrder[0]];
+  const rows = result.data;
+  if (rows.length && rows.at(-1)?.length === 1 && rows.at(-1)?.[0] === '') rows.pop();
+  sheet.rowCount = Math.max(1000, rows.length + 20);
+  sheet.columnCount = rows.reduce((width, row) => Math.max(width, row.length), 52);
+  rows.forEach((row, r) => row.forEach((value, c) => {
+    // Preserve identifiers, leading zeroes, formula-looking text, and large integers exactly.
+    (sheet.cellData![r] ??= {})[c] = { v: value, t: 1 };
+  }));
+  return { ok: true, value: documentFor(book) };
+}
+
+export function exportCsv(book: IWorkbookData, sheetId: string): string {
+  const data = book.sheets[sheetId]?.cellData ?? {};
+  let lastRow = -1, lastCol = -1;
+  for (const [r, row] of Object.entries(data)) for (const [c, cell] of Object.entries(row as Record<string, ICellData | null>)) if (cellText(cell) !== '') { lastRow = Math.max(lastRow, +r); lastCol = Math.max(lastCol, +c); }
+  const rows = Array.from({ length: lastRow + 1 }, (_, r) => Array.from({ length: lastCol + 1 }, (_, c) => cellText(data[r]?.[c])));
+  return Papa.unparse(rows, { newline: '\r\n' });
+}

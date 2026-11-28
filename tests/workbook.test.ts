@@ -1,0 +1,95 @@
+import { describe, expect, it } from 'vitest';
+import ExcelJS from 'exceljs';
+import { DateSystem } from '@univerjs/core';
+import { blankWorkbook, demoWorkbook, documentFor, parseDocument } from '../src/model';
+import { exportCsv, exportXlsx, importCsv, importXlsx } from '../src/exchange';
+import { parseAutomation, pivot, transform } from '../src/analytics';
+
+describe('portable workbook boundary', () => {
+  it('retains styles, formulas, charts, and plugin resources in native files', () => {
+    const doc = documentFor(demoWorkbook());
+    doc.workbook.resources = [{ name: 'conditional-formatting', data: '{"rules":[1]}' }];
+    doc.charts.push({ id: 'chart1', sheetId: doc.workbook.sheetOrder[0], title: 'Revenue', type: 'bar', range: { startRow: 3, endRow: 6, startColumn: 0, endColumn: 3 } });
+    expect(parseDocument(JSON.stringify(doc))).toEqual({ ok: true, value: doc });
+  });
+  it.each(['null', '[]', '{', '{"format":"clearcell","version":2}', '{"format":"clearcell","version":1,"workbook":{}}'])('rejects malformed input: %s', text => expect(parseDocument(text).ok).toBe(false));
+  it('rejects dangling sheets and invalid cells', () => {
+    const doc = documentFor(demoWorkbook());
+    doc.workbook.sheetOrder.push('missing');
+    expect(parseDocument(JSON.stringify(doc)).ok).toBe(false);
+    doc.workbook.sheetOrder.pop();
+    doc.workbook.sheets[doc.workbook.sheetOrder[0]].cellData![0][0].v = {} as never;
+    expect(parseDocument(JSON.stringify(doc)).ok).toBe(false);
+  });
+});
+
+describe('Excel and CSV interchange', () => {
+  it('round-trips real XLSX bytes through ExcelJS and the application adapter', async () => {
+    const book = demoWorkbook();
+    const bytes = await exportXlsx(book);
+    const excel = new ExcelJS.Workbook(); await excel.xlsx.load(bytes);
+    const sheet = excel.worksheets[0];
+    expect(sheet.getCell('B5').value).toBe(28500);
+    expect(sheet.getCell('E5').formula).toBe('SUM(B5:D5)');
+    expect(sheet.getCell('A4').font.bold).toBe(true);
+    expect(sheet.getCell('B5').numFmt).toContain('$');
+    expect(sheet.getCell('B1').master.address).toBe('A1');
+    expect(sheet.views[0]).toMatchObject({ state: 'frozen', ySplit: 4 });
+    const result = await importXlsx(bytes, 'plan.xlsx');
+    expect(result.ok).toBe(true);
+    if (!result.ok) throw new Error(result.error);
+    const imported = result.value.workbook.sheets[result.value.workbook.sheetOrder[0]];
+    expect(imported.cellData![4][1].v).toBe(28500);
+    expect(imported.cellData![4][4].f).toBe('=SUM(B5:D5)');
+    expect(imported.mergeData).toEqual(book.sheets[book.sheetOrder[0]].mergeData);
+    expect(result.value.warnings.length).toBeGreaterThan(0);
+  });
+  it.each([false, true])('preserves date systems and cross-sheet shared formulas (1904=%s)', async date1904 => {
+    const excel = new ExcelJS.Workbook(); excel.properties.date1904 = date1904;
+    const a = excel.addWorksheet('Data'); const b = excel.addWorksheet('Summary');
+    a.getCell('A1').value = new Date('2024-01-01T00:00:00Z');
+    a.getCell('A1').numFmt = 'yyyy-mm-dd'; a.getCell('B1').value = 10; a.getCell('B2').value = 20;
+    b.fillFormula('A1:A2', 'Data!B1*2', [20, 40]);
+    const result = await importXlsx(await excel.xlsx.writeBuffer() as unknown as ArrayBuffer, 'dates.xlsx');
+    if (!result.ok) throw new Error(result.error);
+    expect(result.value.workbook.dateSystem).toBe(date1904 ? DateSystem.Date1904 : DateSystem.Date1900);
+    const data = result.value.workbook.sheets[result.value.workbook.sheetOrder[0]];
+    expect(data.cellData![0][0].v).toBe(date1904 ? 43830 : 45292);
+    const summary = result.value.workbook.sheets[result.value.workbook.sheetOrder[1]];
+    expect(summary.cellData![1][0].f).toBe('=Data!B2*2');
+    const roundTrip = new ExcelJS.Workbook(); await roundTrip.xlsx.load(await exportXlsx(result.value.workbook));
+    expect(roundTrip.worksheets[0].getCell('A1').value).toEqual(new Date('2024-01-01T00:00:00Z'));
+  });
+  it('fails closed on non-XLSX bytes', async () => expect((await importXlsx(new Uint8Array([1, 2, 3]).buffer, 'bad.xlsx')).ok).toBe(false));
+  it('preserves CSV quotes, newlines, identifiers, formula-like text, and Unicode', () => {
+    const text = 'ID,Note,Formula\r\n0012,"hello,\nworld",=1+2\r\n9007199254740993,"He said ""hi""",λ';
+    const result = importCsv(text, 'data.csv');
+    if (!result.ok) throw new Error(result.error);
+    expect(exportCsv(result.value.workbook, result.value.workbook.sheetOrder[0])).toBe(text);
+    expect(result.value.workbook.sheets[result.value.workbook.sheetOrder[0]].cellData![1][2]).toEqual({ v: '=1+2', t: 1 });
+  });
+  it('exports an empty sheet without fabricated data', () => { const b = blankWorkbook(); expect(exportCsv(b, b.sheetOrder[0])).toBe(''); });
+});
+
+describe('analytics and automation', () => {
+  const rows = [['Region', 'Revenue'], ['West', 10], ['East', 5], ['West', 20], ['East', null]];
+  it('groups and aggregates numeric data while ignoring empty values', () => {
+    expect(pivot(rows, 0, 1, 'sum')).toEqual([['Region', 'SUM of Revenue'], ['West', 30], ['East', 5]]);
+    expect(pivot(rows, 0, 1, 'average')[1]).toEqual(['West', 15]);
+    expect(pivot(rows, 0, 1, 'count')[2]).toEqual(['East', 1]);
+  });
+  it('does not conflate text with numbers when grouping', () => { expect(pivot([['Key','Value'], [1,2], ['1',3]], 0, 1, 'sum')).toHaveLength(3); });
+  it('transforms data without mutating the source', () => {
+    const data = [[' a ', '20'], [' a ', '20'], ['', null]];
+    expect(transform(data, 'trim')[0]).toEqual(['a', '20']);
+    expect(transform(data, 'numbers')[0]).toEqual([' a ', 20]);
+    expect(transform(data, 'deduplicate')).toHaveLength(2);
+    expect(transform(data, 'nonempty')).toHaveLength(2);
+    expect(data[0][0]).toBe(' a ');
+  });
+  it('validates all automation steps and rejects ragged data', () => {
+    expect(parseAutomation('[{"sheet":"Sheet1","range":"A1:B1","action":"set","values":[[1,2]]}]')).toHaveLength(1);
+    expect(() => parseAutomation('[{"sheet":"Sheet1","range":"A1:B2","action":"set","values":[[1,2],[3]]}]')).toThrow('rectangular');
+    expect(() => parseAutomation('[{"sheet":"Sheet1","range":"A1","action":"eval"}]')).toThrow('supported action');
+  });
+});

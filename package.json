@@ -1,0 +1,81 @@
+{
+  "name": "clearcell",
+  "version": "0.1.0",
+  "private": true,
+  "description": "A local-first spreadsheet workspace for the browser and desktop",
+  "type": "module",
+  "main": "desktop/main.cjs",
+  "scripts": {
+    "dev": "vite --host 127.0.0.1",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview --host 127.0.0.1",
+    "test": "vitest run",
+    "desktop": "electron .",
+    "package:desktop": "npm run build && electron-builder --dir",
+    "dist:desktop": "npm run build && electron-builder"
+  },
+  "build": {
+    "appId": "app.clearcell.desktop",
+    "productName": "Clearcell",
+    "files": [
+      "dist/**/*",
+      "desktop/**/*",
+      "package.json"
+    ],
+    "directories": {
+      "output": "release"
+    },
+    "mac": {
+      "target": [
+        "dmg",
+        "zip"
+      ],
+      "category": "public.app-category.productivity"
+    },
+    "win": {
+      "target": [
+        "nsis"
+      ]
+    },
+    "linux": {
+      "target": [
+        "AppImage",
+        "deb"
+      ],
+      "category": "Office"
+    }
+  },
+  "devDependencies": {
+    "@types/node": "^24.10.0",
+    "@types/papaparse": "^5.3.16",
+    "typescript": "^5.9.3",
+    "vite": "8.4.0",
+    "vitest": "^4.0.14",
+    "electron": "45.5.0",
+    "electron-builder": "^26.0.12",
+    "@univerjs/presets": "1.6.2",
+    "@univerjs/preset-sheets-core": "1.6.2",
+    "@univerjs/preset-sheets-filter": "1.6.2",
+    "@univerjs/preset-sheets-sort": "1.6.2",
+    "@univerjs/preset-sheets-data-validation": "1.6.2",
+    "@univerjs/preset-sheets-conditional-formatting": "1.6.2",
+    "@univerjs/preset-sheets-find-replace": "1.6.2",
+    "@univerjs/preset-sheets-hyper-link": "1.6.2",
+    "@univerjs/preset-sheets-drawing": "1.6.2",
+    "chart.js": "^4.5.1",
+    "exceljs": "4.4.0",
+    "idb": "^8.0.3",
+    "papaparse": "^5.5.3",
+    "react": "^19.2.0",
+    "react-dom": "^19.2.0",
+    "rxjs": "^7.8.2",
+    "@univerjs/core": "1.6.2",
+    "@univerjs/docs": "1.6.2",
+    "@univerjs/sheets": "1.6.2",
+    "@univerjs/engine-render": "1.6.2",
+    "@univerjs/engine-formula": "1.6.2",
+    "@univerjs/sheets-formula": "1.6.2",
+    "@univerjs/sheets-numfmt": "1.6.2"
+  },
+  "author": "Clearcell contributors"
+}

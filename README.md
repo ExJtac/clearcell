@@ -1,0 +1,60 @@
+# Clearcell
+
+An independent, local-first spreadsheet workspace for the browser and Electron desktop. This is an early implementation, **not a complete Microsoft Excel clone**. It is a separate project from REA, with its own dependencies, build, and tests.
+
+## Run
+
+Use Node.js from `.nvmrc`, then:
+
+```sh
+npm ci
+npm run dev
+```
+
+Open the local URL printed by Vite. For the desktop application:
+
+```sh
+npm run build
+npm run desktop
+```
+
+`npm run package:desktop` creates an unpacked application for the current host. `npm run dist:desktop` creates platform installers (macOS DMG/ZIP, Windows NSIS, Linux AppImage/DEB). Build installers on their corresponding operating systems. Release signing/notarization requires the publisher's certificates and configuration; unsigned development builds are not signed releases.
+
+## Use
+
+- Edit cells directly or use the formula bar. Formulas begin with `=`. Use the editor ribbon and context menus for formatting, rows/columns, worksheets, sorting, filtering, validation, conditional formatting, images, and hyperlinks.
+- **Workbooks** lists documents saved on this device. **New** and **Sample** preserve the previous workbook in that list.
+- **Chart** creates column, line, or pie charts from a selected table. The first row provides series names and the first column provides labels. Charts use fixed cell addresses; reopen or refresh the panel after changing data. They do not yet follow inserted/deleted source rows or columns.
+- **Summarize** groups a selected table by one field and writes a static sum, count, average, minimum, or maximum summary into a new worksheet. This is not an Excel PivotTable implementation.
+- **Transform** trims, changes text case, converts numeric text, or removes duplicate/empty rows into a new sheet. Results are values; source formulas and formatting remain in the original sheet. Numeric conversion is explicit because leading zeroes and identifiers can change.
+- **Automate** executes validated JSON steps against named sheets. `set`, `bold`, `currency`, and `percent` are supported. These actions are not VBA or Office Scripts. Steps are individually undoable; execution is not a single atomic transaction.
+- **Download** exports a native `.clearcell` workbook, a partially compatible `.xlsx`, or the current sheet's values as CSV.
+
+## Storage and file compatibility
+
+Workbook snapshots and original imported files are kept in IndexedDB, isolated by browser profile/site origin or desktop installation. There is no workbook upload, account sync, or collaboration server. Use one editing instance per workbook. Download a native backup before clearing browser data or moving devices. The local preview and hosted application have separate stores.
+
+Native files preserve the engine snapshot, including registered plugin resources, and Clearcell chart definitions. They have a versioned envelope validated before loading. Imported files receive a new identity so opening a backup does not overwrite a saved workbook. Malformed XLSX and native files are rejected.
+
+XLSX exchange preserves cell values, formulas, basic font/fill/border/alignment/number styles, merges, dimensions, worksheet visibility, date systems, and frozen panes. Shared formulas are expanded through the formula engine on export. Dates retain their 1900/1904 system. Excel is instructed to recalculate on open. Theme-dependent colors, rich-text runs, charts, images, pivots, macros, queries, external links, names, validation, conditional formats, and other metadata are not fully mapped. The original imported file is retained and downloadable through **Guide**; it is not modified or merged with exported changes. Do not use XLSX export as a lossless archival format.
+
+CSV import preserves all text, including leading zeroes, large identifiers, and formula-like strings. Use Transform to explicitly convert numeric text. CSV export contains evaluated values only; it does not include multiple sheets, formatting, or formulas. Text starting with `=` remains text in Clearcell but another spreadsheet program may interpret it as a formula when opening CSV.
+
+## Verification
+
+```sh
+npm test
+npm run build
+```
+
+Tests exercise real XLSX bytes, both date systems, shared formulas, CSV quoting/newlines, malformed native files, analytics, automation validation, and the actual Univer calculation engine. The formula regression covers representative arithmetic, aggregation, conditional, lookup, text, date, error, and dependency-recalculation behavior. It does **not** establish correctness for every Excel function or workbook.
+
+The workflow in `.github/workflows/verify.yml` is ready to run tests and package on macOS, Windows, and Linux when this project is placed in a GitHub repository. A workflow definition is not evidence that those platforms have passed.
+
+## Remaining Excel compatibility
+
+Not implemented: VBA runtime/project round-trips, Excel/COM add-ins, Power Query/M and connectors, Power Pivot/DAX/data models, full interactive pivots and slicers, full chart families, Solver/what-if tools, complete OOXML fidelity, real-time collaboration, comprehensive printing/page setup, and comprehensive accessibility/mobile support. Browser compatibility and native packages need verification on each supported operating system and browser. Full feature parity is not claimed.
+
+## Components
+
+The editor and calculation engine use Univer 1.6.2 (Apache-2.0). XLSX conversion uses ExcelJS (MIT), CSV uses Papa Parse (MIT), charts use Chart.js (MIT), persistence uses idb (ISC), and desktop packaging uses Electron (MIT). Production assets bundle their JavaScript dependencies; desktop main-process code only imports Electron and Node built-ins. Third-party notices are included in the build.
