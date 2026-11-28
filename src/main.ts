@@ -49,7 +49,7 @@ app.innerHTML = `
   </nav>
   <div id="notice" class="notice" hidden></div>
   <main class="workspace"><div id="editor" aria-label="Spreadsheet editor"></div><aside id="panel" hidden aria-label="Workbook panel"></aside></main>
-  <input type="file" id="file" accept=".clearcell,.json,.xlsx,.csv,.tsv" hidden>
+  <input type="file" id="file" accept=".clearcell,.json,.xlsx,.xlsm,.csv,.tsv" hidden>
   <dialog id="dialog"><form method="dialog"><button class="dialog-close" aria-label="Close dialog">×</button></form><div id="dialog-content"></div></dialog>
   <div id="toast" role="status" hidden></div>
 `;
@@ -196,7 +196,7 @@ $<HTMLInputElement>('#file').addEventListener('change', async event => {
   const input = event.target as HTMLInputElement; const file = input.files?.[0]; input.value = ''; if (!file) return;
   try {
     toast(`Opening ${file.name}…`);
-    const result = /\.xlsx$/i.test(file.name) ? await importXlsx(await file.arrayBuffer(), file.name) : /\.(csv|tsv)$/i.test(file.name) ? importCsv(await file.text(), file.name) : parseDocument(await file.text());
+    const result = /\.xls[xm]$/i.test(file.name) ? await importXlsx(await file.arrayBuffer(), file.name) : /\.(csv|tsv)$/i.test(file.name) ? importCsv(await file.text(), file.name) : parseDocument(await file.text());
     if (!result.ok) throw new Error(result.error);
     result.value.workbook.id = uid();
     await saveSource(result.value.workbook.id, file);
@@ -206,10 +206,46 @@ $<HTMLInputElement>('#file').addEventListener('change', async event => {
 });
 
 action('#download', () => {
-  modal('Take your work with you.', `<p>Choose a format. A Clearcell workbook preserves the editor snapshot, charts, pivot definitions, and data queries.</p><div class="format-options"><button id="save-native"><strong>Clearcell workbook</strong><span>.clearcell · complete app data</span></button><button id="save-xlsx"><strong>Excel workbook</strong><span>.xlsx · partial compatibility</span></button><button id="save-csv"><strong>CSV data</strong><span>.csv · active sheet values only</span></button></div><p class="fineprint">${exportNotice}</p>`);
-  action('#save-native', () => { download(JSON.stringify(snapshot()), filename('clearcell'), 'application/json'); dialog.close(); toast('Workbook download started.'); });
-  action('#save-xlsx', async () => { const button = $<HTMLButtonElement>('#save-xlsx'); button.disabled = true; try { download(await exportXlsx(exportSnapshot(workbook())), filename('xlsx'), 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'); dialog.close(); toast('Excel workbook download started.'); } finally { button.disabled = false; } });
-  action('#save-csv', () => { download(exportCsv(snapshot().workbook, workbook().getActiveSheet().getSheetId()), filename('csv'), 'text/csv;charset=utf-8'); dialog.close(); });
+  const vba = current.vba;
+  modal('Download workbook', `
+    <p>A Clearcell workbook retains the editor snapshot, charts, pivot definitions, data queries, and any imported VBA project.</p>
+    <div class="format-options">
+      <button id="save-native"><strong>Clearcell workbook</strong><span>.clearcell · complete app data</span></button>
+      <button id="save-xlsx"><strong>Excel workbook</strong><span>.xlsx · macro-free</span></button>
+      ${vba ? '<button id="save-xlsm"><strong>Excel macro-enabled workbook</strong><span>.xlsm · includes the imported VBA project</span></button>' : ''}
+      <button id="save-csv"><strong>CSV data</strong><span>.csv · active sheet values only</span></button>
+    </div>
+    <p class="fineprint">${exportNotice}</p>
+  `);
+  action('#save-native', () => {
+    download(JSON.stringify(snapshot()), filename('clearcell'), 'application/json');
+    dialog.close();
+    toast('Workbook download started.');
+  });
+  const saveExcel = (format: 'xlsx' | 'xlsm') => {
+    const selector = `#save-${format}`;
+    action(selector, async () => {
+      const button = $<HTMLButtonElement>(selector);
+      button.disabled = true;
+      try {
+        const name = filename(format);
+        const bytes = await exportXlsx(exportSnapshot(workbook()), format === 'xlsm' ? vba : undefined);
+        const mime = format === 'xlsm' ? 'application/vnd.ms-excel.sheet.macroEnabled.12'
+          : 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
+        download(bytes, name, mime);
+        dialog.close();
+        toast('Excel workbook download started.');
+      } finally {
+        button.disabled = false;
+      }
+    });
+  };
+  saveExcel('xlsx');
+  if (vba) saveExcel('xlsm');
+  action('#save-csv', () => {
+    download(exportCsv(snapshot().workbook, workbook().getActiveSheet().getSheetId()), filename('csv'), 'text/csv;charset=utf-8');
+    dialog.close();
+  });
 });
 action('#library', async () => {
   await flush(); const docs = await listDocuments();
@@ -543,7 +579,7 @@ action('#automate', () => {
   });
 });
 action('#help', () => {
-  modal('Room for every idea.', `<p>Clearcell is an independent spreadsheet application built on Univer. It is an early implementation, not a complete Microsoft Excel replacement.</p><div class="guide-grid"><section><h3>Make a workbook</h3><p>Double-click a cell to edit, or select it and type. Start a formula with =. Use the ribbon for formatting, filters, sorting, conditional formats, and validation. Right-click sheet tabs or row and column headers for more actions.</p></section><section><h3>Keep your work</h3><p>Changes autosave in this installation. Workbooks lists earlier files. Browser storage can be cleared, so download a .clearcell backup for durable portability.</p></section></div><h3>Compatibility</h3><p>Charts support column, line, and pie views. Pivot tables group a source selection by row and column fields, support five aggregates, and can copy results to a worksheet. Data queries run saved transformation steps and copy the current results to a new sheet. Automation supports explicit workbook actions.</p><p>Not implemented: VBA, Excel add-ins, advanced M functions and connectors, Power Pivot/DAX, external data connections, Excel PivotTable interchange and slicers, Solver, complete Excel file fidelity, collaboration, and comprehensive function parity certification.</p>${current.warnings.map(w => `<p class="compatibility-note">${escape(w)}</p>`).join('')}<p class="fineprint">${exportNotice}</p><button id="download-source" class="quiet">Download original imported file</button>`);
+  modal('Room for every idea.', `<p>Clearcell is an independent spreadsheet application built on Univer. It is an early implementation, not a complete Microsoft Excel replacement.</p><div class="guide-grid"><section><h3>Make a workbook</h3><p>Double-click a cell to edit, or select it and type. Start a formula with =. Use the ribbon for formatting, filters, sorting, conditional formats, and validation. Right-click sheet tabs or row and column headers for more actions.</p></section><section><h3>Keep your work</h3><p>Changes autosave in this installation. Workbooks lists earlier files. Browser storage can be cleared, so download a .clearcell backup for durable portability.</p></section></div><h3>Compatibility</h3><p>Charts support column, line, and pie views. Pivot tables group a source selection by row and column fields, support five aggregates, and can copy results to a worksheet. Data queries run saved transformation steps and copy the current results to a new sheet. Automation supports explicit workbook actions.</p><p>Not implemented: VBA execution, Excel add-ins, advanced M functions and connectors, Power Pivot/DAX, external data connections, Excel PivotTable interchange and slicers, Solver, complete Excel file fidelity, collaboration, and comprehensive function parity certification.</p>${current.warnings.map(w => `<p class="compatibility-note">${escape(w)}</p>`).join('')}<p class="fineprint">${exportNotice}</p><button id="download-source" class="quiet">Download original imported file</button>`);
   action('#download-source', async () => { const source = await getSource(current.workbook.id); if (!source) throw new Error('This workbook has no original imported file.'); download(source, source.name, source.type); });
 });
 window.addEventListener('beforeunload', event => { if (dirty) { event.preventDefault(); event.returnValue = ''; } });

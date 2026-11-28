@@ -1,11 +1,12 @@
 import ExcelJS from 'exceljs';
 import Papa from 'papaparse';
 import { CellValueType, DateSystem, type ICellData, type IStyleData, type IWorkbookData } from '@univerjs/core';
+import { readVbaProject, writeVbaProject, type VbaProject } from './xlsx-vba';
 import { extractDefinedNames, loadDefinedNames, writeDefinedNames } from './xlsx-names';
 import { blankWorkbook, cellText, documentFor, uid, type Document, type Result } from './model';
 
 const borders = ['none', 'thin', 'hair', 'dotted', 'dashed', 'dashDot', 'dashDotDot', 'double', 'medium', 'mediumDashed', 'mediumDashDot', 'mediumDashDotDot', 'slantDashDot', 'thick'] as const;
-const importNotice = 'Excel compatibility is partial: cells, formulas, basic styles, merges, dimensions, hidden sheets, frozen panes, and defined names are imported. Charts, pivots, macros, queries, external links, validation, conditional formats, and other workbook metadata are not imported. The original file is retained separately on this device.';
+const importNotice = 'Excel compatibility is partial: cells, formulas, basic styles, merges, dimensions, hidden sheets, frozen panes, and defined names are imported. Charts, pivots, macro controls, queries, external links, validation, conditional formats, and other workbook metadata are not imported. The original file is retained separately on this device.';
 export const exportNotice = 'XLSX exports include cells, formulas, basic styles, merges, dimensions, frozen panes, and defined names. Clearcell charts, pivot definitions, data queries, validation rules, conditional formats, images, and other plugin data require the .clearcell format. Excel will recalculate formulas when opened.';
 
 function color(value: Partial<ExcelJS.Color> | undefined): string | undefined {
@@ -75,7 +76,7 @@ export async function importXlsx(bytes: ArrayBuffer, name: string): Promise<Resu
     const source = await extractDefinedNames(bytes);
     await excel.xlsx.load(source.bytes);
     if (!excel.worksheets.length) return { ok: false, error: 'This workbook has no worksheets.' };
-    const book = blankWorkbook(name.replace(/\.xlsx$/i, ''));
+    const book = blankWorkbook(name.replace(/\.xls[xm]$/i, ''));
     book.sheetOrder = []; book.sheets = {};
     const date1904 = Boolean(excel.properties.date1904);
     book.dateSystem = date1904 ? DateSystem.Date1904 : DateSystem.Date1900;
@@ -123,7 +124,9 @@ export async function importXlsx(bytes: ArrayBuffer, name: string): Promise<Resu
     const omittedNames = loadDefinedNames(book, source.names);
     if (omittedNames) warnings.push(`${omittedNames} defined name(s) with invalid or duplicate definitions were omitted.`);
     if (book.sheetOrder.every(id => book.sheets[id].hidden)) book.sheets[book.sheetOrder[0]].hidden = 0;
-    return { ok: true, value: { ...documentFor(book), warnings } };
+    const vba = await readVbaProject(source.zip, book);
+    if (vba) warnings.push('The embedded VBA project is preserved for XLSM export. VBA execution, workbook controls, and signature verification are outside Clearcell’s current support.');
+    return { ok: true, value: { ...documentFor(book), warnings, ...(vba ? { vba } : {}) } };
   } catch (error) { return { ok: false, error: `Cannot open this XLSX workbook: ${error instanceof Error ? error.message : 'invalid file'}` }; }
 }
 
@@ -142,7 +145,7 @@ function exportStyle(style: IStyleData, target: ExcelJS.Cell) {
   }
 }
 
-export async function exportXlsx(book: IWorkbookData): Promise<ArrayBuffer> {
+export async function exportXlsx(book: IWorkbookData, vba?: VbaProject): Promise<ArrayBuffer> {
   const excel = new ExcelJS.Workbook();
   excel.creator = 'Clearcell'; excel.calcProperties.fullCalcOnLoad = true; excel.properties.date1904 = book.dateSystem === DateSystem.Date1904;
   for (const id of book.sheetOrder) {
@@ -162,7 +165,8 @@ export async function exportXlsx(book: IWorkbookData): Promise<ArrayBuffer> {
     for (const range of source.mergeData ?? []) ws.mergeCells(range.startRow + 1, range.startColumn + 1, range.endRow + 1, range.endColumn + 1);
     if (source.freeze?.xSplit || source.freeze?.ySplit) ws.views = [{ state: 'frozen', xSplit: source.freeze.xSplit, ySplit: source.freeze.ySplit }];
   }
-  return writeDefinedNames(await excel.xlsx.writeBuffer() as unknown as ArrayBuffer, book);
+  const bytes = await writeDefinedNames(await excel.xlsx.writeBuffer() as unknown as ArrayBuffer, book);
+  return vba ? writeVbaProject(bytes, book, vba) : bytes;
 }
 
 export function importCsv(text: string, name: string): Result<Document> {

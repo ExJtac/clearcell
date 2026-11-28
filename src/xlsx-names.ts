@@ -4,7 +4,7 @@ import type { IWorkbookData } from '@univerjs/core';
 import { isReferenceStrings, type IDefinedNameMapItem } from '@univerjs/engine-formula';
 import { SCOPE_WORKBOOK_VALUE_DEFINED_NAME } from '@univerjs/sheets';
 
-const workbookPart = 'xl/workbook.xml';
+import { readPart, spreadsheetNamespaces, workbookPart, xmlText } from './xlsx-package';
 // Univer owns this snapshot resource. Its serializer and loader use a map keyed by name ID.
 export const namesResource = 'SHEET_DEFINED_NAME_PLUGIN';
 
@@ -26,10 +26,6 @@ type WorkbookXml = {
 function readWorkbookXml(xml: string): WorkbookXml {
   const result: WorkbookXml = { names: [] };
   const parser = new SaxesParser({ xmlns: true });
-  const spreadsheetNamespaces = new Set([
-    'http://schemas.openxmlformats.org/spreadsheetml/2006/main',
-    'http://purl.oclc.org/ooxml/spreadsheetml/main',
-  ]);
   const path: string[] = [];
   let namesStart: number | undefined;
   let name: ExcelName | undefined;
@@ -73,20 +69,18 @@ function readWorkbookXml(xml: string): WorkbookXml {
 
 async function openWorkbookPart(bytes: ArrayBuffer) {
   const zip = await JSZip.loadAsync(bytes);
-  const part = zip.file(workbookPart);
-  if (!part) throw new Error('The XLSX workbook part is missing.');
-  const xml = await part.async('string');
+  const xml = await readPart(zip, workbookPart);
   return { zip, xml, parsed: readWorkbookXml(xml) };
 }
 
 /** ExcelJS expands defined cell ranges and discards formula definitions. Import this part separately. */
 export async function extractDefinedNames(bytes: ArrayBuffer) {
   const { zip, xml, parsed } = await openWorkbookPart(bytes);
-  if (!parsed.namesBlock) return { bytes, names: [] };
+  if (!parsed.namesBlock) return { bytes, names: [], zip };
   const { start, end } = parsed.namesBlock;
   zip.file(workbookPart, xml.slice(0, start) + xml.slice(end));
   const workbookBytes = await zip.generateAsync({ type: 'arraybuffer', compression: 'DEFLATE' });
-  return { bytes: workbookBytes, names: parsed.names };
+  return { bytes: workbookBytes, names: parsed.names, zip };
 }
 
 export function loadDefinedNames(book: IWorkbookData, entries: ExcelName[]): number {
@@ -120,11 +114,6 @@ export function loadDefinedNames(book: IWorkbookData, entries: ExcelName[]): num
   }
   return omitted;
 }
-
-const xmlText = (value: string) => value.replace(/[&<>"'\r\n\t]/g, c => ({
-  '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&apos;',
-  '\r': '&#13;', '\n': '&#10;', '\t': '&#9;',
-})[c]!);
 
 function serializedNames(book: IWorkbookData): string {
   const resource = book.resources?.find(item => item.name === namesResource);
