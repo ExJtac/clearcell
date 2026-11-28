@@ -46,7 +46,38 @@ app.once('browser-window-created', (_event, window) => {
       if (!result.title.includes('Clearcell') || !result.canvas || result.total.f !== '=SUM(B8:D8)') {
         throw new Error(`Unexpected renderer state: ${JSON.stringify(result)}`);
       }
-      console.log(`Desktop startup, canvas, IndexedDB, and recalculation passed on ${process.platform}.`);
+      const goal = await window.webContents.executeJavaScript(`(async () => {
+        const waitFor = async (find, failure) => {
+          for (let attempt = 0; attempt < 200; attempt++) {
+            const value = find();
+            if (value) return value;
+            await new Promise(resolve => setTimeout(resolve, 50));
+          }
+          throw new Error(failure());
+        };
+        document.querySelector('#what-if').click();
+        const seek = await waitFor(() => document.querySelector('#what-if-seek'), () => 'What-if panel did not open.');
+        seek.click();
+        const formulaField = await waitFor(() => document.querySelector('#seek-formula'), () => 'Goal Seek dialog did not open.');
+        formulaField.value = 'E8';
+        document.querySelector('#seek-target').value = '144800';
+        document.querySelector('#seek-input').value = 'B5';
+        document.querySelector('#what-if-calculate').click();
+        const apply = await waitFor(
+          () => {
+            const button = document.querySelector('#what-if-apply');
+            return button && !button.hidden ? button : null;
+          },
+          () => document.querySelector('#what-if-status')?.textContent || 'Goal Seek did not produce a trial result.',
+        );
+        const preview = document.querySelector('#what-if-status').textContent;
+        apply.click();
+        await waitFor(() => document.querySelector('#toast')?.textContent === 'Goal Seek result applied.',
+          () => document.querySelector('#what-if-status')?.textContent || 'The Goal Seek result was not applied.');
+        return preview;
+      })()`, true);
+      if (goal !== 'Input 29000 gives 144800.') throw new Error(`Unexpected Goal Seek result: ${goal}`);
+      console.log(`Desktop startup, canvas, IndexedDB, recalculation, and Goal Seek worker passed on ${process.platform}.`);
       clearTimeout(timeout);
       app.exit(0);
     } catch (error) {

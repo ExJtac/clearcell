@@ -1,8 +1,9 @@
 import { parseVba, type CellRef, type Expression, type ScalarType, type Statement, type Value } from './parser';
 import { translateR1C1 } from './r1c1';
 
+import type { WorksheetWrite as MacroWrite } from '../worksheet-writes';
+
 type Cell = { row: number; column: number };
-export type MacroWrite = Cell & ({ kind: 'value'; value: Value } | { kind: 'formula'; formula: string });
 export type SheetInput = {
   rows: number;
   columns: number;
