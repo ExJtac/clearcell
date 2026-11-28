@@ -84,6 +84,14 @@ function validSheetRange(source: Record<string, unknown>, sheets: Record<string,
     && Number(range.endColumn) >= Number(range.startColumn);
 }
 
+function validPivotDestination(destination: unknown, sheets: Record<string, unknown>): boolean {
+  if (!record(destination) || !validSheetRange(destination, sheets)) return false;
+  const { range, filterRange, sheetId } = destination;
+  return filterRange === undefined || record(range) && record(filterRange)
+    && validSheetRange({ sheetId, range: filterRange }, sheets)
+    && Number(filterRange.endRow) < Number(range.startRow);
+}
+
 function validRangeSource(source: Record<string, unknown>, sheets: Record<string, unknown>): boolean {
   return typeof source.id === 'string' && source.id.length > 0 && typeof source.title === 'string'
     && validSheetRange(source, sheets);
@@ -121,7 +129,7 @@ export function parseDocument(text: string): Result<Document> {
     for (const pivot of value.pivots ?? []) {
       if (!record(pivot) || !validRangeSource(pivot, b.sheets) || !record(pivot.range)
         || !isPivotLayout(pivot, Number(pivot.range.endColumn) - Number(pivot.range.startColumn) + 1)
-        || (pivot.destination !== undefined && (!record(pivot.destination) || !validSheetRange(pivot.destination, b.sheets)))
+        || (pivot.destination !== undefined && !validPivotDestination(pivot.destination, b.sheets))
         || pivotIds.has(String(pivot.id))) throw new Error('Pivot table data is invalid.');
       pivotIds.add(String(pivot.id));
     }

@@ -2,14 +2,18 @@ import { DateSystem, type IRange, type IWorkbookData } from '@univerjs/core';
 import type JSZip from 'jszip';
 import type { Scalar } from '../analytics';
 import { uid } from '../model';
-import { isPivotLayout, pivotCategory, type Aggregate, type PivotSpec } from '../pivot';
+import { isPivotLayout, pivotCategory, type Aggregate, type PivotReportFilter, type PivotSpec } from '../pivot';
 import { readPart, scanXml, workbookPart, type XmlTag } from '../xlsx-package';
 import { cellCount, isPartTag, maxPivotCells, parseRange, relationshipId, relationships, relationType, target, workbookStructure } from './package';
 
 type Source = { sheetId: string; range: IRange; fields: Scalar[][] };
+type PivotItem = { cacheIndex: number; hidden: boolean };
+type PivotField = { items: PivotItem[]; multiple: boolean };
+type PageField = { field: number; selected?: number };
 type LayoutPart = {
   name: string; cacheId: string; ref?: string; rowTotals: boolean; columnTotals: boolean;
-  rows: number[]; columns: number[]; data: { index: number; aggregate: Aggregate }[]; items: number[][]; supported: boolean;
+  rows: number[]; columns: number[]; data: { index: number; aggregate: Aggregate }[];
+  fields: PivotField[]; pages: PageField[]; pageRows: number; pageColumns: number; supported: boolean;
 };
 const enabled = (value: string | undefined) => value === '1' || value === 'true';
 const disabled = (value: string | undefined) => value === '0' || value === 'false';
@@ -18,7 +22,7 @@ function supported(expression: unknown): asserts expression {
 }
 
 function pivotLayout(xml: string): LayoutPart {
-  const result: LayoutPart = { name: '', cacheId: '', rowTotals: true, columnTotals: true, rows: [], columns: [], data: [], items: [], supported: true };
+  const result: LayoutPart = { name: '', cacheId: '', rowTotals: true, columnTotals: true, rows: [], columns: [], data: [], fields: [], pages: [], pageRows: 0, pageColumns: 1, supported: true };
   let lastSection = '';
   scanXml(xml, entry => {
     if (!isPartTag(entry)) return;
@@ -34,15 +38,26 @@ function pivotLayout(xml: string): LayoutPart {
     }
     if (depth === 1) {
       lastSection = tag.local;
-      if (tag.local === 'location') result.ref = attr('ref');
+      if (tag.local === 'location') {
+        result.ref = attr('ref');
+        result.pageRows = Number(attr('rowPageCount') ?? 0);
+        result.pageColumns = Number(attr('colPageCount') ?? 1);
+      }
     }
     if (depth === 2 && tag.local === 'field') {
       if (lastSection === 'rowFields') result.rows.push(index('x'));
       if (lastSection === 'colFields') result.columns.push(index('x'));
     }
-    if (depth === 2 && lastSection === 'pivotFields' && tag.local === 'pivotField') result.items.push([]);
-    if (depth === 4 && lastSection === 'pivotFields' && tag.local === 'item' && enabled(attr('h'))) result.items.at(-1)?.push(index('x'));
-    if (depth === 2 && ['pageFields', 'filters', 'calculatedItems'].includes(lastSection)) result.supported = false;
+    if (depth === 2 && lastSection === 'pivotFields' && tag.local === 'pivotField') {
+      result.fields.push({ items: [], multiple: enabled(attr('multipleItemSelectionAllowed')) });
+    }
+    if (depth === 4 && lastSection === 'pivotFields' && tag.local === 'item') {
+      result.fields.at(-1)?.items.push({ cacheIndex: index('x'), hidden: enabled(attr('h')) });
+    }
+    if (depth === 2 && lastSection === 'pageFields' && tag.local === 'pageField') {
+      result.pages.push({ field: index('fld'), ...(attr('item') !== undefined ? { selected: index('item') } : {}) });
+    }
+    if (depth === 2 && ['filters', 'calculatedItems'].includes(lastSection)) result.supported = false;
     if (depth === 2 && lastSection === 'dataFields' && tag.local === 'dataField') {
       const aggregate = attr('subtotal') ?? 'sum';
       if (!['sum', 'count', 'average', 'min', 'max'].includes(aggregate) || (attr('showDataAs') && attr('showDataAs') !== 'normal')) {
@@ -116,11 +131,39 @@ async function cacheSource(
   return { ...source, fields };
 }
 
-function hiddenValues(layout: LayoutPart, source: Source, field: number) {
-  const hidden = layout.items[field] ?? [];
+function cacheValue(source: Source, field: number, index: number): Scalar {
   const items = source.fields[field];
-  supported(hidden.every(index => Number.isSafeInteger(index) && index >= 0 && index < items.length));
-  return hidden.length ? hidden.map(index => items[index]) : undefined;
+  supported(items && Number.isSafeInteger(index) && index >= 0 && index < items.length);
+  return items[index];
+}
+
+function hiddenValues(layout: LayoutPart, source: Source, field: number) {
+  const hidden = layout.fields[field]?.items.filter(item => item.hidden).map(item => cacheValue(source, field, item.cacheIndex));
+  return hidden?.length ? hidden : undefined;
+}
+
+function reportFilters(layout: LayoutPart, source: Source): PivotReportFilter[] | undefined {
+  if (!layout.pages.length) return undefined;
+  return layout.pages.map(({ field, selected }) => {
+    const definition = layout.fields[field];
+    supported(definition && source.fields[field]);
+    const hidden = hiddenValues(layout, source, field);
+    if (definition.multiple && hidden) return { field, selection: { mode: 'many', hidden } };
+    if (selected !== undefined) {
+      // Excel indexes the pivotField's items here, which in turn index the cache's shared items.
+      const item = definition.items[selected];
+      supported(item);
+      return { field, selection: { mode: 'one', value: cacheValue(source, field, item.cacheIndex) } };
+    }
+    return hidden ? { field, selection: { mode: 'many', hidden } } : { field };
+  });
+}
+
+function filterRange(layout: LayoutPart, range: IRange) {
+  if (!layout.pages.length || layout.pageColumns > 1) return undefined;
+  const startRow = range.startRow - (layout.pageRows || layout.pages.length) - 1;
+  if (startRow < 0) return undefined;
+  return { startRow, endRow: range.startRow - 2, startColumn: range.startColumn, endColumn: range.startColumn + 1 };
 }
 
 export async function readExcelPivots(zip: JSZip, book: IWorkbookData): Promise<{ pivots: PivotSpec[]; omitted: number }> {
@@ -173,11 +216,13 @@ export async function readExcelPivots(zip: JSZip, book: IWorkbookData): Promise<
       const source = await sources.get(cachePath)!;
       const pivot: PivotSpec = {
         id: uid(), title: layout.name, sheetId: source.sheetId, range: source.range,
-        destination: { sheetId: sheet.sheetId, range: outputRange },
+        destination: layout.pages.length && !filterRange(layout, outputRange) ? undefined
+          : { sheetId: sheet.sheetId, range: outputRange, filterRange: filterRange(layout, outputRange) },
         rowField: layout.rows[0], columnField: layout.columns[0] ?? null, valueField: layout.data[0].index,
         aggregate: layout.data[0].aggregate, totals: layout.columnTotals && layout.rowTotals,
         rowTotals: layout.rowTotals, columnTotals: layout.columnTotals,
       };
+      pivot.reportFilters = reportFilters(layout, source);
       supported(isPivotLayout(pivot, source.fields.length));
       pivot.hiddenRows = hiddenValues(layout, source, pivot.rowField);
       if (pivot.columnField !== null) pivot.hiddenColumns = hiddenValues(layout, source, pivot.columnField);

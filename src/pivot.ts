@@ -9,6 +9,10 @@ export const aggregates = {
   max: 'Maximum',
 } as const;
 export type Aggregate = keyof typeof aggregates;
+export type PivotReportFilter = {
+  field: number;
+  selection?: { mode: 'one'; value: Scalar } | { mode: 'many'; hidden: Scalar[] };
+};
 export type PivotLayout = {
   rowField: number;
   columnField: number | null;
@@ -19,13 +23,14 @@ export type PivotLayout = {
   columnTotals?: boolean;
   hiddenRows?: Scalar[];
   hiddenColumns?: Scalar[];
+  reportFilters?: PivotReportFilter[];
 };
 export type PivotSpec = PivotLayout & {
   id: string;
   title: string;
   sheetId: string;
   range: IRange;
-  destination?: { sheetId: string; range: IRange };
+  destination?: { sheetId: string; range: IRange; filterRange?: IRange };
 };
 
 type Accumulator = {
@@ -66,8 +71,19 @@ const label = (value: Scalar): Exclude<Scalar, null> => value ?? '(blank)';
 
 export function isPivotLayout(value: Record<string, unknown>, width: number): boolean {
   const field = (index: unknown) => typeof index === 'number' && Number.isSafeInteger(index) && index >= 0 && index < width;
-  const filters = (items: unknown) => items === undefined || Array.isArray(items)
-    && items.every(item => item === null || ['string', 'boolean'].includes(typeof item) || typeof item === 'number' && Number.isFinite(item));
+  const scalar = (item: unknown) => item === null || typeof item === 'string' || typeof item === 'boolean'
+    || typeof item === 'number' && Number.isFinite(item);
+  const filters = (items: unknown) => items === undefined || Array.isArray(items) && items.every(scalar);
+  const record = (item: unknown): item is Record<string, unknown> => item !== null && typeof item === 'object' && !Array.isArray(item);
+  const pages = value.reportFilters;
+  const fields = new Set<unknown>();
+  if (pages !== undefined && (!Array.isArray(pages) || !pages.every(page => {
+    if (!record(page) || !field(page.field) || page.field === value.rowField || page.field === value.columnField || fields.has(page.field)) return false;
+    fields.add(page.field);
+    const selected = page.selection;
+    return selected === undefined || record(selected) && (selected.mode === 'one' && scalar(selected.value)
+      || selected.mode === 'many' && Array.isArray(selected.hidden) && selected.hidden.length > 0 && filters(selected.hidden));
+  }))) return false;
   return field(value.rowField)
     && (value.columnField === null || field(value.columnField))
     && field(value.valueField)
@@ -77,6 +93,20 @@ export function isPivotLayout(value: Record<string, unknown>, width: number): bo
     && (value.rowTotals === undefined || typeof value.rowTotals === 'boolean')
     && (value.columnTotals === undefined || typeof value.columnTotals === 'boolean')
     && filters(value.hiddenRows) && filters(value.hiddenColumns);
+}
+
+export function pivotItems(rows: readonly Scalar[][], field: number): Scalar[] {
+  return [...new Set(rows.slice(1).filter(row => row.some(value => value !== null && value !== '')).map(row => pivotCategory(row[field])))];
+}
+
+export function selectedPivotItems(filter: PivotReportFilter): (value: Scalar) => boolean {
+  const selection = filter.selection;
+  if (selection?.mode === 'one') return value => value === selection.value;
+  if (selection?.mode === 'many') {
+    const hidden = new Set(selection.hidden);
+    return value => !hidden.has(value);
+  }
+  return () => true;
 }
 
 /** Pivot totals aggregate source records, including for averages and extrema. */
@@ -95,12 +125,13 @@ export function summarizePivot(rows: readonly Scalar[][], layout: PivotLayout) {
   const grand = empty();
   const hiddenRows = new Set(layout.hiddenRows);
   const hiddenColumns = new Set(layout.hiddenColumns);
+  const pages = (layout.reportFilters ?? []).map(filter => ({ field: filter.field, includes: selectedPivotItems(filter) }));
   for (let i = 1; i < rows.length; i++) {
     const row = rows[i];
     if (row.every(value => value === null || value === '')) continue;
     const rowKey = pivotCategory(row[rowField]);
     const columnKey = columnField === null ? null : pivotCategory(row[columnField]);
-    if (hiddenRows.has(rowKey) || hiddenColumns.has(columnKey)) continue;
+    if (hiddenRows.has(rowKey) || hiddenColumns.has(columnKey) || pages.some(page => !page.includes(pivotCategory(row[page.field])))) continue;
     const value = row[valueField] ?? null;
 
     let group = groups.get(rowKey);

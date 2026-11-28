@@ -65,7 +65,7 @@ it('keeps the cached output of an unsupported Excel pivot layout as cells', asyn
   const zip = await JSZip.loadAsync(await exportXlsx(book, undefined, [pivot]));
   const part = 'xl/pivotTables/pivotTable1.xml';
   const xml = await zip.file(part)!.async('string');
-  zip.file(part, xml.replace('<dataFields', '<pageFields count="1"><pageField fld="1" hier="-1"/></pageFields><dataFields'));
+  zip.file(part, xml.replace('</pivotTableDefinition>', '<filters count="1"><filter fld="0" type="captionEqual" id="0" stringValue1="Hardware"/></filters></pivotTableDefinition>'));
   const result = await importXlsx(await zip.generateAsync({ type: 'arraybuffer' }), 'unsupported.xlsx');
   if (!result.ok) throw new Error(result.error);
   expect(result.value.pivots).toBeUndefined();
@@ -89,4 +89,62 @@ it('moves a growing pivot to a new export sheet without overwriting adjacent wor
   const [_source, oldSheet, newSheet] = output.value.workbook.sheetOrder;
   expect(output.value.workbook.sheets[oldSheet].cellData?.[4]?.[3]?.v).toBe('Keep me');
   expect(output.value.pivots?.[0].destination?.sheetId).toBe(newSheet);
+});
+
+it('writes multiple report filters and restores both single and multiple item selections', async () => {
+  const { book, pivot } = fixture();
+  const sheet = book.sheets[pivot.sheetId];
+  for (const [r, region] of ['Region', 'East', 'West', 'East', 'East', 'West', 'West'].entries()) {
+    sheet.cellData![r + 2][5] = { v: region };
+  }
+  const filtered: PivotSpec = {
+    ...pivot, columnField: null, aggregate: 'sum', range: { ...pivot.range, endColumn: 5 },
+    reportFilters: [
+      { field: 1, selection: { mode: 'one', value: 'Q1' } },
+      { field: 3, selection: { mode: 'many', hidden: ['West'] } },
+    ],
+  };
+  const bytes = await exportXlsx(book, undefined, [filtered]);
+  const archive = await JSZip.loadAsync(bytes);
+  const part = 'xl/pivotTables/pivotTable1.xml';
+  const xml = await archive.file(part)!.async('string');
+  expect(xml).toContain('<location ref="A4:B7" firstHeaderRow="1" firstDataRow="1" firstDataCol="1" rowPageCount="2" colPageCount="1"/>');
+  expect(xml).toContain('<pageField fld="1" hier="-1" item="0"/>');
+  expect(xml).toContain('<pageField fld="3" hier="-1"/>');
+  expect(xml).toContain('axis="axisPage" multipleItemSelectionAllowed="1"');
+  const result = await importXlsx(bytes, 'filters.xlsx');
+  if (!result.ok) throw new Error(result.error);
+  expect(result.value.pivots?.[0].reportFilters).toEqual(filtered.reportFilters);
+  const output = result.value.workbook.sheets[result.value.workbook.sheetOrder[1]];
+  expect(output.cellData?.[0]?.[1]?.v).toBe('Q1');
+  expect(output.cellData?.[1]?.[1]?.v).toBe('(Multiple Items)');
+  expect(output.cellData?.[6]?.[1]?.v).toBe(109);
+
+  // A selected item indexes the pivot field order, which can differ from cache order.
+  const reordered = xml.replace(/(<pivotField axis="axisPage"[^>]*><items[^>]*>)<item x="0"\/><item x="1"\/>/, '$1<item x="1"/><item x="0"/>');
+  expect(reordered).not.toBe(xml);
+  archive.file(part, reordered);
+  const next = await importXlsx(await archive.generateAsync({ type: 'arraybuffer' }), 'reordered.xlsx');
+  if (!next.ok) throw new Error(next.error);
+  expect(next.value.pivots?.[0].reportFilters?.[0].selection).toEqual({ mode: 'one', value: 'Q2' });
+});
+
+it('restores filter locations and retains the Excel number format for a selected date', async () => {
+  const { book, pivot } = fixture();
+  const data = book.sheets[pivot.sheetId].cellData!;
+  for (let row = 3; row <= 8; row++) data[row][3] = { v: 44562 + row, s: { n: { pattern: 'dd-mmm-yyyy' } } };
+  const filter: PivotSpec = {
+    ...pivot, columnField: null, aggregate: 'sum', reportFilters: [{ field: 1, selection: { mode: 'one', value: 44565 } }],
+  };
+  const bytes = await exportXlsx(book, undefined, [filter]);
+  const zip = await JSZip.loadAsync(bytes);
+  const cache = await zip.file('xl/pivotCache/pivotCacheDefinition1.xml')!.async('string');
+  expect(cache).toMatch(/<cacheField name="Period" numFmtId="[1-9]\d*"/);
+  const result = await importXlsx(bytes, 'dates.xlsx');
+  if (!result.ok) throw new Error(result.error);
+  const model = result.value.pivots?.[0];
+  const sheet = result.value.workbook.sheets[model!.destination!.sheetId];
+  expect(model?.destination?.filterRange).toEqual({ startRow: 0, endRow: 0, startColumn: 0, endColumn: 1 });
+  expect(sheet.cellData?.[0]?.[1]).toMatchObject({ v: 44565, s: { n: { pattern: 'dd-mmm-yyyy' } } });
+  expect(parseDocument(JSON.stringify(result.value))).toMatchObject({ ok: true });
 });

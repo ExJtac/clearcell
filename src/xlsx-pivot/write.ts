@@ -2,10 +2,10 @@ import JSZip from 'jszip';
 import { CellValueType, type ICellData, type IRange, type IWorkbookData } from '@univerjs/core';
 import type { Scalar } from '../analytics';
 import { cellText } from '../model';
-import { pivotCategory, summarizePivot, type PivotSpec } from '../pivot';
-import { addRootChildren, contentTypesPart, officeRelationshipNamespace, readPart, workbookPart, xmlText } from '../xlsx-package';
+import { pivotCategory, selectedPivotItems, summarizePivot, type PivotSpec } from '../pivot';
+import { addRootChildren, contentTypesPart, officeRelationshipNamespace, readPart, scanXml, workbookPart, xmlText } from '../xlsx-package';
 import {
-  addRelationship, cellCount, maxColumns, maxPivotCells, maxRows, reference, relationType, spreadsheetNamespace, target,
+  addRelationship, cellCount, isPartTag, maxColumns, maxPivotCells, maxRows, reference, relationType, spreadsheetNamespace, target,
   workbookStructure, xmlDeclaration,
 } from './package';
 
@@ -17,10 +17,12 @@ type PivotPlan = {
   headers: string[];
   sourceName: string;
   outputName: string;
+  formatCells: (string | undefined)[];
   destination: IRange;
   records: Scalar[][];
   summary: ReturnType<typeof summarizePivot>;
 };
+type GridBlock = { range: IRange; rows: Scalar[][]; numberFormats?: (string | undefined)[] };
 
 const newGrid = { rowCount: 1000, columnCount: 52, defaultColumnWidth: 110, defaultRowHeight: 25 };
 const xmlBool = (value: boolean) => value ? '1' : '0';
@@ -78,18 +80,34 @@ function overlaps(a: IRange, b: IRange) {
   return a.startRow <= b.endRow && b.startRow <= a.endRow && a.startColumn <= b.endColumn && b.startColumn <= a.endColumn;
 }
 
-function position(sheet: Worksheet | undefined, previous: IRange, rows: Scalar[][], protectedAreas: IRange[]) {
-  const range: IRange = { ...previous, endRow: previous.startRow + rows.length - 1, endColumn: previous.startColumn + rows[0].length - 1 };
-  if (!sheet || range.endRow >= maxRows || range.endColumn >= maxColumns
-    || [...protectedAreas, ...(sheet.mergeData ?? [])].some(area => overlaps(previous, area) || overlaps(range, area))) return;
-  for (let r = range.startRow; r <= range.endRow; r++) for (let c = range.startColumn; c <= range.endColumn; c++) {
-    const cell = sheet.cellData?.[r]?.[c];
-    if (!contains(previous, r, c) && (cell?.v != null || cell?.f || cell?.p)) return;
-  }
-  return range;
+function placeAt(row: number, column: number, body: Scalar[][], filters: Scalar[][], numberFormats: (string | undefined)[]): GridBlock[] {
+  const range = (startRow: number, startColumn: number, rows: Scalar[][]) => ({
+    startRow, startColumn, endRow: startRow + rows.length - 1, endColumn: startColumn + rows[0].length - 1,
+  });
+  const blocks: GridBlock[] = [{ range: range(row, column, body), rows: body }];
+  if (filters.length) blocks.push({
+    range: range(row - filters.length - 1, column, filters), rows: filters, numberFormats,
+  });
+  return blocks;
 }
 
-function place(sheet: Worksheet, destination: IRange, rows: Scalar[][], previous?: IRange): Worksheet {
+function fits(sheet: Worksheet | undefined, previous: IRange[], blocks: GridBlock[], protectedAreas: IRange[]) {
+  if (!sheet) return false;
+  const blocked = [...protectedAreas, ...(sheet.mergeData ?? [])];
+  const ranges = blocks.map(block => block.range);
+  if (ranges.some(range => range.startRow < 0 || range.endRow >= maxRows || range.endColumn >= maxColumns)
+    || [...previous, ...ranges].some(range => blocked.some(area => overlaps(range, area)))) return false;
+
+  return ranges.every(range => {
+    for (let r = range.startRow; r <= range.endRow; r++) for (let c = range.startColumn; c <= range.endColumn; c++) {
+      const cell = sheet.cellData?.[r]?.[c];
+      if (!previous.some(area => contains(area, r, c)) && (cell?.v != null || cell?.f || cell?.p)) return false;
+    }
+    return true;
+  });
+}
+
+function place(sheet: Worksheet, blocks: GridBlock[], previous: IRange[] = []): Worksheet {
   const cellData = { ...sheet.cellData };
   const editedRows = new Set<number>();
   function editRow(row: number) {
@@ -99,37 +117,61 @@ function place(sheet: Worksheet, destination: IRange, rows: Scalar[][], previous
     }
     return cellData[row];
   }
-  if (previous) {
+  if (previous.length) {
     for (const entry of Object.keys(cellData)) {
       const r = Number(entry);
-      if (r < previous.startRow || r > previous.endRow) continue;
+      const intersecting = previous.filter(area => area.startRow <= r && r <= area.endRow);
+      if (!intersecting.length) continue;
       for (const column of Object.keys(cellData[r])) {
         const c = Number(column);
-        if (contains(previous, r, c) && !contains(destination, r, c)) delete editRow(r)[c];
+        if (intersecting.some(area => contains(area, r, c)) && !blocks.some(block => contains(block.range, r, c))) delete editRow(r)[c];
       }
     }
   }
-  rows.forEach((row, r) => row.forEach((value, c) => {
-    const rowIndex = destination.startRow + r;
-    const columnIndex = destination.startColumn + c;
+  for (const { range, rows, numberFormats } of blocks) rows.forEach((row, r) => row.forEach((value, c) => {
+    const rowIndex = range.startRow + r;
+    const columnIndex = range.startColumn + c;
     const target = editRow(rowIndex);
+    const format = c === 1 ? numberFormats?.[r] : undefined;
     const style = target[columnIndex]?.s;
     const cell: ICellData = {
       v: value,
       t: value === null ? undefined : typeof value === 'boolean' ? CellValueType.BOOLEAN
         : typeof value === 'number' ? CellValueType.NUMBER : CellValueType.STRING,
-      s: style ?? (r === 0 ? { bl: 1 } : undefined),
+      s: format ? { n: { pattern: format } } : style ?? (r === 0 ? { bl: 1 } : undefined),
     };
     target[columnIndex] = cell;
   }));
-  return { ...sheet, cellData, rowCount: Math.max(sheet.rowCount ?? newGrid.rowCount, destination.endRow + 1), columnCount: Math.max(sheet.columnCount ?? newGrid.columnCount, destination.endColumn + 1) };
+  return {
+    ...sheet, cellData,
+    rowCount: Math.max(sheet.rowCount ?? newGrid.rowCount, ...blocks.map(block => block.range.endRow + 1)),
+    columnCount: Math.max(sheet.columnCount ?? newGrid.columnCount, ...blocks.map(block => block.range.endColumn + 1)),
+  };
+}
+
+function previousAreas(destination: PivotSpec['destination']): IRange[] {
+  if (!destination) return [];
+  return destination.filterRange ? [destination.range, destination.filterRange] : [destination.range];
+}
+
+function filterNumberFormat(book: IWorkbookData, pivot: PivotSpec, sheetValues: Scalar[][], field: number, value: Scalar) {
+  if (typeof value !== 'number') return undefined;
+  const row = sheetValues.findIndex((row, index) => index > 0 && row[field] === value);
+  if (row < 1) return undefined;
+  const sheet = book.sheets[pivot.sheetId];
+  const column = pivot.range.startColumn + field;
+  const rowIndex = pivot.range.startRow + row;
+  const resolve = (style: Worksheet['defaultStyle']) => typeof style === 'string' ? book.styles[style] : style;
+  return resolve(sheet.cellData?.[rowIndex]?.[column]?.s)?.n?.pattern
+    ?? resolve(sheet.rowData?.[rowIndex]?.s)?.n?.pattern
+    ?? resolve(sheet.columnData?.[column]?.s)?.n?.pattern;
 }
 
 export function prepareExcelPivots(book: IWorkbookData, pivots: PivotSpec[]) {
   if (!pivots.length) return { book, plans: [] as PivotPlan[] };
   const result = { ...book, sheets: { ...book.sheets }, sheetOrder: [...book.sheetOrder] };
   const sheetNames = new Set(book.sheetOrder.map(id => (book.sheets[id].name ?? '').toLowerCase()));
-  const pivotNames = new Set<string>();
+  const pivotNames = new Map<string, Set<string>>();
   const placed = new Map<string, IRange[]>();
   const plans: PivotPlan[] = [];
   for (const pivot of pivots) {
@@ -149,30 +191,53 @@ export function prepareExcelPivots(book: IWorkbookData, pivots: PivotSpec[]) {
     // A pivot's on-sheet cache needs raw axis values. Excel labels blanks through its pivot items.
     summary.rowKeys.forEach((value, index) => { rows[index + (pivot.columnField === null ? 1 : 2)][0] = value; });
 
+    const pages = pivot.reportFilters ?? [];
+    const filters = pages.map(page => {
+      const selection = page.selection;
+      const label = selection?.mode === 'one' ? selection.value ?? '(blank)' : selection ? '(Multiple Items)' : '(All)';
+      return [headers[page.field], label];
+    });
+    const formats = pages.map(page => page.selection?.mode === 'one' ? filterNumberFormat(book, pivot, source, page.field, page.selection.value) : undefined);
     const prior = pivot.destination;
-    const protectedAreas = [
-      ...pivots.filter(item => item.sheetId === prior?.sheetId).map(item => item.range),
-      ...(prior ? placed.get(prior.sheetId) ?? [] : []),
-    ];
-    const existing = prior && position(result.sheets[prior.sheetId], prior.range, rows, protectedAreas);
-    let destination: IRange;
+    const priorAreas = previousAreas(prior);
+    const protectedAreas = prior ? [
+      ...pivots.filter(item => item.sheetId === prior.sheetId).map(item => item.range),
+      ...pivots.filter(item => item.id !== pivot.id && item.destination?.sheetId === prior.sheetId).flatMap(item => previousAreas(item.destination)),
+      ...(placed.get(prior.sheetId) ?? []),
+    ] : [];
+    const existing = prior && placeAt(prior.range.startRow, prior.range.startColumn, rows, filters, formats);
+    let blocks: GridBlock[];
     let outputName: string;
-    if (prior && existing) {
-      destination = existing;
-      result.sheets[prior.sheetId] = place(result.sheets[prior.sheetId], existing, rows, prior.range);
+    if (prior && existing && fits(result.sheets[prior.sheetId], priorAreas, existing, protectedAreas)) {
+      blocks = existing;
+      result.sheets[prior.sheetId] = place(result.sheets[prior.sheetId], blocks, priorAreas);
       outputName = result.sheets[prior.sheetId].name ?? 'Sheet';
-      placed.set(prior.sheetId, [...(placed.get(prior.sheetId) ?? []), destination]);
+      placed.set(prior.sheetId, [...(placed.get(prior.sheetId) ?? []), ...blocks.map(block => block.range)]);
     } else {
       const name = nameForSheet(pivot.title, sheetNames);
       let id = `pivot-sheet-${result.sheetOrder.length + 1}`;
       while (Object.hasOwn(result.sheets, id)) id += '-';
-      destination = { startRow: 0, endRow: rows.length - 1, startColumn: 0, endColumn: rows[0].length - 1 };
-      result.sheets[id] = place({ ...newGrid, id, name, cellData: {} }, destination, rows);
+      blocks = placeAt(pages.length ? pages.length + 1 : 0, 0, rows, filters, formats);
+      if (blocks.some(block => block.range.endRow >= maxRows || block.range.endColumn >= maxColumns)) {
+        throw new Error(`"${pivot.title}" exceeds Excel worksheet dimensions.`);
+      }
+      result.sheets[id] = place({ ...newGrid, id, name, cellData: {} }, blocks);
       result.sheetOrder.push(id);
       outputName = name;
     }
+    const destination = blocks[0].range;
     const records = source.slice(1).filter(row => row.some(value => value !== null && value !== ''));
-    plans.push({ pivot, name: nameForPivot(pivot.title, pivotNames), headers, records, sourceName: book.sheets[pivot.sheetId].name ?? 'Sheet', outputName, destination, summary });
+    const formatCells = headers.map((_header, column) => {
+      const offset = source.findIndex((row, index) => index > 0 && typeof row[column] === 'number');
+      if (offset < 1) return undefined;
+      const row = pivot.range.startRow + offset;
+      const col = pivot.range.startColumn + column;
+      return reference({ startRow: row, endRow: row, startColumn: col, endColumn: col }).split(':')[0];
+    });
+    const names = pivotNames.get(outputName) ?? new Set<string>();
+    pivotNames.set(outputName, names);
+    plans.push({ pivot, name: nameForPivot(pivot.title, names), headers, records, formatCells,
+      sourceName: book.sheets[pivot.sheetId].name ?? 'Sheet', outputName, destination, summary });
   }
   return { book: result, plans };
 }
@@ -189,7 +254,7 @@ function sharedElement(value: Scalar) {
   return `<s v="${xstring(value)}"/>`;
 }
 
-function cacheXml(plan: PivotPlan, recordsId: string) {
+function cacheXml(plan: PivotPlan, recordsId: string, formats: number[]) {
   const items = plan.headers.map(() => new Map<Scalar, number>());
   const records = plan.records.map(record => '<r>' + record.map((cell, index) => {
     const value = pivotCategory(cell);
@@ -197,31 +262,42 @@ function cacheXml(plan: PivotPlan, recordsId: string) {
     if (!field.has(value)) field.set(value, field.size);
     return `<x v="${field.get(value)}"/>`;
   }).join('') + '</r>').join('');
+  for (const page of plan.pivot.reportFilters ?? []) {
+    const field = items[page.field];
+    const values = page.selection?.mode === 'one' ? [page.selection.value] : page.selection?.hidden ?? [];
+    for (const value of values) if (!field.has(value)) field.set(value, field.size);
+  }
   const names = plan.headers.map((header, index) => {
     const values = [...items[index].keys()];
     const containsBlank = values.includes(null);
     const kinds = new Set(values.filter(value => value !== null).map(value => typeof value));
     const numbers = values.filter((value): value is number => typeof value === 'number');
     const fields = `count="${values.length}" containsString="${xmlBool(kinds.has('string'))}" containsNumber="${xmlBool(kinds.has('number'))}" containsInteger="${xmlBool(numbers.length > 0 && numbers.every(Number.isInteger))}" containsBlank="${xmlBool(containsBlank)}" containsMixedTypes="${xmlBool(kinds.size > 1)}" containsSemiMixedTypes="${xmlBool(containsBlank || kinds.has('string'))}"`;
-    return `<cacheField name="${xstring(header)}" numFmtId="0"><sharedItems ${fields}>${values.map(sharedElement).join('')}</sharedItems></cacheField>`;
+    return `<cacheField name="${xstring(header)}" numFmtId="${formats[index]}"><sharedItems ${fields}>${values.map(sharedElement).join('')}</sharedItems></cacheField>`;
   }).join('');
   const source = `<cacheSource type="worksheet"><worksheetSource ref="${reference(plan.pivot.range)}" sheet="${xstring(plan.sourceName)}"/></cacheSource>`;
   const definition = xmlDeclaration + `<pivotCacheDefinition ${xmlNamespace} r:id="${recordsId}" createdVersion="6" refreshedVersion="6" minRefreshableVersion="3" recordCount="${plan.records.length}">${source}<cacheFields count="${plan.headers.length}">${names}</cacheFields></pivotCacheDefinition>`;
   return { definition, records: xmlDeclaration + `<pivotCacheRecords ${xmlNamespace} count="${plan.records.length}">${records}</pivotCacheRecords>`, items };
 }
 
-function definitionXml(plan: PivotPlan, cacheId: number, items: Map<Scalar, number>[]) {
+function definitionXml(plan: PivotPlan, cacheId: number, items: Map<Scalar, number>[], formats: number[]) {
   const { pivot, summary } = plan;
   const { rowField, columnField, valueField } = pivot;
   const hiddenRows = new Set(pivot.hiddenRows);
   const hiddenColumns = new Set(pivot.hiddenColumns);
+  const pages = new Map((pivot.reportFilters ?? []).map(page => [page.field, page]));
   const axes = plan.headers.map((_heading, index) => {
     const measure = index === valueField ? ' dataField="1"' : '';
-    const axis = index === rowField ? 'axisRow' : index === columnField ? 'axisCol' : null;
+    const format = formats[index] ? ` numFmtId="${formats[index]}"` : '';
+    const page = pages.get(index);
+    const axis = index === rowField ? 'axisRow' : index === columnField ? 'axisCol' : page ? 'axisPage' : null;
     if (!axis) return `<pivotField${measure} showAll="0"/>`;
-    const hidden = index === rowField ? hiddenRows : hiddenColumns;
-    const nodes = [...items[index]].map(([value, x]) => `<item${hidden.has(value) ? ' h="1"' : ''} x="${x}"/>`);
-    return `<pivotField axis="${axis}"${measure} showAll="0"><items count="${nodes.length + 1}">${nodes.join('')}<item t="default"/></items></pivotField>`;
+    const multi = page?.selection?.mode === 'many';
+    const includes = page && selectedPivotItems(page);
+    const isHidden = multi && includes ? (value: Scalar) => !includes(value)
+      : page ? () => false : (value: Scalar) => (index === rowField ? hiddenRows : hiddenColumns).has(value);
+    const nodes = [...items[index]].map(([value, x]) => `<item${isHidden(value) ? ' h="1"' : ''} x="${x}"/>`);
+    return `<pivotField axis="${axis}"${format}${measure}${multi ? ' multipleItemSelectionAllowed="1"' : ''} showAll="0"><items count="${nodes.length + 1}">${nodes.join('')}<item t="default"/></items></pivotField>`;
   }).join('');
   const axisNodes = (prefix: 'row' | 'col', index: number, keys: Scalar[], grand: boolean) => {
     const nodes = keys.map(value => `<i><x v="${items[index].get(value)}"/></i>`);
@@ -232,19 +308,59 @@ function definitionXml(plan: PivotPlan, cacheId: number, items: Map<Scalar, numb
   const row = axisNodes('row', rowField, summary.rowKeys, summary.columnTotals);
   const column = columnField === null ? '<colItems count="1"><i/></colItems>'
     : axisNodes('col', columnField, summary.columnKeys, summary.rowTotals);
+  const filterPart = pages.size ? `<pageFields count="${pages.size}">${[...pages.values()].map(page => {
+    const selected = page.selection?.mode === 'one' ? ` item="${items[page.field].get(page.selection.value)}"` : '';
+    return `<pageField fld="${page.field}" hier="-1"${selected}/>`;
+  }).join('')}</pageFields>` : '';
+  const pageCounts = pages.size ? ` rowPageCount="${pages.size}" colPageCount="1"` : '';
   const title = xstring(String(summary.output[0][columnField === null ? 1 : 0]));
   const measure = columnField === null ? title : `${pivot.aggregate} of ${xstring(plan.headers[valueField])}`;
   return xmlDeclaration + `<pivotTableDefinition ${xmlNamespace} name="${xstring(plan.name)}" cacheId="${cacheId}" dataCaption="Values" createdVersion="6" updatedVersion="6" minRefreshableVersion="3" useAutoFormatting="1" compact="0" compactData="0" rowGrandTotals="${xmlBool(pivot.rowTotals ?? pivot.totals)}" colGrandTotals="${xmlBool(summary.columnTotals)}">`
-    + `<location ref="${reference(plan.destination)}" firstHeaderRow="1" firstDataRow="${columnField === null ? 1 : 2}" firstDataCol="1"/>`
-    + `<pivotFields count="${plan.headers.length}">${axes}</pivotFields>${row}${column}`
+    + `<location ref="${reference(plan.destination)}" firstHeaderRow="1" firstDataRow="${columnField === null ? 1 : 2}" firstDataCol="1"${pageCounts}/>`
+    + `<pivotFields count="${plan.headers.length}">${axes}</pivotFields>${row}${column}${filterPart}`
     + `<dataFields count="1"><dataField name="${measure}" fld="${valueField}" subtotal="${pivot.aggregate}" baseField="0" baseItem="0"/></dataFields>`
     + '<pivotTableStyleInfo name="PivotStyleMedium2" showRowHeaders="1" showColHeaders="1" showRowStripes="0" showColStripes="0" showLastColumn="1"/></pivotTableDefinition>';
+}
+
+async function pivotFormats(zip: JSZip, workbook: Awaited<ReturnType<typeof workbookStructure>>, plans: PivotPlan[]) {
+  const styles = workbook.relations.find(item => relationType(item, 'styles'));
+  const formats: number[] = [];
+  if (styles) {
+    let cellFormats = false;
+    scanXml(await readPart(zip, target(workbookPart, styles)), entry => {
+      if (!isPartTag(entry)) return;
+      if (entry.depth === 1) cellFormats = entry.tag.local === 'cellXfs';
+      if (entry.depth === 2 && cellFormats && entry.tag.local === 'xf') {
+        formats.push(Number(entry.tag.attributes.numFmtId?.value ?? 0));
+      }
+    });
+  }
+  const sources = new Map<string, Set<string>>();
+  for (const plan of plans) {
+    const addresses = sources.get(plan.sourceName) ?? new Set<string>();
+    for (const address of plan.formatCells) if (address) addresses.add(address);
+    sources.set(plan.sourceName, addresses);
+  }
+  const maps = new Map<string, Map<string, number>>();
+  for (const [name, addresses] of sources) {
+    const sheet = workbook.relations.find(item => item.id === workbook.sheets.get(name) && relationType(item, 'worksheet'));
+    if (!sheet || !addresses.size || !formats.length) continue;
+    const result = new Map<string, number>();
+    scanXml(await readPart(zip, target(workbookPart, sheet)), entry => {
+      if (!isPartTag(entry) || entry.depth !== 3 || entry.tag.local !== 'c') return;
+      const address = entry.tag.attributes.r?.value;
+      if (address && addresses.has(address)) result.set(address, formats[Number(entry.tag.attributes.s?.value ?? 0)] ?? 0);
+    });
+    maps.set(name, result);
+  }
+  return (plan: PivotPlan) => plan.formatCells.map(address => address ? maps.get(plan.sourceName)?.get(address) ?? 0 : 0);
 }
 
 export async function writeExcelPivots(bytes: ArrayBuffer, plans: PivotPlan[]): Promise<ArrayBuffer> {
   if (!plans.length) return bytes;
   const zip = await JSZip.loadAsync(bytes);
   const workbook = await workbookStructure(zip);
+  const formats = await pivotFormats(zip, workbook, plans);
   const caches: string[] = [];
   const overrides: string[] = [];
   for (const [index, plan] of plans.entries()) {
@@ -256,10 +372,11 @@ export async function writeExcelPivots(bytes: ArrayBuffer, plans: PivotPlan[]): 
     const cachePath = `xl/pivotCache/pivotCacheDefinition${number}.xml`;
     const recordsPath = `xl/pivotCache/pivotCacheRecords${number}.xml`;
     const recordsId = await addRelationship(zip, cachePath, 'pivotCacheRecords', `pivotCacheRecords${number}.xml`);
-    const cache = cacheXml(plan, recordsId);
+    const numFormats = formats(plan);
+    const cache = cacheXml(plan, recordsId, numFormats);
     zip.file(cachePath, cache.definition);
     zip.file(recordsPath, cache.records);
-    zip.file(pivotPath, definitionXml(plan, number, cache.items));
+    zip.file(pivotPath, definitionXml(plan, number, cache.items, numFormats));
     await addRelationship(zip, pivotPath, 'pivotCacheDefinition', `../pivotCache/pivotCacheDefinition${number}.xml`);
     await addRelationship(zip, sheetPath, 'pivotTable', `../pivotTables/pivotTable${number}.xml`);
     const cacheId = await addRelationship(zip, workbookPart, 'pivotCacheDefinition', `pivotCache/pivotCacheDefinition${number}.xml`);

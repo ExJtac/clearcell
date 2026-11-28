@@ -32,6 +32,7 @@ import { getSource, listDocuments, loadLast, saveDocument, saveSource } from './
 import { exportCsv, exportNotice, exportXlsx, importCsv, importXlsx } from './exchange';
 import { exportSnapshot } from './export-snapshot';
 import { isTransform, parseAutomation, runQuery, transforms, type PowerQuery, type QuerySpec, type Scalar, type StepQuery } from './analytics';
+import { bindPivotFilters } from './pivot-filters-ui';
 import { aggregates, buildPivot, type Aggregate, type PivotSpec } from './pivot';
 import { isProcedureName, parseVba } from './vba/parser';
 import type { EmbeddedModule } from './vba/project';
@@ -159,7 +160,7 @@ function sourceRange(sheetId: string, range: IRange) {
 function rangeValues(sheetId: string, range: IRange): Scalar[][] {
   return sourceRange(sheetId, range).getValues().map(row => row.map(value => value ?? null));
 }
-function modelRangeValues(sheetId: string, range: IRange): Scalar[][] {
+function typedRangeValues(sheetId: string, range: IRange): Scalar[][] {
   const source = sourceRange(sheetId, range);
   const cells = source.getCellDatas();
   return source.getValues().map((row, r) => row.map((value, c) =>
@@ -307,11 +308,16 @@ action('#chart', renderCharts);
 function showPivots(activeId?: string) {
   const pivots = current.pivots ?? [];
   const active = pivots.find(pivot => pivot.id === activeId) ?? pivots[0];
+  const chooserLabel = (pivot: PivotSpec) => {
+    if (!pivots.some(other => other.id !== pivot.id && other.title === pivot.title) || !pivot.destination) return pivot.title;
+    const sheetName = workbook().getSheetBySheetId(pivot.destination.sheetId)?.getSheetName();
+    return sheetName ? `${pivot.title} · ${sheetName}` : pivot.title;
+  };
   openPanel('Pivot tables', `
     <button id="pivot-new" class="primary full">＋ Pivot from selection</button>
     ${pivots.length ? `
       <label>Saved pivot<select id="pivot-saved">${pivots.map(pivot =>
-        `<option value="${escape(pivot.id)}"${pivot.id === active?.id ? ' selected' : ''}>${escape(pivot.title)}</option>`
+        `<option value="${escape(pivot.id)}"${pivot.id === active?.id ? ' selected' : ''}>${escape(chooserLabel(pivot))}</option>`
       ).join('')}</select></label>
       <p>${escape(sourceLabel(active.sheetId, active.range))}</p>
       <div id="pivot-preview"></div>
@@ -337,9 +343,11 @@ function showPivots(activeId?: string) {
   saved.addEventListener('change', () => showPivots(saved.value));
   const preview = $('#pivot-preview');
   try {
-    const rows = buildPivot(rangeValues(active.sheetId, active.range), active);
+    const source = typedRangeValues(active.sheetId, active.range);
+    const rows = buildPivot(source, active);
     const cell = (tag: 'th' | 'td', value: Scalar) => `<${tag}>${escape(value ?? '')}</${tag}>`;
     preview.innerHTML = `
+      ${active.reportFilters?.length ? `<p>Report filters: ${active.reportFilters.map(filter => escape(source[0][filter.field])).join(', ')}</p>` : ''}
       <div class="pivot-scroll"><table aria-label="${escape(active.title)}">
         <thead><tr>${rows[0].slice(0, 12).map(value => cell('th', value)).join('')}</tr></thead>
         <tbody>${rows.slice(1, 31).map(row => `<tr>${row.slice(0, 12).map(value => cell('td', value)).join('')}</tr>`).join('')}</tbody>
@@ -348,7 +356,7 @@ function showPivots(activeId?: string) {
       <button id="pivot-copy" class="quiet full">Copy to new sheet</button>
     `;
     action('#pivot-copy', () => {
-      addOutput('Pivot', buildPivot(rangeValues(active.sheetId, active.range), active));
+      addOutput('Pivot', buildPivot(typedRangeValues(active.sheetId, active.range), active));
       toast('Pivot results copied to a new worksheet.');
     });
   } catch (reason) {
@@ -373,10 +381,9 @@ function showPivots(activeId?: string) {
 }
 
 function editPivot(pivot: PivotSpec) {
-  const [headers] = rangeValues(pivot.sheetId, pivot.range);
-  const fieldOptions = headers.map((name, index) =>
-    `<option value="${index}">${escape(name === null || name === '' ? `Column ${index + 1}` : name)}</option>`
-  ).join('');
+  const data = typedRangeValues(pivot.sheetId, pivot.range);
+  const labels = data[0].map((name, index) => name === null || name === '' ? `Column ${index + 1}` : String(name));
+  const fieldOptions = labels.map((name, index) => `<option value="${index}">${escape(name)}</option>`).join('');
   modal('Pivot table fields', `
     <label>Name<input id="pivot-title" value="${escape(pivot.title)}" maxlength="100"></label>
     <label>Rows<select id="pivot-rows">${fieldOptions}</select></label>
@@ -388,7 +395,9 @@ function editPivot(pivot: PivotSpec) {
     <label class="checkbox-label"><input type="checkbox" id="pivot-row-totals"> Show the grand total column</label>
     <label class="checkbox-label"><input type="checkbox" id="pivot-column-totals"> Show the grand total row</label>
     ${(pivot.hiddenRows?.length || pivot.hiddenColumns?.length) ? '<label class="checkbox-label"><input type="checkbox" id="pivot-clear-filters"> Clear imported item filters</label>' : ''}
+    <section id="pivot-report-filters"></section>
     <button id="pivot-save" class="primary full">Save pivot table</button>
+    <p id="pivot-form-error" role="alert" class="compatibility-note" hidden></p>
   `);
   const field = (id: string) => $<HTMLSelectElement>(id);
   field('#pivot-rows').value = String(pivot.rowField);
@@ -397,29 +406,48 @@ function editPivot(pivot: PivotSpec) {
   field('#pivot-aggregate').value = pivot.aggregate;
   $<HTMLInputElement>('#pivot-row-totals').checked = pivot.rowTotals ?? pivot.totals;
   $<HTMLInputElement>('#pivot-column-totals').checked = pivot.columnTotals ?? pivot.totals;
+  const reportFilters = bindPivotFilters({
+    host: $('#pivot-report-filters'), data, labels, filters: pivot.reportFilters ?? [], escape,
+    occupiedFields: () => [Number(field('#pivot-rows').value), ...(
+      field('#pivot-columns').value === '' ? [] : [Number(field('#pivot-columns').value)]
+    )],
+    displayNames: index => {
+      const column = pivot.range.startColumn + index;
+      return sourceRange(pivot.sheetId, { ...pivot.range, startColumn: column, endColumn: column }).getDisplayValues();
+    },
+  });
+  for (const selector of ['#pivot-rows', '#pivot-columns']) field(selector).addEventListener('change', reportFilters.render);
   action('#pivot-save', () => {
-    const column = field('#pivot-columns').value;
-    const updated: PivotSpec = {
-      ...pivot,
-      title: $<HTMLInputElement>('#pivot-title').value.trim() || 'Pivot table',
-      rowField: Number(field('#pivot-rows').value),
-      columnField: column === '' ? null : Number(column),
-      valueField: Number(field('#pivot-values').value),
-      aggregate: field('#pivot-aggregate').value as Aggregate,
-      rowTotals: $<HTMLInputElement>('#pivot-row-totals').checked,
-      columnTotals: $<HTMLInputElement>('#pivot-column-totals').checked,
-    };
-    const clearFilters = $<HTMLInputElement>('#pivot-clear-filters')?.checked;
-    if (clearFilters || updated.rowField !== pivot.rowField) updated.hiddenRows = undefined;
-    if (clearFilters || updated.columnField !== pivot.columnField) updated.hiddenColumns = undefined;
-    buildPivot(rangeValues(updated.sheetId, updated.range), updated);
-    const pivots = current.pivots ?? [];
-    current.pivots = pivots.some(entry => entry.id === pivot.id)
-      ? pivots.map(entry => entry.id === pivot.id ? updated : entry)
-      : [...pivots, updated];
-    markDirty();
-    dialog.close();
-    showPivots(updated.id);
+    const feedback = $('#pivot-form-error');
+    feedback.hidden = true;
+    try {
+      const column = field('#pivot-columns').value;
+      const updated: PivotSpec = {
+        ...pivot,
+        title: $<HTMLInputElement>('#pivot-title').value.trim() || 'Pivot table',
+        rowField: Number(field('#pivot-rows').value),
+        columnField: column === '' ? null : Number(column),
+        valueField: Number(field('#pivot-values').value),
+        aggregate: field('#pivot-aggregate').value as Aggregate,
+        rowTotals: $<HTMLInputElement>('#pivot-row-totals').checked,
+        columnTotals: $<HTMLInputElement>('#pivot-column-totals').checked,
+        reportFilters: reportFilters.read(),
+      };
+      const clearFilters = $<HTMLInputElement>('#pivot-clear-filters')?.checked;
+      if (clearFilters || updated.rowField !== pivot.rowField) updated.hiddenRows = undefined;
+      if (clearFilters || updated.columnField !== pivot.columnField) updated.hiddenColumns = undefined;
+      buildPivot(typedRangeValues(updated.sheetId, updated.range), updated);
+      const pivots = current.pivots ?? [];
+      current.pivots = pivots.some(entry => entry.id === pivot.id)
+        ? pivots.map(entry => entry.id === pivot.id ? updated : entry)
+        : [...pivots, updated];
+      markDirty();
+      dialog.close();
+      showPivots(updated.id);
+    } catch (reason) {
+      feedback.textContent = reason instanceof Error ? reason.message : String(reason);
+      feedback.hidden = false;
+    }
   });
 }
 
@@ -439,7 +467,7 @@ action('#data-model', async () => {
       const sheet = workbook().getActiveSheet();
       return { id: uid(), title: sheet.getSheetName(), sheetId: sheet.getSheetId(), range: range.getRange() };
     },
-    read: table => modelRangeValues(table.sheetId, table.range),
+    read: table => typedRangeValues(table.sheetId, table.range),
     sourceLabel: table => sourceLabel(table.sheetId, table.range),
     output: rows => { addOutput('Model report', rows); toast('Model report copied to a new worksheet.'); },
   });
