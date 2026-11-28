@@ -75,14 +75,18 @@ function record(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-function validRangeSource(source: Record<string, unknown>, sheets: Record<string, unknown>): boolean {
-  if (typeof source.id !== 'string' || !source.id || typeof source.title !== 'string'
-    || typeof source.sheetId !== 'string' || !Object.hasOwn(sheets, source.sheetId)) return false;
+function validSheetRange(source: Record<string, unknown>, sheets: Record<string, unknown>): boolean {
+  if (typeof source.sheetId !== 'string' || !Object.hasOwn(sheets, source.sheetId)) return false;
   const range = source.range;
   return record(range)
     && ['startRow', 'endRow', 'startColumn', 'endColumn'].every(key => Number.isSafeInteger(range[key]) && Number(range[key]) >= 0)
     && Number(range.endRow) >= Number(range.startRow)
     && Number(range.endColumn) >= Number(range.startColumn);
+}
+
+function validRangeSource(source: Record<string, unknown>, sheets: Record<string, unknown>): boolean {
+  return typeof source.id === 'string' && source.id.length > 0 && typeof source.title === 'string'
+    && validSheetRange(source, sheets);
 }
 
 /** Validate the persisted boundary before passing a snapshot to the editor. Unknown plugin fields are retained. */
@@ -117,6 +121,7 @@ export function parseDocument(text: string): Result<Document> {
     for (const pivot of value.pivots ?? []) {
       if (!record(pivot) || !validRangeSource(pivot, b.sheets) || !record(pivot.range)
         || !isPivotLayout(pivot, Number(pivot.range.endColumn) - Number(pivot.range.startColumn) + 1)
+        || (pivot.destination !== undefined && (!record(pivot.destination) || !validSheetRange(pivot.destination, b.sheets)))
         || pivotIds.has(String(pivot.id))) throw new Error('Pivot table data is invalid.');
       pivotIds.add(String(pivot.id));
     }

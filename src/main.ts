@@ -87,7 +87,9 @@ function snapshot(): Document {
     ...current,
     workbook: data,
     charts: current.charts.filter(chart => Object.hasOwn(data.sheets, chart.sheetId)),
-    pivots: current.pivots?.filter(pivot => Object.hasOwn(data.sheets, pivot.sheetId)),
+    pivots: current.pivots?.filter(pivot => Object.hasOwn(data.sheets, pivot.sheetId)).map(pivot =>
+      pivot.destination && !Object.hasOwn(data.sheets, pivot.destination.sheetId) ? { ...pivot, destination: undefined } : pivot
+    ),
     queries: current.queries?.filter(query => Object.hasOwn(data.sheets, query.sheetId)),
     updatedAt: new Date().toISOString(),
   });
@@ -219,6 +221,7 @@ $<HTMLInputElement>('#file').addEventListener('change', async event => {
 
 action('#download', () => {
   const vba = current.vba;
+  const hasPivots = Boolean(current.pivots?.some(pivot => workbook().getSheetBySheetId(pivot.sheetId)));
   modal('Download workbook', `
     <p>A Clearcell workbook retains the editor snapshot, charts, pivot definitions, data queries, the data model, saved VBA source, and any imported VBA project.</p>
     <div class="format-options">
@@ -227,7 +230,9 @@ action('#download', () => {
       ${vba ? '<button id="save-xlsm"><strong>Excel macro-enabled workbook</strong><span>.xlsm · includes the imported VBA project</span></button>' : ''}
       <button id="save-csv"><strong>CSV data</strong><span>.csv · active sheet values only</span></button>
     </div>
+    ${hasPivots ? '<label class="checkbox-label"><input id="save-pivots" type="checkbox" checked> Include editable PivotTables in Excel exports</label>' : ''}
     <p class="fineprint">${exportNotice}</p>
+    <p id="save-excel-error" class="compatibility-note" role="alert" hidden></p>
   `);
   action('#save-native', () => {
     download(JSON.stringify(snapshot()), filename('clearcell'), 'application/json');
@@ -238,15 +243,22 @@ action('#download', () => {
     const selector = `#save-${format}`;
     action(selector, async () => {
       const button = $<HTMLButtonElement>(selector);
+      const feedback = $('#save-excel-error');
+      feedback.hidden = true;
       button.disabled = true;
       try {
         const name = filename(format);
-        const bytes = await exportXlsx(exportSnapshot(workbook()), format === 'xlsm' ? vba : undefined);
+        const pivots = $<HTMLInputElement>('#save-pivots')?.checked
+          ? current.pivots?.filter(pivot => workbook().getSheetBySheetId(pivot.sheetId)) : undefined;
+        const bytes = await exportXlsx(exportSnapshot(workbook()), format === 'xlsm' ? vba : undefined, pivots);
         const mime = format === 'xlsm' ? 'application/vnd.ms-excel.sheet.macroEnabled.12'
           : 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
         download(bytes, name, mime);
         dialog.close();
         toast('Excel workbook download started.');
+      } catch (reason) {
+        feedback.textContent = reason instanceof Error ? reason.message : String(reason);
+        feedback.hidden = false;
       } finally {
         button.disabled = false;
       }
@@ -373,7 +385,9 @@ function editPivot(pivot: PivotSpec) {
     <label>Summarize by<select id="pivot-aggregate">${Object.entries(aggregates).map(([key, title]) =>
       `<option value="${key}">${title}</option>`
     ).join('')}</select></label>
-    <label class="checkbox-label"><input type="checkbox" id="pivot-totals"> Show grand totals</label>
+    <label class="checkbox-label"><input type="checkbox" id="pivot-row-totals"> Show the grand total column</label>
+    <label class="checkbox-label"><input type="checkbox" id="pivot-column-totals"> Show the grand total row</label>
+    ${(pivot.hiddenRows?.length || pivot.hiddenColumns?.length) ? '<label class="checkbox-label"><input type="checkbox" id="pivot-clear-filters"> Clear imported item filters</label>' : ''}
     <button id="pivot-save" class="primary full">Save pivot table</button>
   `);
   const field = (id: string) => $<HTMLSelectElement>(id);
@@ -381,7 +395,8 @@ function editPivot(pivot: PivotSpec) {
   field('#pivot-columns').value = pivot.columnField === null ? '' : String(pivot.columnField);
   field('#pivot-values').value = String(pivot.valueField);
   field('#pivot-aggregate').value = pivot.aggregate;
-  $<HTMLInputElement>('#pivot-totals').checked = pivot.totals;
+  $<HTMLInputElement>('#pivot-row-totals').checked = pivot.rowTotals ?? pivot.totals;
+  $<HTMLInputElement>('#pivot-column-totals').checked = pivot.columnTotals ?? pivot.totals;
   action('#pivot-save', () => {
     const column = field('#pivot-columns').value;
     const updated: PivotSpec = {
@@ -391,8 +406,12 @@ function editPivot(pivot: PivotSpec) {
       columnField: column === '' ? null : Number(column),
       valueField: Number(field('#pivot-values').value),
       aggregate: field('#pivot-aggregate').value as Aggregate,
-      totals: $<HTMLInputElement>('#pivot-totals').checked,
+      rowTotals: $<HTMLInputElement>('#pivot-row-totals').checked,
+      columnTotals: $<HTMLInputElement>('#pivot-column-totals').checked,
     };
+    const clearFilters = $<HTMLInputElement>('#pivot-clear-filters')?.checked;
+    if (clearFilters || updated.rowField !== pivot.rowField) updated.hiddenRows = undefined;
+    if (clearFilters || updated.columnField !== pivot.columnField) updated.hiddenColumns = undefined;
     buildPivot(rangeValues(updated.sheetId, updated.range), updated);
     const pivots = current.pivots ?? [];
     current.pivots = pivots.some(entry => entry.id === pivot.id)
@@ -809,7 +828,7 @@ function editMacro(macro: Macro) {
 action('#macros', () => showMacros());
 
 action('#help', () => {
-  modal('Room for every idea.', `<p>Clearcell is an independent spreadsheet application built on Univer. It is an early implementation, not a complete Microsoft Excel replacement.</p><div class="guide-grid"><section><h3>Make a workbook</h3><p>Double-click a cell to edit, or select it and type. Start a formula with =. Use the ribbon for formatting, filters, sorting, conditional formats, and validation. Right-click sheet tabs or row and column headers for more actions.</p></section><section><h3>Keep your work</h3><p>Changes autosave in this installation. Workbooks lists earlier files. Browser storage can be cleared, so download a .clearcell backup for durable portability.</p></section></div><h3>Compatibility</h3><p>Charts support column, line, and pie views. Pivot tables group a source selection by row and column fields, support five aggregates, and can copy results to a worksheet. Data queries run saved transformation steps and copy the current results to a new sheet. Automation supports explicit workbook actions.</p><p>Still open: writing edited source back into Excel VBA projects, broader VBA language and Excel object model support, Excel add-ins, advanced M functions and connectors, importing and exporting Excel Power Pivot models, full DAX coverage, external data connections, Excel PivotTable interchange and slicers, Solver, complete Excel file fidelity, collaboration, and comprehensive function parity certification.</p>${current.warnings.map(w => `<p class="compatibility-note">${escape(w)}</p>`).join('')}<p class="fineprint">${exportNotice}</p><button id="download-source" class="quiet">Download original imported file</button>`);
+  modal('Room for every idea.', `<p>Clearcell is an independent spreadsheet application built on Univer. It is an early implementation, not a complete Microsoft Excel replacement.</p><div class="guide-grid"><section><h3>Make a workbook</h3><p>Double-click a cell to edit, or select it and type. Start a formula with =. Use the ribbon for formatting, filters, sorting, conditional formats, and validation. Right-click sheet tabs or row and column headers for more actions.</p></section><section><h3>Keep your work</h3><p>Changes autosave in this installation. Workbooks lists earlier files. Browser storage can be cleared, so download a .clearcell backup for durable portability.</p></section></div><h3>Compatibility</h3><p>Charts support column, line, and pie views. Pivot tables group a source selection by row and column fields, support five aggregates, and can copy results to a worksheet. Data queries run saved transformation steps and copy the current results to a new sheet. Automation supports explicit workbook actions.</p><p>Still open: writing edited source back into Excel VBA projects, broader VBA language and Excel object model support, Excel add-ins, advanced M functions and connectors, importing and exporting Excel Power Pivot models, full DAX coverage, external data connections, advanced Excel PivotTable layouts and slicers, Solver, complete Excel file fidelity, collaboration, and comprehensive function parity certification.</p>${current.warnings.map(w => `<p class="compatibility-note">${escape(w)}</p>`).join('')}<p class="fineprint">${exportNotice}</p><button id="download-source" class="quiet">Download original imported file</button>`);
   action('#download-source', async () => { const source = await getSource(current.workbook.id); if (!source) throw new Error('This workbook has no original imported file.'); download(source, source.name, source.type); });
 });
 window.addEventListener('beforeunload', event => { if (dirty) { event.preventDefault(); event.returnValue = ''; } });

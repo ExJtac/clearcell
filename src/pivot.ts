@@ -15,12 +15,17 @@ export type PivotLayout = {
   valueField: number;
   aggregate: Aggregate;
   totals: boolean;
+  rowTotals?: boolean;
+  columnTotals?: boolean;
+  hiddenRows?: Scalar[];
+  hiddenColumns?: Scalar[];
 };
 export type PivotSpec = PivotLayout & {
   id: string;
   title: string;
   sheetId: string;
   range: IRange;
+  destination?: { sheetId: string; range: IRange };
 };
 
 type Accumulator = {
@@ -56,32 +61,46 @@ function result(acc: Accumulator | undefined, aggregate: Aggregate): Scalar {
   return acc[aggregate];
 }
 
-const category = (value: Scalar | undefined): Scalar => value === '' ? null : value ?? null;
+export const pivotCategory = (value: Scalar | undefined): Scalar => value === '' ? null : value ?? null;
 const label = (value: Scalar): Exclude<Scalar, null> => value ?? '(blank)';
 
 export function isPivotLayout(value: Record<string, unknown>, width: number): boolean {
   const field = (index: unknown) => typeof index === 'number' && Number.isSafeInteger(index) && index >= 0 && index < width;
+  const filters = (items: unknown) => items === undefined || Array.isArray(items)
+    && items.every(item => item === null || ['string', 'boolean'].includes(typeof item) || typeof item === 'number' && Number.isFinite(item));
   return field(value.rowField)
     && (value.columnField === null || field(value.columnField))
     && field(value.valueField)
     && typeof value.aggregate === 'string'
     && Object.hasOwn(aggregates, value.aggregate)
-    && typeof value.totals === 'boolean';
+    && typeof value.totals === 'boolean'
+    && (value.rowTotals === undefined || typeof value.rowTotals === 'boolean')
+    && (value.columnTotals === undefined || typeof value.columnTotals === 'boolean')
+    && filters(value.hiddenRows) && filters(value.hiddenColumns);
 }
 
 /** Pivot totals aggregate source records, including for averages and extrema. */
 export function buildPivot(rows: readonly Scalar[][], layout: PivotLayout): Scalar[][] {
+  return summarizePivot(rows, layout).output;
+}
+
+export function summarizePivot(rows: readonly Scalar[][], layout: PivotLayout) {
   const header = rows[0];
   if (!header || !isPivotLayout(layout, header.length)) throw new Error('Choose valid pivot fields.');
-  const { rowField, columnField, valueField, aggregate, totals } = layout;
+  const { rowField, columnField, valueField, aggregate } = layout;
+  const rowTotals = layout.rowTotals ?? layout.totals;
+  const columnTotals = layout.columnTotals ?? layout.totals;
   const columns = new Map<Scalar, Accumulator>();
   const groups = new Map<Scalar, { totals: Accumulator; cells: Map<Scalar, Accumulator> }>();
   const grand = empty();
+  const hiddenRows = new Set(layout.hiddenRows);
+  const hiddenColumns = new Set(layout.hiddenColumns);
   for (let i = 1; i < rows.length; i++) {
     const row = rows[i];
     if (row.every(value => value === null || value === '')) continue;
-    const rowKey = category(row[rowField]);
-    const columnKey = columnField === null ? null : category(row[columnField]);
+    const rowKey = pivotCategory(row[rowField]);
+    const columnKey = columnField === null ? null : pivotCategory(row[columnField]);
+    if (hiddenRows.has(rowKey) || hiddenColumns.has(columnKey)) continue;
     const value = row[valueField] ?? null;
 
     let group = groups.get(rowKey);
@@ -106,9 +125,9 @@ export function buildPivot(rows: readonly Scalar[][], layout: PivotLayout): Scal
   }
 
   const keys = columnField === null ? [null] : [...columns.keys()];
-  const showRowTotal = totals && columnField !== null;
+  const showRowTotal = rowTotals && columnField !== null;
   const width = keys.length + 1 + Number(showRowTotal);
-  if (width * (groups.size + 1 + Number(totals)) > 250_000) {
+  if (width * (groups.size + 1 + Number(columnTotals)) > 250_000) {
     throw new Error('This layout creates more than 250,000 pivot cells. Choose fields with fewer distinct values.');
   }
   const measure = `${aggregates[aggregate]} of ${header[valueField] || 'Value'}`;
@@ -119,9 +138,9 @@ export function buildPivot(rows: readonly Scalar[][], layout: PivotLayout): Scal
     output.push([label(key), ...keys.map(column => result(group.cells.get(column), aggregate)),
       ...(showRowTotal ? [result(group.totals, aggregate)] : [])]);
   }
-  if (totals) {
+  if (columnTotals) {
     output.push(['Grand total', ...keys.map(column => result(columns.get(column), aggregate)),
       ...(showRowTotal ? [result(grand, aggregate)] : [])]);
   }
-  return output;
+  return { output, rowKeys: [...groups.keys()], columnKeys: keys, rowTotals: showRowTotal, columnTotals };
 }
