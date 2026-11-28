@@ -1,3 +1,5 @@
+import ExcelJS from 'exceljs';
+import JSZip from 'jszip';
 import { afterEach, expect, it } from 'vitest';
 import { LocaleType, Univer } from '@univerjs/core';
 import { FUniver } from '@univerjs/core/facade';
@@ -14,11 +16,12 @@ import '@univerjs/sheets-formula/facade';
 import '@univerjs/sheets-numfmt/facade';
 import { blankWorkbook } from '../src/model';
 import { exportSnapshot } from '../src/export-snapshot';
+import { importXlsx, exportXlsx } from '../src/exchange';
 
 let univer: Univer | undefined;
 afterEach(() => { univer?.dispose(); univer = undefined; });
 
-it('calculates representative Excel formulas and propagates dependent edits through the real engine', async () => {
+function startEngine() {
   univer = new Univer({ locale: LocaleType.EN_US, locales: { [LocaleType.EN_US]: SheetsEn } });
   univer.registerPlugin(UniverRenderEnginePlugin);
   univer.registerPlugin(UniverFormulaEnginePlugin);
@@ -26,7 +29,11 @@ it('calculates representative Excel formulas and propagates dependent edits thro
   univer.registerPlugin(UniverSheetsPlugin);
   univer.registerPlugin(UniverSheetsFormulaPlugin);
   univer.registerPlugin(UniverSheetsNumfmtPlugin);
-  const api = FUniver.newAPI(univer);
+  return FUniver.newAPI(univer);
+}
+
+it('calculates representative Excel formulas and propagates dependent edits through the real engine', async () => {
+  const api = startEngine();
   const initial = blankWorkbook();
   initial.sheets[initial.sheetOrder[0]].cellData = { 0: { 5: { f: '=B2*2', si: 'shared-test' } }, 1: { 5: { si: 'shared-test' } }, 2: { 5: { si: 'shared-test' } } };
   const book = api.createWorkbook(initial);
@@ -58,3 +65,44 @@ it('calculates representative Excel formulas and propagates dependent edits thro
   expect(exported[2][5].f).toBe('=B4*2');
   expect(exported[2][5].si).toBeUndefined();
 });
+
+it('imports, calculates, and exports scoped XLSX names with constants, formulas, and an escaped sheet name', async () => {
+  const excel = new ExcelJS.Workbook();
+  const data = excel.addWorksheet('Data & Q1');
+  const other = excel.addWorksheet('Other');
+  data.getCell('A1').value = 60;
+  data.getCell('A2').value = 40;
+  data.getCell('B1').value = { formula: 'SUM(Amounts)*TaxRate+Offset' };
+  other.getCell('B1').value = { formula: 'Offset' };
+
+  // ExcelJS cannot write scoped constants. Build the workbook part independently of Clearcell.
+  const zip = await JSZip.loadAsync(await excel.xlsx.writeBuffer());
+  const path = 'xl/workbook.xml';
+  const xml = await zip.file(path)!.async('string');
+  zip.file(path, xml.replace('</sheets>', `</sheets><definedNames>
+    <definedName name="Amounts" comment="Net &amp; tax">'Data &amp; Q1'!$A$1:$A$2</definedName>
+    <definedName name="TaxRate">0.2</definedName>
+    <definedName name="Offset">2</definedName>
+    <definedName name="Offset" localSheetId="1" hidden="1">7+4</definedName>
+  </definedNames>`));
+
+  const result = await importXlsx(await zip.generateAsync({ type: 'arraybuffer' }), 'names.xlsx');
+  if (!result.ok) throw new Error(result.error);
+  const api = startEngine();
+  const book = api.createWorkbook(result.value.workbook);
+  api.getFormula().executeCalculation();
+  const [first, second] = book.getSheets();
+  await expect.poll(() => first.getRange('B1').getValue(), { timeout: 3000 }).toBe(22);
+  expect(second.getRange('B1').getValue()).toBe(11);
+
+  const exported = await JSZip.loadAsync(await exportXlsx(exportSnapshot(book)));
+  const part = await exported.file(path)!.async('string');
+  expect(part).toContain('<definedName name="Amounts" comment="Net &amp; tax">&apos;Data &amp; Q1&apos;!$A$1:$A$2</definedName>');
+  expect(part).toContain('<definedName name="Offset" localSheetId="1" hidden="1">7+4</definedName>');
+  const reopened = await importXlsx(await exported.generateAsync({ type: 'arraybuffer' }), 'names-export.xlsx');
+  if (!reopened.ok) throw new Error(reopened.error);
+  const roundTrip = api.createWorkbook(reopened.value.workbook);
+  api.getFormula().executeCalculation();
+  await expect.poll(() => roundTrip.getSheets()[0].getRange('B1').getValue(), { timeout: 3000 }).toBe(22);
+  expect(roundTrip.getSheets()[1].getRange('B1').getValue()).toBe(11);
+}, 10000);

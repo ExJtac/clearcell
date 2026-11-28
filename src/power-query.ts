@@ -1,0 +1,437 @@
+import { DefaultSettings, Language, ResultKind, TaskUtils } from '@microsoft/powerquery-parser';
+import type { Scalar } from './analytics';
+
+import Ast = Language.Ast;
+
+type MType = { kind: 'type'; name: string };
+type MTable = { kind: 'table'; columns: string[]; rows: Value[][] };
+type MRecord = Map<string, () => Value>;
+type MFunction = (args: Value[]) => Value;
+type Value = Scalar | Value[] | MTable | MType | MRecord | MFunction;
+type Environment = Map<string, () => Value>;
+
+const maxCells = 250_000;
+const maxEvaluations = 2_000_000;
+const isScalar = (value: Value): value is Scalar => value === null || ['number', 'string', 'boolean'].includes(typeof value);
+
+function list(value: Value): Value[] {
+  if (!Array.isArray(value)) throw new Error('Expected a list.');
+  return value;
+}
+
+function text(value: Value): string {
+  if (typeof value !== 'string') throw new Error('Expected text.');
+  return value;
+}
+
+function number(value: Value): number {
+  if (typeof value !== 'number') throw new Error('Expected a number.');
+  return value;
+}
+
+function logical(value: Value): boolean {
+  if (typeof value !== 'boolean') throw new Error('Expected a logical value.');
+  return value;
+}
+
+function table(value: Value): MTable {
+  if (!value || typeof value !== 'object' || !('kind' in value) || value.kind !== 'table') {
+    throw new Error('Expected a table.');
+  }
+  return value;
+}
+
+function makeTable(columns: string[], rows: Value[][]): MTable {
+  if (new Set(columns).size !== columns.length) throw new Error('Table column names must be unique.');
+  if (columns.length > maxCells || rows.length * columns.length > maxCells) {
+    throw new Error('This query exceeds the 250,000-cell table limit.');
+  }
+  if (rows.some(row => row.length !== columns.length)) throw new Error('Table rows must match the column count.');
+  return { kind: 'table', columns, rows };
+}
+
+function fromGrid(rows: Scalar[][], header: boolean): MTable {
+  if (!rows.length || !rows[0].length) throw new Error('The source range is empty.');
+  const columns = rows[0].map((value, index) => header && value !== null && value !== '' ? String(value) : `Column${index + 1}`);
+  return makeTable(columns, header ? rows.slice(1) : rows);
+}
+
+function indexOf(source: MTable, column: string): number {
+  const index = source.columns.indexOf(column);
+  if (index < 0) throw new Error(`Column "${column}" was not found.`);
+  return index;
+}
+
+function project(source: MTable, columns: string[]): MTable {
+  const indexes = columns.map(column => indexOf(source, column));
+  return makeTable(columns, source.rows.map(row => indexes.map(index => row[index])));
+}
+
+function rowRecord(source: MTable, row: Value[]): MRecord {
+  return new Map(source.columns.map((column, index) => [column, () => row[index]]));
+}
+
+function callable(value: Value): MFunction {
+  if (typeof value !== 'function') throw new Error('Expected a function.');
+  return value;
+}
+
+function typeName(value: Value): string {
+  if (!value || typeof value !== 'object' || !('kind' in value) || value.kind !== 'type') {
+    throw new Error('Expected a column type.');
+  }
+  return value.name;
+}
+
+function toNumber(value: Value): Scalar {
+  if (value === null || typeof value === 'number') return value;
+  if (typeof value === 'boolean') return value ? 1 : 0;
+  if (typeof value === 'string' && /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i.test(value.trim())) {
+    const converted = Number(value);
+    if (Number.isFinite(converted)) return converted;
+  }
+  throw new Error('Value cannot be converted to a number.');
+}
+
+function convert(value: Value, type: string): Value {
+  if (value === null) return null;
+  switch (type) {
+    case 'any': return value;
+    case 'text':
+      if (isScalar(value)) return String(value);
+      break;
+    case 'number': return toNumber(value);
+    case 'Int64.Type': {
+      const converted = toNumber(value);
+      if (typeof converted !== 'number') break;
+      const floor = Math.floor(converted);
+      const rounded = converted - floor === 0.5
+        ? floor + (Math.abs(floor % 2) === 1 ? 1 : 0) : Math.round(converted);
+      if (Number.isSafeInteger(rounded)) return rounded;
+      throw new Error('The Int64 value cannot be represented exactly.');
+    }
+    case 'logical':
+      if (typeof value === 'boolean') return value;
+      if (typeof value === 'number') return value !== 0;
+      if (typeof value === 'string' && /^(true|false)$/i.test(value)) return value.toLowerCase() === 'true';
+      break;
+  }
+  throw new Error(`Unsupported conversion to ${type}.`);
+}
+
+function decodeText(value: string): string {
+  const escaped = value.slice(1, -1);
+  return escaped.replace(/""|#\(([^)]*)\)/g, (match, sequence: string | undefined) => {
+    if (match === '""') return '"';
+    return (sequence ?? '').split(',').map(part => {
+      const controls: Record<string, string> = { cr: '\r', lf: '\n', tab: '\t', '#': '#' };
+      if (Object.hasOwn(controls, part)) return controls[part];
+      if (/^(?:[\da-f]{4}|[\da-f]{8})$/i.test(part) && parseInt(part, 16) <= 0x10ffff) {
+        return String.fromCodePoint(parseInt(part, 16));
+      }
+      throw new Error(`Unsupported text escape "${part}".`);
+    }).join('');
+  });
+}
+
+const identifier = (name: string) => name.startsWith('#"') ? decodeText(name.slice(1)) : name;
+const argsOf = <T>(array: { elements: readonly { node: T }[] }): T[] => array.elements.map(item => item.node);
+
+function binary(operator: string, left: Value, right: Value): Value {
+  if (!isScalar(left) || !isScalar(right)) throw new Error(`Operator "${operator}" requires scalar values.`);
+  if (operator === 'and' || operator === 'or') {
+    const a = left === null ? null : logical(left);
+    const b = right === null ? null : logical(right);
+    if (operator === 'and') return a === false || b === false ? false : a === true && b === true ? true : null;
+    return a === true || b === true ? true : a === false && b === false ? false : null;
+  }
+  switch (operator) {
+    case '=': return left === right;
+    case '<>': return left !== right;
+  }
+  if (left === null || right === null) return null;
+  switch (operator) {
+    case '&': return text(left) + text(right);
+    case '+': return number(left) + number(right);
+    case '-': return number(left) - number(right);
+    case '*': return number(left) * number(right);
+    case '/': return number(left) / number(right);
+  }
+  if (typeof left !== typeof right) throw new Error(`Cannot compare values of different types with "${operator}".`);
+  switch (operator) {
+    case '<': return left < right;
+    case '<=': return left <= right;
+    case '>': return left > right;
+    case '>=': return left >= right;
+    default: throw new Error(`Unsupported operator "${operator}".`);
+  }
+}
+
+function field(base: Value, selector: Ast.FieldSelector): Value {
+  const name = identifier(selector.content.literal);
+  if (base instanceof Map) {
+    const get = base.get(name);
+    if (get) return get();
+  } else {
+    const source = table(base);
+    const index = source.columns.indexOf(name);
+    if (index >= 0) return source.rows.map(row => row[index]);
+  }
+  if (selector.optionalConstant) return null;
+  throw new Error(`Field "${name}" was not found.`);
+}
+
+function item(base: Value, index: Value, optional: boolean): Value {
+  if (typeof index === 'number' && Number.isSafeInteger(index) && index >= 0) {
+    if (Array.isArray(base) && index < base.length) return base[index];
+    if (!Array.isArray(base)) {
+      const source = table(base);
+      if (index < source.rows.length) return rowRecord(source, source.rows[index]);
+    }
+  } else if (index instanceof Map) {
+    const source = table(base);
+    const fields = Array.from(index, ([name, value]) => [indexOf(source, name), value()] as const);
+    let match: Value[] | undefined;
+    for (const row of source.rows) {
+      if (!fields.every(([column, value]) => row[column] === value)) continue;
+      if (match) throw new Error('The lookup matched more than one table row.');
+      match = row;
+    }
+    if (match) return rowRecord(source, match);
+  }
+  if (optional) return null;
+  throw new Error('The item was not found.');
+}
+
+function evaluator() {
+  let remaining = maxEvaluations;
+  const tick = (cost = 1) => {
+    remaining -= cost;
+    if (remaining < 0) throw new Error('This query exceeded its evaluation budget. Use a smaller source or simpler steps.');
+  };
+
+  function evaluate(node: Ast.TNode, environment: Environment): Value {
+    tick();
+    switch (node.kind) {
+      case Ast.NodeKind.LiteralExpression:
+        switch (node.literalKind) {
+          case Ast.LiteralKind.Null: return null;
+          case Ast.LiteralKind.Logical: return node.literal === 'true';
+          case Ast.LiteralKind.Numeric: return Number(node.literal);
+          case Ast.LiteralKind.Text: return decodeText(node.literal);
+          default: throw new Error(`Unsupported literal ${node.literalKind}.`);
+        }
+      case Ast.NodeKind.IdentifierExpression: {
+        if (node.inclusiveConstant) throw new Error('Recursive M bindings using @ are not supported yet.');
+        const name = identifier(node.identifier.literal);
+        const lookup = environment.get(name);
+        if (!lookup) throw new Error(`Unknown Power Query name "${name}".`);
+        return lookup();
+      }
+      case Ast.NodeKind.LetExpression: {
+        const local = new Map(environment);
+        const names = new Set<string>();
+        for (const binding of argsOf(node.variableList)) {
+          const name = identifier(binding.key.literal);
+          if (names.has(name)) throw new Error(`Duplicate query binding "${name}".`);
+          names.add(name);
+          let state: 'pending' | 'running' | 'ready' = 'pending';
+          let value: Value;
+          local.set(name, () => {
+            if (state === 'ready') return value;
+            if (state === 'running') throw new Error(`Circular query binding "${name}".`);
+            state = 'running';
+            const bindingScope = new Map(local);
+            const outer = environment.get(name);
+            if (outer) bindingScope.set(name, outer);
+            else bindingScope.delete(name);
+            value = evaluate(binding.value, bindingScope);
+            state = 'ready';
+            return value;
+          });
+        }
+        return evaluate(node.expression, local);
+      }
+      case Ast.NodeKind.ParenthesizedExpression: return evaluate(node.content, environment);
+      case Ast.NodeKind.ListExpression: return argsOf(node.content).map(child => evaluate(child, environment));
+      case Ast.NodeKind.RecordExpression: return new Map(argsOf(node.content).map(({ key, value }) => [
+        identifier(key.literal), () => evaluate(value, environment),
+      ]));
+      case Ast.NodeKind.IfExpression:
+        return evaluate(logical(evaluate(node.condition, environment)) ? node.trueExpression : node.falseExpression, environment);
+      case Ast.NodeKind.EachExpression:
+        return args => {
+          if (args.length !== 1) throw new Error('An each expression requires one argument.');
+          const scope = new Map(environment);
+          scope.set('_', () => args[0]);
+          return evaluate(node.paired, scope);
+        };
+      case Ast.NodeKind.TypePrimaryType:
+        if (node.paired.kind === Ast.NodeKind.PrimitiveType) return { kind: 'type', name: node.paired.primitiveTypeKind };
+        throw new Error('Only primitive column types are supported.');
+      case Ast.NodeKind.FieldSelector: {
+        const get = environment.get('_');
+        if (!get) throw new Error('An implicit field must be inside an each expression.');
+        return field(get(), node);
+      }
+      case Ast.NodeKind.RecursivePrimaryExpression: {
+        let value = evaluate(node.head, environment);
+        for (const operation of node.recursiveExpressions.elements) {
+          if (operation.kind === Ast.NodeKind.InvokeExpression) {
+            value = callable(value)(argsOf(operation.content).map(arg => evaluate(arg, environment)));
+          } else if (operation.kind === Ast.NodeKind.FieldSelector) {
+            value = field(value, operation);
+          } else if (operation.kind === Ast.NodeKind.ItemAccessExpression) {
+            value = item(value, evaluate(operation.content, environment), Boolean(operation.optionalConstant));
+          } else {
+            throw new Error(`Unsupported Power Query expression "${operation.kind}".`);
+          }
+        }
+        return value;
+      }
+      case Ast.NodeKind.UnaryExpression: {
+        let value = evaluate(node.typeExpression, environment);
+        for (const operator of [...node.operators.elements].reverse()) {
+          if (value === null && operator.constantKind !== 'not') continue;
+          switch (operator.constantKind) {
+            case '+': value = number(value); break;
+            case '-': value = -number(value); break;
+            case 'not': value = !logical(value); break;
+          }
+        }
+        return value;
+      }
+      case Ast.NodeKind.NullCoalescingExpression: return evaluate(node.left, environment) ?? evaluate(node.right, environment);
+      case Ast.NodeKind.ArithmeticExpression:
+      case Ast.NodeKind.RelationalExpression:
+      case Ast.NodeKind.EqualityExpression:
+      case Ast.NodeKind.LogicalExpression: {
+        const op = node.operatorConstant.constantKind;
+        const left = evaluate(node.left, environment);
+        if ((op === 'and' && left === false) || (op === 'or' && left === true)) return left;
+        return binary(op, left, evaluate(node.right, environment));
+      }
+      default: throw new Error(`Unsupported Power Query expression "${node.kind}".`);
+    }
+  }
+  return { evaluate, tick };
+}
+
+type WorkbookSources = ReadonlyMap<string, () => Scalar[][]>;
+
+export async function evaluatePowerQuery(source: string, rows: Scalar[][], hasHeader: boolean, workbookSources: WorkbookSources = new Map()): Promise<Scalar[][]> {
+  if (source.length > 65_536) throw new Error('Power Query source must be at most 65,536 characters.');
+  const parsed = await TaskUtils.tryLexParse(DefaultSettings, source);
+  if (parsed.resultKind !== ResultKind.Ok) throw new Error(parsed.error.message);
+  const { evaluate, tick } = evaluator();
+  const env: Environment = new Map();
+  env.set('Source', () => fromGrid(rows, hasHeader));
+  env.set('Int64.Type', () => ({ kind: 'type', name: 'Int64.Type' }));
+
+  const bind = (name: string, allowedArgs: number, fn: MFunction) => {
+    env.set(name, () => (args: Value[]) => {
+      tick();
+      if (args.length !== allowedArgs) throw new Error(`${name} requires ${allowedArgs} argument(s) in Clearcell.`);
+      return fn(args);
+    });
+  };
+  bind('#table', 2, ([headers, data]) => makeTable(list(headers).map(text), list(data).map(list)));
+  bind('Excel.CurrentWorkbook', 0, () => {
+    const sources = Array.from(workbookSources, ([name, load]) => {
+      const content: MTable = {
+        kind: 'table',
+        get columns() { return materialize().columns; },
+        get rows() { return materialize().rows; },
+      };
+      let cached: MTable | undefined;
+      function materialize() { return cached ??= fromGrid(load(), true); }
+      return [name, content];
+    });
+    return makeTable(['Name', 'Content'], sources);
+  });
+  bind('Table.SelectRows', 2, ([input, predicate]) => {
+    const source = table(input);
+    const check = callable(predicate);
+    tick(source.rows.length * Math.max(1, source.columns.length));
+    return makeTable(source.columns, source.rows.filter(row => {
+      const selected = check([rowRecord(source, row)]);
+      return selected !== null && logical(selected);
+    }));
+  });
+  bind('Table.SelectColumns', 2, ([input, columns]) => project(table(input), typeof columns === 'string' ? [columns] : list(columns).map(text)));
+  bind('Table.RemoveColumns', 2, ([input, columns]) => {
+    const source = table(input);
+    const removed = typeof columns === 'string' ? [columns] : list(columns).map(text);
+    removed.forEach(column => indexOf(source, column));
+    return project(source, source.columns.filter(column => !removed.includes(column)));
+  });
+  bind('Table.RenameColumns', 2, ([input, changes]) => {
+    const source = table(input);
+    const columns = [...source.columns];
+    const steps = list(changes);
+    const pairs = typeof steps[0] === 'string' ? [steps] : steps.map(list);
+    for (const pair of pairs) {
+      if (pair.length !== 2) throw new Error('Each rename needs the old and new column names.');
+      const column = columns.indexOf(text(pair[0]));
+      if (column < 0) throw new Error(`Column "${text(pair[0])}" was not found.`);
+      columns[column] = text(pair[1]);
+    }
+    return makeTable(columns, source.rows);
+  });
+  bind('Table.TransformColumnTypes', 2, ([input, transformations]) => {
+    const source = table(input);
+    const targets = new Map<number, string>();
+    for (const change of list(transformations).map(list)) {
+      if (change.length !== 2) throw new Error('Each type conversion needs a column name and a type.');
+      targets.set(indexOf(source, text(change[0])), typeName(change[1]));
+    }
+    tick(source.columns.length * source.rows.length);
+    return makeTable(source.columns, source.rows.map(row => row.map((value, column) =>
+      targets.has(column) ? convert(value, targets.get(column)!) : value)));
+  });
+  bind('Table.TransformColumns', 2, ([input, transformations]) => {
+    const source = table(input);
+    const targets = new Map<number, (value: Value) => Value>();
+    const steps = list(transformations);
+    const pairs = typeof steps[0] === 'string' ? [steps] : steps.map(list);
+    for (const change of pairs) {
+      if (change.length < 2 || change.length > 3) throw new Error('Each transformation needs a column name and a function.');
+      const fn = callable(change[1]);
+      const type = change.length === 3 ? typeName(change[2]) : 'any';
+      targets.set(indexOf(source, text(change[0])), value => convert(fn([value]), type));
+    }
+    tick(source.columns.length * source.rows.length);
+    return makeTable(source.columns, source.rows.map(row => row.map((value, column) => {
+      const apply = targets.get(column);
+      return apply ? apply(value) : value;
+    })));
+  });
+  bind('Table.AddColumn', 3, ([input, name, compute]) => {
+    const source = table(input);
+    const evaluateColumn = callable(compute);
+    const columns = [...source.columns, text(name)];
+    tick(columns.length * source.rows.length);
+    if (columns.length * source.rows.length > maxCells) throw new Error('This query exceeds the 250,000-cell table limit.');
+    return makeTable(columns, source.rows.map(row => [...row, evaluateColumn([rowRecord(source, row)])]));
+  });
+  bind('Table.RowCount', 1, ([input]) => table(input).rows.length);
+  bind('Table.FirstN', 2, ([input, count]) => {
+    const source = table(input);
+    const n = number(count);
+    if (!Number.isSafeInteger(n) || n < 0) throw new Error('Row count must be a nonnegative integer.');
+    return makeTable(source.columns, source.rows.slice(0, n));
+  });
+  bind('Text.Trim', 1, ([value]) => value === null ? null : text(value).trim());
+  bind('Text.Upper', 1, ([value]) => value === null ? null : text(value).toUpperCase());
+  bind('Text.Lower', 1, ([value]) => value === null ? null : text(value).toLowerCase());
+  bind('Text.From', 1, ([value]) => convert(value, 'text'));
+  bind('Number.From', 1, ([value]) => toNumber(value));
+
+  const output = table(evaluate(parsed.ast, env));
+  if (!output.columns.length) throw new Error('The result has no columns.');
+  return [output.columns, ...output.rows.map(row => row.map(cell => {
+    if (!isScalar(cell)) throw new Error('Expand lists, records, and tables into scalar columns before copying into a sheet.');
+    if (typeof cell === 'number' && !Number.isFinite(cell)) throw new Error('The result contains a non-finite number.');
+    return cell;
+  }))];
+}

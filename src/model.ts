@@ -120,8 +120,12 @@ export function parseDocument(text: string): Result<Document> {
     const queryIds = new Set<string>();
     for (const query of value.queries ?? []) {
       if (!record(query) || !validRangeSource(query, b.sheets) || typeof query.hasHeader !== 'boolean'
-        || !Array.isArray(query.steps) || !query.steps.length || !query.steps.every(isTransform)
         || queryIds.has(String(query.id))) throw new Error('Query data is invalid.');
+      if (query.language === 'm') {
+        if (typeof query.source !== 'string' || !query.source.trim()) throw new Error('Power Query source is invalid.');
+      } else if (query.language !== undefined || !Array.isArray(query.steps) || !query.steps.length || !query.steps.every(isTransform)) {
+        throw new Error('Query steps are invalid.');
+      }
       queryIds.add(String(query.id));
     }
     return { ok: true, value: value as unknown as Document };

@@ -1,11 +1,12 @@
 import ExcelJS from 'exceljs';
 import Papa from 'papaparse';
 import { CellValueType, DateSystem, type ICellData, type IStyleData, type IWorkbookData } from '@univerjs/core';
+import { extractDefinedNames, loadDefinedNames, writeDefinedNames } from './xlsx-names';
 import { blankWorkbook, cellText, documentFor, uid, type Document, type Result } from './model';
 
 const borders = ['none', 'thin', 'hair', 'dotted', 'dashed', 'dashDot', 'dashDotDot', 'double', 'medium', 'mediumDashed', 'mediumDashDot', 'mediumDashDotDot', 'slantDashDot', 'thick'] as const;
-const importNotice = 'Excel compatibility is partial: cells, formulas, basic styles, merges, dimensions, hidden sheets, and frozen panes are imported. Charts, pivots, macros, queries, external links, validation, conditional formats, names, and other workbook metadata are not imported. The original file is retained separately on this device.';
-export const exportNotice = 'XLSX exports include cells, formulas, basic styles, merges, dimensions, and frozen panes. Clearcell charts, pivot definitions, data queries, validation rules, conditional formats, images, and other plugin data require the .clearcell format. Excel will recalculate formulas when opened.';
+const importNotice = 'Excel compatibility is partial: cells, formulas, basic styles, merges, dimensions, hidden sheets, frozen panes, and defined names are imported. Charts, pivots, macros, queries, external links, validation, conditional formats, and other workbook metadata are not imported. The original file is retained separately on this device.';
+export const exportNotice = 'XLSX exports include cells, formulas, basic styles, merges, dimensions, frozen panes, and defined names. Clearcell charts, pivot definitions, data queries, validation rules, conditional formats, images, and other plugin data require the .clearcell format. Excel will recalculate formulas when opened.';
 
 function color(value: Partial<ExcelJS.Color> | undefined): string | undefined {
   return value?.argb ? `#${value.argb.slice(-6)}` : undefined;
@@ -71,7 +72,8 @@ function readScalar(cell: ICellData, value: ExcelJS.CellValue, date1904: boolean
 export async function importXlsx(bytes: ArrayBuffer, name: string): Promise<Result<Document>> {
   try {
     const excel = new ExcelJS.Workbook();
-    await excel.xlsx.load(bytes);
+    const source = await extractDefinedNames(bytes);
+    await excel.xlsx.load(source.bytes);
     if (!excel.worksheets.length) return { ok: false, error: 'This workbook has no worksheets.' };
     const book = blankWorkbook(name.replace(/\.xlsx$/i, ''));
     book.sheetOrder = []; book.sheets = {};
@@ -118,6 +120,8 @@ export async function importXlsx(bytes: ArrayBuffer, name: string): Promise<Resu
       const view = ws.views?.find(v => v.state === 'frozen');
       if (view?.state === 'frozen') sheet.freeze = { startRow: view.ySplit || -1, startColumn: view.xSplit || -1, xSplit: view.xSplit ?? 0, ySplit: view.ySplit ?? 0 };
     });
+    const omittedNames = loadDefinedNames(book, source.names);
+    if (omittedNames) warnings.push(`${omittedNames} defined name(s) with invalid or duplicate definitions were omitted.`);
     if (book.sheetOrder.every(id => book.sheets[id].hidden)) book.sheets[book.sheetOrder[0]].hidden = 0;
     return { ok: true, value: { ...documentFor(book), warnings } };
   } catch (error) { return { ok: false, error: `Cannot open this XLSX workbook: ${error instanceof Error ? error.message : 'invalid file'}` }; }
@@ -158,7 +162,7 @@ export async function exportXlsx(book: IWorkbookData): Promise<ArrayBuffer> {
     for (const range of source.mergeData ?? []) ws.mergeCells(range.startRow + 1, range.startColumn + 1, range.endRow + 1, range.endColumn + 1);
     if (source.freeze?.xSplit || source.freeze?.ySplit) ws.views = [{ state: 'frozen', xSplit: source.freeze.xSplit, ySplit: source.freeze.ySplit }];
   }
-  return await excel.xlsx.writeBuffer() as unknown as ArrayBuffer;
+  return writeDefinedNames(await excel.xlsx.writeBuffer() as unknown as ArrayBuffer, book);
 }
 
 export function importCsv(text: string, name: string): Result<Document> {

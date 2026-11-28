@@ -11,20 +11,22 @@ export const transforms = {
   lowercase: 'Lowercase text',
 } as const;
 export type Transform = keyof typeof transforms;
-export type QuerySpec = {
+type QuerySource = {
   id: string;
   title: string;
   sheetId: string;
   range: IRange;
-  steps: Transform[];
   hasHeader: boolean;
 };
+export type StepQuery = QuerySource & { language?: undefined; steps: Transform[] };
+export type PowerQuery = QuerySource & { language: 'm'; source: string };
+export type QuerySpec = StepQuery | PowerQuery;
 
 export function isTransform(value: unknown): value is Transform {
   return typeof value === 'string' && Object.hasOwn(transforms, value);
 }
 
-export function runQuery(rows: Scalar[][], query: Pick<QuerySpec, 'steps' | 'hasHeader'>): Scalar[][] {
+export function runQuery(rows: Scalar[][], query: Pick<StepQuery, 'steps' | 'hasHeader'>): Scalar[][] {
   const data = query.hasHeader ? rows.slice(1) : rows;
   const output = query.steps.reduce((result, step) => transform(result, step), data);
   return query.hasHeader && rows.length ? [rows[0], ...output] : output;

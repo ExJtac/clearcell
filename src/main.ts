@@ -1,6 +1,7 @@
 import { createUniver, LocaleType, mergeLocales } from '@univerjs/presets';
 import { CellValueType, CommandType, type ICellData, type IRange, type IWorksheetData } from '@univerjs/core';
 import { CalculationMode } from '@univerjs/sheets-formula';
+import { deserializeRangeWithSheet, isReferenceStringWithEffectiveColumn } from '@univerjs/engine-formula';
 import { UniverSheetsCorePreset } from '@univerjs/preset-sheets-core';
 import CoreEn from '@univerjs/preset-sheets-core/locales/en-US';
 import { UniverSheetsFilterPreset } from '@univerjs/preset-sheets-filter';
@@ -30,7 +31,7 @@ import { blankWorkbook, demoWorkbook, documentFor, parseDocument, uid, type Docu
 import { getSource, listDocuments, loadLast, saveDocument, saveSource } from './storage';
 import { exportCsv, exportNotice, exportXlsx, importCsv, importXlsx } from './exchange';
 import { exportSnapshot } from './export-snapshot';
-import { isTransform, parseAutomation, runQuery, transforms, type QuerySpec, type Scalar } from './analytics';
+import { isTransform, parseAutomation, runQuery, transforms, type PowerQuery, type QuerySpec, type Scalar, type StepQuery } from './analytics';
 import { aggregates, buildPivot, type Aggregate, type PivotSpec } from './pivot';
 import './style.css';
 
@@ -361,32 +362,60 @@ function showQueries(activeId?: string) {
   const active = queries.find(query => query.id === activeId) ?? queries[0];
   openPanel('Data queries', `
     <button id="query-new" class="primary full">＋ Query from selection</button>
+    <button id="m-query-new" class="quiet full">＋ Power Query (M)</button>
     ${active ? `
       <label>Saved query<select id="query-saved">${queries.map(query =>
         `<option value="${escape(query.id)}"${query.id === active.id ? ' selected' : ''}>${escape(query.title)}</option>`
       ).join('')}</select></label>
       <p>${escape(sourceLabel(active.sheetId, active.range))}</p>
-      <ol class="query-steps">${active.steps.map(step => `<li>${transforms[step]}</li>`).join('')}</ol>
+      ${active.language === 'm' ? '<p>Power Query (M)</p>' : `<ol class="query-steps">${active.steps.map(step => `<li>${transforms[step]}</li>`).join('')}</ol>`}
       <button id="query-run" class="primary full">Run and copy to new sheet</button>
       <div class="pivot-actions">
-        <button id="query-edit" class="quiet">Edit steps</button>
+        <button id="query-edit" class="quiet">${active.language === 'm' ? 'Edit M code' : 'Edit steps'}</button>
         <button id="query-remove" class="quiet">Remove</button>
       </div>
     ` : '<p>Select a worksheet range to save a sequence of transformations.</p>'}
   `);
   action('#query-new', () => {
     const { sheetId, range } = selected();
-    editQuery({ id: uid(), title: 'Data cleanup', sheetId, range: range.getRange(), steps: ['trim'], hasHeader: true });
+    editStepQuery({ id: uid(), title: 'Data cleanup', sheetId, range: range.getRange(), steps: ['trim'], hasHeader: true });
+  });
+  action('#m-query-new', () => {
+    const { sheetId, range } = selected();
+    editMQuery({
+      id: uid(), title: 'Power Query', sheetId, range: range.getRange(), hasHeader: true,
+      language: 'm', source: 'let\n    Result = Table.FirstN(Source, 10)\nin\n    Result',
+    });
   });
   if (!active) return;
   const saved = $<HTMLSelectElement>('#query-saved');
   saved.addEventListener('change', () => showQueries(saved.value));
-  action('#query-run', () => {
-    const rows = runQuery(rangeValues(active.sheetId, active.range), active);
-    addOutput('Query', rows, active.hasHeader);
-    toast('Query results copied to a new worksheet.');
+  action('#query-run', async () => {
+    const running = $<HTMLButtonElement>('#query-run');
+    const bookId = workbook().getId();
+    running.disabled = true;
+    try {
+      const source = rangeValues(active.sheetId, active.range);
+      const isM = active.language === 'm';
+      let rows: Scalar[][];
+      if (isM) {
+        const { evaluatePowerQuery } = await import('./power-query');
+        if (workbook().getId() !== bookId) throw new Error('The active workbook changed during the query.');
+        rows = await evaluatePowerQuery(active.source, source, active.hasHeader, namedQuerySources());
+      } else {
+        rows = runQuery(source, active);
+      }
+      if (workbook().getId() !== bookId) throw new Error('The active workbook changed during the query.');
+      addOutput('Query', rows, isM || active.hasHeader);
+      toast('Query results copied to a new worksheet.');
+    } finally {
+      running.disabled = false;
+    }
   });
-  action('#query-edit', () => editQuery(active));
+  action('#query-edit', () => {
+    if (active.language === 'm') editMQuery(active);
+    else editStepQuery(active);
+  });
   action('#query-remove', () => {
     current.queries = queries.filter(query => query.id !== active.id);
     markDirty();
@@ -394,7 +423,7 @@ function showQueries(activeId?: string) {
   });
 }
 
-function editQuery(query: QuerySpec) {
+function editStepQuery(query: StepQuery) {
   modal('Query steps', `
     <p>Steps run from top to bottom against the current source values.</p>
     <label>Name<input id="query-title" value="${escape(query.title)}" maxlength="100"></label>
@@ -434,19 +463,62 @@ function editQuery(query: QuerySpec) {
     list.querySelectorAll('select')[steps.length - 1].focus();
   });
   action('#query-save', () => {
-    const updated: QuerySpec = {
+    const updated: StepQuery = {
       ...query,
       title: $<HTMLInputElement>('#query-title').value.trim() || 'Data cleanup',
       hasHeader: $<HTMLInputElement>('#query-header').checked,
       steps,
     };
-    const queries = current.queries ?? [];
-    current.queries = queries.some(entry => entry.id === query.id)
-      ? queries.map(entry => entry.id === query.id ? updated : entry)
-      : [...queries, updated];
-    markDirty();
-    dialog.close();
-    showQueries(updated.id);
+    saveQuery(updated);
+  });
+}
+
+function saveQuery(updated: QuerySpec) {
+  const queries = current.queries ?? [];
+  current.queries = queries.some(entry => entry.id === updated.id)
+    ? queries.map(entry => entry.id === updated.id ? updated : entry)
+    : [...queries, updated];
+  markDirty();
+  dialog.close();
+  showQueries(updated.id);
+}
+
+function namedQuerySources(): ReadonlyMap<string, () => Scalar[][]> {
+  const book = workbook();
+  const sources = new Map<string, () => Scalar[][]>();
+  for (const name of book.getDefinedNames()) {
+    if (!name.isWorkbookScope() && name.getLocalSheetId()) continue;
+    const reference = name.getFormulaOrRefString();
+    if (!isReferenceStringWithEffectiveColumn(reference)) continue;
+    const parsed = deserializeRangeWithSheet(reference);
+    if (parsed.unitId && parsed.unitId !== book.getId()) continue;
+    const sheet = book.getSheetByName(parsed.sheetName);
+    if (!sheet) continue;
+    const id = sheet.getSheetId();
+    sources.set(name.getName(), () => rangeValues(id, parsed.range));
+  }
+  return sources;
+}
+
+function editMQuery(query: PowerQuery) {
+  modal('Power Query editor', `
+    <p><code>Source</code> reads the selected range. <code>Excel.CurrentWorkbook()</code> reads workbook-scoped named ranges with headers.</p>
+    <label>Name<input id="query-title" value="${escape(query.title)}" maxlength="100"></label>
+    <label class="checkbox-label"><input type="checkbox" id="query-header"> First row of Source is a header</label>
+    <label>M code<textarea id="m-query-source" rows="12" maxlength="65536" spellcheck="false">${escape(query.source)}</textarea></label>
+    <p class="fineprint">Supports local tables, column selection, removal, renaming and types, row filters, and computed columns. Results are written to a new worksheet.</p>
+    <button id="query-save" class="primary full">Save query</button>
+  `);
+  $<HTMLInputElement>('#query-header').checked = query.hasHeader;
+  action('#query-save', () => {
+    const source = $<HTMLTextAreaElement>('#m-query-source').value;
+    if (!source.trim()) throw new Error('Enter a Power Query expression.');
+    saveQuery({
+      ...query,
+      title: $<HTMLInputElement>('#query-title').value.trim() || 'Power Query',
+      hasHeader: $<HTMLInputElement>('#query-header').checked,
+      source,
+    });
   });
 }
 
@@ -471,7 +543,7 @@ action('#automate', () => {
   });
 });
 action('#help', () => {
-  modal('Room for every idea.', `<p>Clearcell is an independent spreadsheet application built on Univer. It is an early implementation, not a complete Microsoft Excel replacement.</p><div class="guide-grid"><section><h3>Make a workbook</h3><p>Double-click a cell to edit, or select it and type. Start a formula with =. Use the ribbon for formatting, filters, sorting, conditional formats, and validation. Right-click sheet tabs or row and column headers for more actions.</p></section><section><h3>Keep your work</h3><p>Changes autosave in this installation. Workbooks lists earlier files. Browser storage can be cleared, so download a .clearcell backup for durable portability.</p></section></div><h3>Compatibility</h3><p>Charts support column, line, and pie views. Pivot tables group a source selection by row and column fields, support five aggregates, and can copy results to a worksheet. Data queries run saved transformation steps and copy the current results to a new sheet. Automation supports explicit workbook actions.</p><p>Not implemented: VBA, Excel add-ins, Power Query/M, Power Pivot/DAX, external data connections, Excel PivotTable interchange and slicers, Solver, complete Excel file fidelity, collaboration, and comprehensive function parity certification.</p>${current.warnings.map(w => `<p class="compatibility-note">${escape(w)}</p>`).join('')}<p class="fineprint">${exportNotice}</p><button id="download-source" class="quiet">Download original imported file</button>`);
+  modal('Room for every idea.', `<p>Clearcell is an independent spreadsheet application built on Univer. It is an early implementation, not a complete Microsoft Excel replacement.</p><div class="guide-grid"><section><h3>Make a workbook</h3><p>Double-click a cell to edit, or select it and type. Start a formula with =. Use the ribbon for formatting, filters, sorting, conditional formats, and validation. Right-click sheet tabs or row and column headers for more actions.</p></section><section><h3>Keep your work</h3><p>Changes autosave in this installation. Workbooks lists earlier files. Browser storage can be cleared, so download a .clearcell backup for durable portability.</p></section></div><h3>Compatibility</h3><p>Charts support column, line, and pie views. Pivot tables group a source selection by row and column fields, support five aggregates, and can copy results to a worksheet. Data queries run saved transformation steps and copy the current results to a new sheet. Automation supports explicit workbook actions.</p><p>Not implemented: VBA, Excel add-ins, advanced M functions and connectors, Power Pivot/DAX, external data connections, Excel PivotTable interchange and slicers, Solver, complete Excel file fidelity, collaboration, and comprehensive function parity certification.</p>${current.warnings.map(w => `<p class="compatibility-note">${escape(w)}</p>`).join('')}<p class="fineprint">${exportNotice}</p><button id="download-source" class="quiet">Download original imported file</button>`);
   action('#download-source', async () => { const source = await getSource(current.workbook.id); if (!source) throw new Error('This workbook has no original imported file.'); download(source, source.name, source.type); });
 });
 window.addEventListener('beforeunload', event => { if (dirty) { event.preventDefault(); event.returnValue = ''; } });
