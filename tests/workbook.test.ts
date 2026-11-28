@@ -3,16 +3,27 @@ import ExcelJS from 'exceljs';
 import { DateSystem } from '@univerjs/core';
 import { blankWorkbook, demoWorkbook, documentFor, parseDocument } from '../src/model';
 import { exportCsv, exportXlsx, importCsv, importXlsx } from '../src/exchange';
-import { parseAutomation, pivot, transform } from '../src/analytics';
+import { parseAutomation, transform } from '../src/analytics';
+import { buildPivot, type PivotLayout } from '../src/pivot';
 
 describe('portable workbook boundary', () => {
   it('retains styles, formulas, charts, and plugin resources in native files', () => {
     const doc = documentFor(demoWorkbook());
     doc.workbook.resources = [{ name: 'conditional-formatting', data: '{"rules":[1]}' }];
     doc.charts.push({ id: 'chart1', sheetId: doc.workbook.sheetOrder[0], title: 'Revenue', type: 'bar', range: { startRow: 3, endRow: 6, startColumn: 0, endColumn: 3 } });
+    doc.pivots = [{ id: 'pivot1', title: 'Revenue', sheetId: doc.workbook.sheetOrder[0],
+      range: { startRow: 3, endRow: 6, startColumn: 0, endColumn: 3 },
+      rowField: 0, columnField: null, valueField: 1, aggregate: 'sum', totals: true }];
     expect(parseDocument(JSON.stringify(doc))).toEqual({ ok: true, value: doc });
   });
   it.each(['null', '[]', '{', '{"format":"clearcell","version":2}', '{"format":"clearcell","version":1,"workbook":{}}'])('rejects malformed input: %s', text => expect(parseDocument(text).ok).toBe(false));
+  it('rejects a pivot field outside its source range', () => {
+    const doc = documentFor(demoWorkbook());
+    doc.pivots = [{ id: 'pivot1', title: 'Revenue', sheetId: doc.workbook.sheetOrder[0],
+      range: { startRow: 3, endRow: 6, startColumn: 0, endColumn: 3 },
+      rowField: 0, columnField: 4, valueField: 1, aggregate: 'sum', totals: true }];
+    expect(parseDocument(JSON.stringify(doc))).toEqual({ ok: false, error: 'Pivot table data is invalid.' });
+  });
   it('rejects dangling sheets and invalid cells', () => {
     const doc = documentFor(demoWorkbook());
     doc.workbook.sheetOrder.push('missing');
@@ -72,13 +83,24 @@ describe('Excel and CSV interchange', () => {
 });
 
 describe('analytics and automation', () => {
-  const rows = [['Region', 'Revenue'], ['West', 10], ['East', 5], ['West', 20], ['East', null]];
-  it('groups and aggregates numeric data while ignoring empty values', () => {
-    expect(pivot(rows, 0, 1, 'sum')).toEqual([['Region', 'SUM of Revenue'], ['West', 30], ['East', 5]]);
-    expect(pivot(rows, 0, 1, 'average')[1]).toEqual(['West', 15]);
-    expect(pivot(rows, 0, 1, 'count')[2]).toEqual(['East', 1]);
+  const rows = [['Region', 'Product', 'Revenue'], ['West', 'A', 10], ['East', 'A', 5],
+    ['West', 'A', 20], ['West', 'B', 60], ['East', 'B', null]];
+  const layout: PivotLayout = { rowField: 0, columnField: 1, valueField: 2, aggregate: 'sum', totals: true };
+  it('aggregates a cross-tab and calculates weighted grand averages from source rows', () => {
+    expect(buildPivot(rows, layout)).toEqual([
+      ['Region', 'A', 'B', 'Grand total'], ['West', 30, 60, 90], ['East', 5, 0, 5], ['Grand total', 35, 60, 95],
+    ]);
+    expect(buildPivot(rows, { ...layout, aggregate: 'average' })).toEqual([
+      ['Region', 'A', 'B', 'Grand total'], ['West', 15, 60, 30], ['East', 5, null, 5],
+      ['Grand total', 35 / 3, 60, 23.75],
+    ]);
+    expect(buildPivot(rows, { ...layout, columnField: null, aggregate: 'count', totals: false }))
+      .toEqual([['Region', 'Count nonempty of Revenue'], ['West', 3], ['East', 1]]);
   });
-  it('does not conflate text with numbers when grouping', () => { expect(pivot([['Key','Value'], [1,2], ['1',3]], 0, 1, 'sum')).toHaveLength(3); });
+  it('keeps category types distinct and separates missing intersections from zeroes', () => {
+    expect(buildPivot([['Row', 'Column', 'Value'], [1, 'A', 0], ['1', 'B', 3], ['', 'B', 5]],
+      { ...layout, totals: false })).toEqual([['Row', 'A', 'B'], [1, 0, null], ['1', null, 3], ['(blank)', null, 5]]);
+  });
   it('transforms data without mutating the source', () => {
     const data = [[' a ', '20'], [' a ', '20'], ['', null]];
     expect(transform(data, 'trim')[0]).toEqual(['a', '20']);

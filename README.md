@@ -25,7 +25,7 @@ npm run desktop
 - Edit cells directly or use the formula bar. Formulas begin with `=`. Use the editor ribbon and context menus for formatting, rows/columns, worksheets, sorting, filtering, validation, conditional formatting, images, and hyperlinks.
 - **Workbooks** lists documents saved on this device. **New** and **Sample** preserve the previous workbook in that list.
 - **Chart** creates column, line, or pie charts from a selected table. The first row provides series names and the first column provides labels. Charts use fixed cell addresses; reopen or refresh the panel after changing data. They do not yet follow inserted/deleted source rows or columns.
-- **Summarize** groups a selected table by one field and writes a static sum, count, average, minimum, or maximum summary into a new worksheet. This is not an Excel PivotTable implementation.
+- **Pivot tables** saves a view with row and optional column fields, grand totals, and sum, count, average, minimum, or maximum. Refresh reads the selected source addresses again. Copy to new sheet creates a snapshot of the current results. Pivot definitions are stored in .clearcell files. The source addresses are fixed and do not adjust after row or column insertion or deletion.
 - **Transform** trims, changes text case, converts numeric text, or removes duplicate/empty rows into a new sheet. Results are values; source formulas and formatting remain in the original sheet. Numeric conversion is explicit because leading zeroes and identifiers can change.
 - **Automate** executes validated JSON steps against named sheets. `set`, `bold`, `currency`, and `percent` are supported. These actions are not VBA or Office Scripts. Steps are individually undoable; execution is not a single atomic transaction.
 - **Download** exports a native `.clearcell` workbook, a partially compatible `.xlsx`, or the current sheet's values as CSV.
@@ -34,7 +34,7 @@ npm run desktop
 
 Workbook snapshots and original imported files are kept in IndexedDB, isolated by browser profile/site origin or desktop installation. There is no workbook upload, account sync, or collaboration server. Use one editing instance per workbook. Download a native backup before clearing browser data or moving devices. The local preview and hosted application have separate stores.
 
-Native files preserve the engine snapshot, including registered plugin resources, and Clearcell chart definitions. They have a versioned envelope validated before loading. Imported files receive a new identity so opening a backup does not overwrite a saved workbook. Malformed XLSX and native files are rejected.
+Native files preserve the engine snapshot, including registered plugin resources, and Clearcell chart and pivot definitions. They have a versioned envelope validated before loading. Imported files receive a new identity so opening a backup does not overwrite a saved workbook. Malformed XLSX and native files are rejected.
 
 XLSX exchange preserves cell values, formulas, basic font/fill/border/alignment/number styles, merges, dimensions, worksheet visibility, date systems, and frozen panes. Shared formulas are expanded through the formula engine on export. Dates retain their 1900/1904 system. Excel is instructed to recalculate on open. Theme-dependent colors, rich-text runs, charts, images, pivots, macros, queries, external links, names, validation, conditional formats, and other metadata are not fully mapped. The original imported file is retained and downloadable through **Guide**; it is not modified or merged with exported changes. Do not use XLSX export as a lossless archival format.
 
@@ -45,15 +45,16 @@ CSV import preserves all text, including leading zeroes, large identifiers, and 
 ```sh
 npm test
 npm run build
+npm run test:desktop
 ```
 
 Tests exercise real XLSX bytes, both date systems, shared formulas, CSV quoting/newlines, malformed native files, analytics, automation validation, and the actual Univer calculation engine. The formula regression covers representative arithmetic, aggregation, conditional, lookup, text, date, error, and dependency-recalculation behavior. It does **not** establish correctness for every Excel function or workbook.
 
-The workflow in `.github/workflows/verify.yml` is ready to run tests and package on macOS, Windows, and Linux when this project is placed in a GitHub repository. A workflow definition is not evidence that those platforms have passed.
+The Electron smoke test starts the desktop app with a temporary profile and verifies the editor canvas, IndexedDB autosave, and a calculated total. It passed on macOS ARM64. The workflow in `.github/workflows/verify.yml` runs the tests and packages the desktop app on macOS, Windows, and Linux. Windows and Linux still need passing runtime results.
 
 ## Remaining Excel compatibility
 
-Not implemented: VBA runtime/project round-trips, Excel/COM add-ins, Power Query/M and connectors, Power Pivot/DAX/data models, full interactive pivots and slicers, full chart families, Solver/what-if tools, complete OOXML fidelity, real-time collaboration, comprehensive printing/page setup, and comprehensive accessibility/mobile support. Browser compatibility and native packages need verification on each supported operating system and browser. Full feature parity is not claimed.
+Not implemented: VBA runtime/project round-trips, Excel/COM add-ins, Power Query/M and connectors, Power Pivot/DAX/data models, Excel PivotTable interchange, multi-field pivot hierarchies, and slicers, full chart families, Solver/what-if tools, complete OOXML fidelity, real-time collaboration, comprehensive printing/page setup, and comprehensive accessibility/mobile support. Browser compatibility and native packages need verification on each supported operating system and browser. Full feature parity is not claimed.
 
 ## Components
 

@@ -1,7 +1,8 @@
 import { LocaleType, type IWorkbookData, type ICellData, type IRange } from '@univerjs/core';
+import { isPivotLayout, type PivotSpec } from './pivot';
 
 export type ChartSpec = { id: string; title: string; sheetId: string; range: IRange; type: 'bar' | 'line' | 'pie' };
-export type Document = { format: 'clearcell'; version: 1; workbook: IWorkbookData; charts: ChartSpec[]; updatedAt: string; warnings: string[] };
+export type Document = { format: 'clearcell'; version: 1; workbook: IWorkbookData; charts: ChartSpec[]; pivots?: PivotSpec[]; updatedAt: string; warnings: string[] };
 export type Result<T> = { ok: true; value: T } | { ok: false; error: string };
 export const uid = () => crypto.randomUUID();
 
@@ -69,6 +70,16 @@ function record(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+function validRangeSource(source: Record<string, unknown>, sheets: Record<string, unknown>): boolean {
+  if (typeof source.id !== 'string' || !source.id || typeof source.title !== 'string'
+    || typeof source.sheetId !== 'string' || !Object.hasOwn(sheets, source.sheetId)) return false;
+  const range = source.range;
+  return record(range)
+    && ['startRow', 'endRow', 'startColumn', 'endColumn'].every(key => Number.isSafeInteger(range[key]) && Number(range[key]) >= 0)
+    && Number(range.endRow) >= Number(range.startRow)
+    && Number(range.endColumn) >= Number(range.startColumn);
+}
+
 /** Validate the persisted boundary before passing a snapshot to the editor. Unknown plugin fields are retained. */
 export function parseDocument(text: string): Result<Document> {
   try {
@@ -91,10 +102,18 @@ export function parseDocument(text: string): Result<Document> {
       }
     }
     if (!Array.isArray(value.charts) || !Array.isArray(value.warnings) || !value.warnings.every(w => typeof w === 'string') || typeof value.updatedAt !== 'string') throw new Error('Workbook metadata is invalid.');
+    if (value.pivots !== undefined && !Array.isArray(value.pivots)) throw new Error('Pivot table data is invalid.');
     for (const chart of value.charts) {
-      if (!record(chart) || typeof chart.id !== 'string' || typeof chart.title !== 'string' || typeof chart.sheetId !== 'string' || !Object.hasOwn(b.sheets, chart.sheetId) || !['bar','line','pie'].includes(String(chart.type)) || !record(chart.range)) throw new Error('Chart data is invalid.');
-      const range = chart.range;
-      if (!['startRow','endRow','startColumn','endColumn'].every(k => Number.isSafeInteger(range[k]) && Number(range[k]) >= 0) || Number(range.endRow) < Number(range.startRow) || Number(range.endColumn) < Number(range.startColumn)) throw new Error('Chart range is invalid.');
+      if (!record(chart) || !validRangeSource(chart, b.sheets) || !['bar','line','pie'].includes(String(chart.type))) {
+        throw new Error('Chart data is invalid.');
+      }
+    }
+    const pivotIds = new Set<string>();
+    for (const pivot of value.pivots ?? []) {
+      if (!record(pivot) || !validRangeSource(pivot, b.sheets) || !record(pivot.range)
+        || !isPivotLayout(pivot, Number(pivot.range.endColumn) - Number(pivot.range.startColumn) + 1)
+        || pivotIds.has(String(pivot.id))) throw new Error('Pivot table data is invalid.');
+      pivotIds.add(String(pivot.id));
     }
     return { ok: true, value: value as unknown as Document };
   } catch (error) { return { ok: false, error: error instanceof Error ? error.message : 'Cannot read workbook.' }; }

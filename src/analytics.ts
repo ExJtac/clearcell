@@ -1,30 +1,4 @@
 export type Scalar = string | number | boolean | null;
-export type Aggregate = 'sum' | 'count' | 'average' | 'min' | 'max';
-
-/** Values retain their types in grouping keys: the number 1 is not the text "1". */
-export function pivot(rows: Scalar[][], groupColumn: number, valueColumn: number, aggregate: Aggregate): (string | number | boolean)[][] {
-  if (!rows.length || groupColumn < 0 || valueColumn < 0 || groupColumn >= rows[0].length || valueColumn >= rows[0].length) throw new Error('Choose valid columns.');
-  const groups = new Map<string, { label: Scalar; count: number; values: number[] }>();
-  for (const row of rows.slice(1)) {
-    const label = row[groupColumn] ?? null;
-    const key = JSON.stringify([typeof label, label]);
-    const group = groups.get(key) ?? { label, count: 0, values: [] };
-    const value = row[valueColumn];
-    if (value != null && value !== '') group.count++;
-    if (typeof value === 'number' && Number.isFinite(value)) group.values.push(value);
-    groups.set(key, group);
-  }
-  return [[String(rows[0][groupColumn] ?? 'Group'), `${aggregate.toUpperCase()} of ${rows[0][valueColumn] ?? 'Value'}`], ...Array.from(groups.values(), group => {
-    const n = group.values;
-    let result: number | string = '';
-    if (aggregate === 'count') result = group.count;
-    else if (aggregate === 'sum') result = n.reduce((a, b) => a + b, 0);
-    else if (n.length && aggregate === 'average') result = n.reduce((a, b) => a + b, 0) / n.length;
-    else if (n.length) result = n.reduce((a, b) => aggregate === 'min' ? Math.min(a, b) : Math.max(a, b));
-    return [group.label ?? '(blank)', result];
-  })];
-}
-
 export type Transform = 'trim' | 'uppercase' | 'lowercase' | 'numbers' | 'deduplicate' | 'nonempty';
 export function transform(rows: Scalar[][], operation: Transform): Scalar[][] {
   if (operation === 'deduplicate') {

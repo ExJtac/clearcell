@@ -12,7 +12,8 @@
     "test": "vitest run",
     "desktop": "electron .",
     "package:desktop": "npm run build && electron-builder --dir",
-    "dist:desktop": "npm run build && electron-builder"
+    "dist:desktop": "npm run build && electron-builder",
+    "test:desktop": "electron tests/desktop-smoke.cjs"
   },
   "build": {
     "appId": "app.clearcell.desktop",
