@@ -71,6 +71,36 @@ describe('Excel and CSV interchange', () => {
     const roundTrip = new ExcelJS.Workbook(); await roundTrip.xlsx.load(await exportXlsx(result.value.workbook));
     expect(roundTrip.worksheets[0].getCell('A1').value).toEqual(new Date('2024-01-01T00:00:00Z'));
   });
+  it('preserves Excel date serials around the 1900 leap-day boundary, including cached formulas', async () => {
+    const excel = new ExcelJS.Workbook();
+    const sheet = excel.addWorksheet('Calendar');
+    const serials = [0, 1, 59, 60, 61, 61.5];
+    for (const [r, serial] of serials.entries()) {
+      sheet.getCell(r + 1, 1).value = serial;
+      sheet.getCell(r + 1, 1).numFmt = 'yyyy-mm-dd hh:mm:ss';
+      sheet.getCell(r + 1, 2).value = { formula: `A${r + 1}`, result: serial };
+      sheet.getCell(r + 1, 2).numFmt = 'yyyy-mm-dd hh:mm:ss';
+    }
+    const result = await importXlsx(await excel.xlsx.writeBuffer() as unknown as ArrayBuffer, 'calendar.xlsx');
+    if (!result.ok) throw new Error(result.error);
+    const book = result.value.workbook;
+    const data = book.sheets[book.sheetOrder[0]].cellData!;
+    expect(serials.map((_, r) => [data[r][0].v, data[r][1].v])).toEqual(serials.map(serial => [serial, serial]));
+    const second = await importXlsx(await exportXlsx(book), 'calendar-export.xlsx');
+    if (!second.ok) throw new Error(second.error);
+    const returned = second.value.workbook.sheets[second.value.workbook.sheetOrder[0]].cellData!;
+    expect(serials.map((_, r) => [returned[r][0].v, returned[r][1].v])).toEqual(serials.map(serial => [serial, serial]));
+  });
+  it('keeps styled blank cells blank without converting literal empty text to blank', async () => {
+    const book = blankWorkbook();
+    book.sheets[book.sheetOrder[0]].cellData = { 0: { 0: { s: { bg: { rgb: '#113355' } } }, 1: { v: '' } } };
+    const excel = new ExcelJS.Workbook();
+    await excel.xlsx.load(await exportXlsx(book));
+    const sheet = excel.worksheets[0];
+    expect(sheet.getCell('A1').value).toBeNull();
+    expect(sheet.getCell('A1').fill).toMatchObject({ fgColor: { argb: 'FF113355' } });
+    expect(sheet.getCell('B1').value).toBe('');
+  });
   it('fails closed on non-XLSX bytes', async () => expect((await importXlsx(new Uint8Array([1, 2, 3]).buffer, 'bad.xlsx')).ok).toBe(false));
   it('preserves CSV quotes, newlines, identifiers, formula-like text, and Unicode', () => {
     const text = 'ID,Note,Formula\r\n0012,"hello,\nworld",=1+2\r\n9007199254740993,"He said ""hi""",λ';

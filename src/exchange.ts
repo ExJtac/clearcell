@@ -1,6 +1,6 @@
 import ExcelJS from 'exceljs';
 import Papa from 'papaparse';
-import { DateSystem, type ICellData, type IStyleData, type IWorkbookData } from '@univerjs/core';
+import { CellValueType, DateSystem, type ICellData, type IStyleData, type IWorkbookData } from '@univerjs/core';
 import { blankWorkbook, cellText, documentFor, uid, type Document, type Result } from './model';
 
 const borders = ['none', 'thin', 'hair', 'dotted', 'dashed', 'dashDot', 'dashDotDot', 'double', 'medium', 'mediumDashed', 'mediumDashDot', 'mediumDashDotDot', 'slantDashDot', 'thick'] as const;
@@ -43,6 +43,31 @@ function importStyle(cell: ExcelJS.Cell): IStyleData {
   return style;
 }
 
+// ExcelJS maps a numeric date serial to UTC milliseconds when reading OOXML.
+// Reverse that mapping without applying an additional leap-year correction.
+function dateSerial(value: Date, date1904: boolean): number {
+  return value.getTime() / 86_400_000 + (date1904 ? 24107 : 25569);
+}
+
+function readScalar(cell: ICellData, value: ExcelJS.CellValue, date1904: boolean): void {
+  if (value instanceof Date) {
+    cell.v = dateSerial(value, date1904);
+    cell.t = CellValueType.NUMBER;
+  } else if (typeof value === 'string') {
+    cell.v = value;
+    cell.t = CellValueType.STRING;
+  } else if (typeof value === 'number') {
+    cell.v = value;
+    cell.t = CellValueType.NUMBER;
+  } else if (typeof value === 'boolean') {
+    cell.v = value;
+    cell.t = CellValueType.BOOLEAN;
+  } else if (value && 'error' in value) {
+    cell.v = value.error;
+    cell.t = CellValueType.STRING;
+  }
+}
+
 export async function importXlsx(bytes: ArrayBuffer, name: string): Promise<Result<Document>> {
   try {
     const excel = new ExcelJS.Workbook();
@@ -50,7 +75,8 @@ export async function importXlsx(bytes: ArrayBuffer, name: string): Promise<Resu
     if (!excel.worksheets.length) return { ok: false, error: 'This workbook has no worksheets.' };
     const book = blankWorkbook(name.replace(/\.xlsx$/i, ''));
     book.sheetOrder = []; book.sheets = {};
-    book.dateSystem = excel.properties.date1904 ? DateSystem.Date1904 : DateSystem.Date1900;
+    const date1904 = Boolean(excel.properties.date1904);
+    book.dateSystem = date1904 ? DateSystem.Date1904 : DateSystem.Date1900;
     const warnings = [importNotice];
     excel.eachSheet(ws => {
       const id = uid(); book.sheetOrder.push(id);
@@ -72,18 +98,13 @@ export async function importXlsx(bytes: ArrayBuffer, name: string): Promise<Resu
           const value = cell.value;
           if (cell.formula) {
             data.f = '=' + cell.formula;
-            const result = cell.result;
-            if (typeof result === 'string' || typeof result === 'number' || typeof result === 'boolean') data.v = result;
-          } else if (value instanceof Date) {
-            data.v = value.getTime() / 86400000 + (excel.properties.date1904 ? 24107 : 25569);
-            if (!excel.properties.date1904 && data.v < 61) data.v -= 1;
-            data.t = 2;
-          } else if (typeof value === 'object' && value !== null) {
-            if ('richText' in value) { data.v = value.richText.map(run => run.text).join(''); data.t = 1; }
-            else if ('text' in value) { data.v = value.text; data.t = 1; }
-            else if ('error' in value) { data.v = value.error; data.t = 1; }
-          } else if (value != null) {
-            data.v = value; data.t = typeof value === 'number' ? 2 : typeof value === 'boolean' ? 3 : 1;
+            readScalar(data, cell.result, date1904);
+          } else if (value && typeof value === 'object' && 'richText' in value) {
+            readScalar(data, value.richText.map(run => run.text).join(''), date1904);
+          } else if (value && typeof value === 'object' && 'text' in value) {
+            readScalar(data, value.text, date1904);
+          } else {
+            readScalar(data, value, date1904);
           }
           (sheet.cellData[rn - 1] ??= {})[cn - 1] = data;
         });
@@ -126,8 +147,8 @@ export async function exportXlsx(book: IWorkbookData): Promise<ArrayBuffer> {
     for (const [r, row] of Object.entries(source.cellData ?? {})) for (const [c, data] of Object.entries(row as Record<string, ICellData | null>)) {
       if (!data) continue;
       const target = ws.getCell(Number(r) + 1, Number(c) + 1);
-      const value = cellText(data);
-      target.value = data.f ? { formula: data.f.replace(/^=/, ''), result: value === '' ? undefined : value } : value;
+      const value = data.p?.body?.dataStream ? cellText(data) : data.v ?? null;
+      target.value = data.f ? { formula: data.f.replace(/^=/, ''), result: value ?? undefined } : value;
       const resolve = (s: IStyleData | string | null | undefined | void) => typeof s === 'string' ? book.styles[s] ?? {} : s ?? {};
       const style = { ...resolve(book.defaultStyle), ...resolve(source.defaultStyle), ...resolve(source.columnData?.[Number(c)]?.s), ...resolve(source.rowData?.[Number(r)]?.s), ...resolve(data.s) };
       exportStyle(style, target);
