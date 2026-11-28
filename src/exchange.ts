@@ -5,7 +5,7 @@ import { blankWorkbook, cellText, documentFor, uid, type Document, type Result }
 
 const borders = ['none', 'thin', 'hair', 'dotted', 'dashed', 'dashDot', 'dashDotDot', 'double', 'medium', 'mediumDashed', 'mediumDashDot', 'mediumDashDotDot', 'slantDashDot', 'thick'] as const;
 const importNotice = 'Excel compatibility is partial: cells, formulas, basic styles, merges, dimensions, hidden sheets, and frozen panes are imported. Charts, pivots, macros, queries, external links, validation, conditional formats, names, and other workbook metadata are not imported. The original file is retained separately on this device.';
-export const exportNotice = 'XLSX exports include cells, formulas, basic styles, merges, dimensions, and frozen panes. Clearcell charts, pivot definitions, validation rules, conditional formats, images, and other plugin data require the .clearcell format. Excel will recalculate formulas when opened.';
+export const exportNotice = 'XLSX exports include cells, formulas, basic styles, merges, dimensions, and frozen panes. Clearcell charts, pivot definitions, data queries, validation rules, conditional formats, images, and other plugin data require the .clearcell format. Excel will recalculate formulas when opened.';
 
 function color(value: Partial<ExcelJS.Color> | undefined): string | undefined {
   return value?.argb ? `#${value.argb.slice(-6)}` : undefined;

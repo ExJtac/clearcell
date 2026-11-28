@@ -30,7 +30,7 @@ import { blankWorkbook, demoWorkbook, documentFor, parseDocument, uid, type Docu
 import { getSource, listDocuments, loadLast, saveDocument, saveSource } from './storage';
 import { exportCsv, exportNotice, exportXlsx, importCsv, importXlsx } from './exchange';
 import { exportSnapshot } from './export-snapshot';
-import { parseAutomation, transform, type Scalar, type Transform } from './analytics';
+import { isTransform, parseAutomation, runQuery, transforms, type QuerySpec, type Scalar } from './analytics';
 import { aggregates, buildPivot, type Aggregate, type PivotSpec } from './pivot';
 import './style.css';
 
@@ -43,7 +43,7 @@ app.innerHTML = `
     <div class="top-actions"><button id="library" class="quiet">Workbooks</button><button id="open" class="quiet">Open file</button><button id="download" class="primary">↓ Download <span class="desktop-label">workbook</span></button></div>
   </header>
   <nav class="workspace-tools" aria-label="Workbook tools">
-    <div class="tool-group"><button id="new">＋ New</button><button id="sample">Sample</button><span class="divider"></span><button id="chart">▥ Chart</button><button id="pivot">▦ Pivot tables</button><button id="transform">⇄ Transform</button><button id="automate">⌘ Automate</button></div>
+    <div class="tool-group"><button id="new">＋ New</button><button id="sample">Sample</button><span class="divider"></span><button id="chart">▥ Chart</button><button id="pivot">▦ Pivot tables</button><button id="transform">⇄ Queries</button><button id="automate">⌘ Automate</button></div>
     <div class="tool-group"><span class="local-badge"><span></span>Local workspace</span><button id="help" aria-label="Help and compatibility">ⓘ Guide</button></div>
   </nav>
   <div id="notice" class="notice" hidden></div>
@@ -85,6 +85,7 @@ function snapshot(): Document {
     workbook: data,
     charts: current.charts.filter(chart => Object.hasOwn(data.sheets, chart.sheetId)),
     pivots: current.pivots?.filter(pivot => Object.hasOwn(data.sheets, pivot.sheetId)),
+    queries: current.queries?.filter(query => Object.hasOwn(data.sheets, query.sheetId)),
     updatedAt: new Date().toISOString(),
   });
 }
@@ -133,6 +134,14 @@ function openPanel(title: string, body: string) {
   panel.innerHTML = `<div class="panel-heading"><div><div class="eyebrow">YOUR WORKBOOK</div><h2>${title}</h2></div><button id="close-panel" aria-label="Close panel">×</button></div>${body}`;
   action('#close-panel', closePanel);
 }
+function sourceLabel(sheetId: string, range: IRange): string {
+  const sheet = workbook().getSheetBySheetId(sheetId);
+  if (!sheet || range.endRow >= sheet.getMaxRows() || range.endColumn >= sheet.getMaxColumns()) {
+    return 'Source range unavailable';
+  }
+  return `${sheet.getSheetName()} · ${sheet.getRange(range).getA1Notation()}`;
+}
+
 function rangeValues(sheetId: string, range: IRange): Scalar[][] {
   const sheet = workbook().getSheetBySheetId(sheetId);
   if (!sheet || range.endRow >= sheet.getMaxRows() || range.endColumn >= sheet.getMaxColumns()) {
@@ -150,7 +159,7 @@ function selected() {
   return { range, values: rangeValues(sheetId, range.getRange()), sheetId };
 }
 
-function addOutput(name: string, rows: Scalar[][]) {
+function addOutput(name: string, rows: Scalar[][], hasHeader = true) {
   if (!rows.length || !rows[0].length) throw new Error('No output rows.');
   const book = workbook();
   const names = new Set(book.getSheets().map(sheet => sheet.getSheetName().toLowerCase()));
@@ -166,7 +175,7 @@ function addOutput(name: string, rows: Scalar[][]) {
       if (value === null) return;
       const t = typeof value === 'number' ? CellValueType.NUMBER
         : typeof value === 'boolean' ? CellValueType.BOOLEAN : CellValueType.STRING;
-      cells[c] = { v: value, t, ...(r === 0 ? { s: { bl: 1 } } : {}) };
+      cells[c] = { v: value, t, ...(hasHeader && r === 0 ? { s: { bl: 1 } } : {}) };
     });
     cellData[r] = cells;
   });
@@ -196,7 +205,7 @@ $<HTMLInputElement>('#file').addEventListener('change', async event => {
 });
 
 action('#download', () => {
-  modal('Take your work with you.', `<p>Choose a format. A Clearcell workbook preserves the editor snapshot, charts, and pivot definitions.</p><div class="format-options"><button id="save-native"><strong>Clearcell workbook</strong><span>.clearcell · complete app data</span></button><button id="save-xlsx"><strong>Excel workbook</strong><span>.xlsx · partial compatibility</span></button><button id="save-csv"><strong>CSV data</strong><span>.csv · active sheet values only</span></button></div><p class="fineprint">${exportNotice}</p>`);
+  modal('Take your work with you.', `<p>Choose a format. A Clearcell workbook preserves the editor snapshot, charts, pivot definitions, and data queries.</p><div class="format-options"><button id="save-native"><strong>Clearcell workbook</strong><span>.clearcell · complete app data</span></button><button id="save-xlsx"><strong>Excel workbook</strong><span>.xlsx · partial compatibility</span></button><button id="save-csv"><strong>CSV data</strong><span>.csv · active sheet values only</span></button></div><p class="fineprint">${exportNotice}</p>`);
   action('#save-native', () => { download(JSON.stringify(snapshot()), filename('clearcell'), 'application/json'); dialog.close(); toast('Workbook download started.'); });
   action('#save-xlsx', async () => { const button = $<HTMLButtonElement>('#save-xlsx'); button.disabled = true; try { download(await exportXlsx(exportSnapshot(workbook())), filename('xlsx'), 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'); dialog.close(); toast('Excel workbook download started.'); } finally { button.disabled = false; } });
   action('#save-csv', () => { download(exportCsv(snapshot().workbook, workbook().getActiveSheet().getSheetId()), filename('csv'), 'text/csv;charset=utf-8'); dialog.close(); });
@@ -243,6 +252,7 @@ function showPivots(activeId?: string) {
       <label>Saved pivot<select id="pivot-saved">${pivots.map(pivot =>
         `<option value="${escape(pivot.id)}"${pivot.id === active?.id ? ' selected' : ''}>${escape(pivot.title)}</option>`
       ).join('')}</select></label>
+      <p>${escape(sourceLabel(active.sheetId, active.range))}</p>
       <div id="pivot-preview"></div>
     ` : '<p>Select worksheet data with column headers to build a pivot table.</p>'}
   `);
@@ -346,11 +356,101 @@ function editPivot(pivot: PivotSpec) {
 }
 
 action('#pivot', () => showPivots());
-action('#transform', () => {
-  const { values, range } = selected();
-  modal('Clean up your data', `<p>Transform ${escape(range.getA1Notation())} into a new sheet. The source stays available. Outputs contain values, not source formulas or formatting.</p><label>Transformation<select id="transform-operation"><option value="trim">Trim surrounding whitespace</option><option value="numbers">Convert numeric text to numbers</option><option value="deduplicate">Remove duplicate rows</option><option value="nonempty">Remove empty rows</option><option value="uppercase">Uppercase text</option><option value="lowercase">Lowercase text</option></select></label><button id="transform-run" class="primary full">Create transformed sheet</button>`);
-  action('#transform-run', () => { addOutput('Transformed', transform(values, $<HTMLSelectElement>('#transform-operation').value as Transform)); dialog.close(); toast('Transformed data created in a new sheet.'); });
-});
+function showQueries(activeId?: string) {
+  const queries = current.queries ?? [];
+  const active = queries.find(query => query.id === activeId) ?? queries[0];
+  openPanel('Data queries', `
+    <button id="query-new" class="primary full">＋ Query from selection</button>
+    ${active ? `
+      <label>Saved query<select id="query-saved">${queries.map(query =>
+        `<option value="${escape(query.id)}"${query.id === active.id ? ' selected' : ''}>${escape(query.title)}</option>`
+      ).join('')}</select></label>
+      <p>${escape(sourceLabel(active.sheetId, active.range))}</p>
+      <ol class="query-steps">${active.steps.map(step => `<li>${transforms[step]}</li>`).join('')}</ol>
+      <button id="query-run" class="primary full">Run and copy to new sheet</button>
+      <div class="pivot-actions">
+        <button id="query-edit" class="quiet">Edit steps</button>
+        <button id="query-remove" class="quiet">Remove</button>
+      </div>
+    ` : '<p>Select a worksheet range to save a sequence of transformations.</p>'}
+  `);
+  action('#query-new', () => {
+    const { sheetId, range } = selected();
+    editQuery({ id: uid(), title: 'Data cleanup', sheetId, range: range.getRange(), steps: ['trim'], hasHeader: true });
+  });
+  if (!active) return;
+  const saved = $<HTMLSelectElement>('#query-saved');
+  saved.addEventListener('change', () => showQueries(saved.value));
+  action('#query-run', () => {
+    const rows = runQuery(rangeValues(active.sheetId, active.range), active);
+    addOutput('Query', rows, active.hasHeader);
+    toast('Query results copied to a new worksheet.');
+  });
+  action('#query-edit', () => editQuery(active));
+  action('#query-remove', () => {
+    current.queries = queries.filter(query => query.id !== active.id);
+    markDirty();
+    showQueries();
+  });
+}
+
+function editQuery(query: QuerySpec) {
+  modal('Query steps', `
+    <p>Steps run from top to bottom against the current source values.</p>
+    <label>Name<input id="query-title" value="${escape(query.title)}" maxlength="100"></label>
+    <label class="checkbox-label"><input type="checkbox" id="query-header"> First row is a header</label>
+    <div id="query-step-list"></div>
+    <button id="query-add" class="quiet full">Add step</button>
+    <button id="query-save" class="primary full">Save query</button>
+  `);
+  const steps = [...query.steps];
+  $<HTMLInputElement>('#query-header').checked = query.hasHeader;
+  const list = $('#query-step-list');
+  function renderSteps() {
+    list.innerHTML = steps.map((step, index) => `
+      <div class="query-step">
+        <label>Step ${index + 1}<select data-step="${index}">${Object.entries(transforms).map(([key, title]) =>
+          `<option value="${key}"${key === step ? ' selected' : ''}>${title}</option>`
+        ).join('')}</select></label>
+        <button data-remove="${index}" class="quiet" aria-label="Remove step ${index + 1}"${steps.length === 1 ? ' disabled' : ''}>×</button>
+      </div>
+    `).join('');
+    for (const select of list.querySelectorAll<HTMLSelectElement>('select')) {
+      select.addEventListener('change', () => {
+        if (isTransform(select.value)) steps[Number(select.dataset.step)] = select.value;
+      });
+    }
+    for (const button of list.querySelectorAll<HTMLButtonElement>('button')) {
+      button.addEventListener('click', () => {
+        steps.splice(Number(button.dataset.remove), 1);
+        renderSteps();
+      });
+    }
+  }
+  renderSteps();
+  action('#query-add', () => {
+    steps.push('trim');
+    renderSteps();
+    list.querySelectorAll('select')[steps.length - 1].focus();
+  });
+  action('#query-save', () => {
+    const updated: QuerySpec = {
+      ...query,
+      title: $<HTMLInputElement>('#query-title').value.trim() || 'Data cleanup',
+      hasHeader: $<HTMLInputElement>('#query-header').checked,
+      steps,
+    };
+    const queries = current.queries ?? [];
+    current.queries = queries.some(entry => entry.id === query.id)
+      ? queries.map(entry => entry.id === query.id ? updated : entry)
+      : [...queries, updated];
+    markDirty();
+    dialog.close();
+    showQueries(updated.id);
+  });
+}
+
+action('#transform', () => showQueries());
 action('#automate', () => {
   const sample = [{ sheet: workbook().getActiveSheet().getSheetName(), range: 'A1', action: 'bold' }];
   modal('Repeat the useful parts', `<p>Run declarative workbook steps. Supported actions: <code>set</code>, <code>bold</code>, <code>currency</code>, and <code>percent</code>. These are Clearcell actions; VBA and Office Scripts are not executed.</p><label>Automation steps<textarea id="automation-code" spellcheck="false" rows="10">${escape(JSON.stringify(sample, null, 2))}</textarea></label><p class="fineprint">For set, add a values array, for example: [["Revenue", 250]]. All steps are checked before execution. Each step is undoable from the editor.</p><button id="automation-run" class="primary full">Run steps</button>`);
@@ -371,7 +471,7 @@ action('#automate', () => {
   });
 });
 action('#help', () => {
-  modal('Room for every idea.', `<p>Clearcell is an independent spreadsheet application built on Univer. It is an early implementation, not a complete Microsoft Excel replacement.</p><div class="guide-grid"><section><h3>Make a workbook</h3><p>Double-click a cell to edit, or select it and type. Start a formula with =. Use the ribbon for formatting, filters, sorting, conditional formats, and validation. Right-click sheet tabs or row and column headers for more actions.</p></section><section><h3>Keep your work</h3><p>Changes autosave in this installation. Workbooks lists earlier files. Browser storage can be cleared, so download a .clearcell backup for durable portability.</p></section></div><h3>Compatibility</h3><p>Charts support column, line, and pie views. Pivot tables group a source selection by row and column fields, support five aggregates, and can copy results to a worksheet. Transforms create static output. Automation supports explicit workbook actions.</p><p>Not implemented: VBA, Excel add-ins, Power Query/M, Power Pivot/DAX, external data connections, Excel PivotTable interchange and slicers, Solver, complete Excel file fidelity, collaboration, and comprehensive function parity certification.</p>${current.warnings.map(w => `<p class="compatibility-note">${escape(w)}</p>`).join('')}<p class="fineprint">${exportNotice}</p><button id="download-source" class="quiet">Download original imported file</button>`);
+  modal('Room for every idea.', `<p>Clearcell is an independent spreadsheet application built on Univer. It is an early implementation, not a complete Microsoft Excel replacement.</p><div class="guide-grid"><section><h3>Make a workbook</h3><p>Double-click a cell to edit, or select it and type. Start a formula with =. Use the ribbon for formatting, filters, sorting, conditional formats, and validation. Right-click sheet tabs or row and column headers for more actions.</p></section><section><h3>Keep your work</h3><p>Changes autosave in this installation. Workbooks lists earlier files. Browser storage can be cleared, so download a .clearcell backup for durable portability.</p></section></div><h3>Compatibility</h3><p>Charts support column, line, and pie views. Pivot tables group a source selection by row and column fields, support five aggregates, and can copy results to a worksheet. Data queries run saved transformation steps and copy the current results to a new sheet. Automation supports explicit workbook actions.</p><p>Not implemented: VBA, Excel add-ins, Power Query/M, Power Pivot/DAX, external data connections, Excel PivotTable interchange and slicers, Solver, complete Excel file fidelity, collaboration, and comprehensive function parity certification.</p>${current.warnings.map(w => `<p class="compatibility-note">${escape(w)}</p>`).join('')}<p class="fineprint">${exportNotice}</p><button id="download-source" class="quiet">Download original imported file</button>`);
   action('#download-source', async () => { const source = await getSource(current.workbook.id); if (!source) throw new Error('This workbook has no original imported file.'); download(source, source.name, source.type); });
 });
 window.addEventListener('beforeunload', event => { if (dirty) { event.preventDefault(); event.returnValue = ''; } });

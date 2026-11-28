@@ -1,8 +1,9 @@
 import { LocaleType, type IWorkbookData, type ICellData, type IRange } from '@univerjs/core';
 import { isPivotLayout, type PivotSpec } from './pivot';
+import { isTransform, type QuerySpec } from './analytics';
 
 export type ChartSpec = { id: string; title: string; sheetId: string; range: IRange; type: 'bar' | 'line' | 'pie' };
-export type Document = { format: 'clearcell'; version: 1; workbook: IWorkbookData; charts: ChartSpec[]; pivots?: PivotSpec[]; updatedAt: string; warnings: string[] };
+export type Document = { format: 'clearcell'; version: 1; workbook: IWorkbookData; charts: ChartSpec[]; pivots?: PivotSpec[]; queries?: QuerySpec[]; updatedAt: string; warnings: string[] };
 export type Result<T> = { ok: true; value: T } | { ok: false; error: string };
 export const uid = () => crypto.randomUUID();
 
@@ -114,6 +115,14 @@ export function parseDocument(text: string): Result<Document> {
         || !isPivotLayout(pivot, Number(pivot.range.endColumn) - Number(pivot.range.startColumn) + 1)
         || pivotIds.has(String(pivot.id))) throw new Error('Pivot table data is invalid.');
       pivotIds.add(String(pivot.id));
+    }
+    if (value.queries !== undefined && !Array.isArray(value.queries)) throw new Error('Query data is invalid.');
+    const queryIds = new Set<string>();
+    for (const query of value.queries ?? []) {
+      if (!record(query) || !validRangeSource(query, b.sheets) || typeof query.hasHeader !== 'boolean'
+        || !Array.isArray(query.steps) || !query.steps.length || !query.steps.every(isTransform)
+        || queryIds.has(String(query.id))) throw new Error('Query data is invalid.');
+      queryIds.add(String(query.id));
     }
     return { ok: true, value: value as unknown as Document };
   } catch (error) { return { ok: false, error: error instanceof Error ? error.message : 'Cannot read workbook.' }; }

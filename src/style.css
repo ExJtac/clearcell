@@ -38,3 +38,23 @@
   margin: 0;
   accent-color: #176546;
 }
+
+.query-step {
+  display: flex;
+  align-items: end;
+  gap: 8px;
+  margin-top: 12px;
+}
+.query-step label {
+  flex: 1;
+  margin: 0;
+}
+.query-step button {
+  padding: 10px;
+}
+.query-steps {
+  color: #4f6859;
+  font-size: 13px;
+  padding-left: 22px;
+  line-height: 1.7;
+}

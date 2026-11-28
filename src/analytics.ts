@@ -1,5 +1,35 @@
+import type { IRange } from '@univerjs/core';
+
 export type Scalar = string | number | boolean | null;
-export type Transform = 'trim' | 'uppercase' | 'lowercase' | 'numbers' | 'deduplicate' | 'nonempty';
+
+export const transforms = {
+  trim: 'Trim surrounding whitespace',
+  numbers: 'Convert numeric text to numbers',
+  deduplicate: 'Remove duplicate rows',
+  nonempty: 'Remove empty rows',
+  uppercase: 'Uppercase text',
+  lowercase: 'Lowercase text',
+} as const;
+export type Transform = keyof typeof transforms;
+export type QuerySpec = {
+  id: string;
+  title: string;
+  sheetId: string;
+  range: IRange;
+  steps: Transform[];
+  hasHeader: boolean;
+};
+
+export function isTransform(value: unknown): value is Transform {
+  return typeof value === 'string' && Object.hasOwn(transforms, value);
+}
+
+export function runQuery(rows: Scalar[][], query: Pick<QuerySpec, 'steps' | 'hasHeader'>): Scalar[][] {
+  const data = query.hasHeader ? rows.slice(1) : rows;
+  const output = query.steps.reduce((result, step) => transform(result, step), data);
+  return query.hasHeader && rows.length ? [rows[0], ...output] : output;
+}
+
 export function transform(rows: Scalar[][], operation: Transform): Scalar[][] {
   if (operation === 'deduplicate') {
     const seen = new Set<string>();

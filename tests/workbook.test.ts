@@ -3,7 +3,7 @@ import ExcelJS from 'exceljs';
 import { DateSystem } from '@univerjs/core';
 import { blankWorkbook, demoWorkbook, documentFor, parseDocument } from '../src/model';
 import { exportCsv, exportXlsx, importCsv, importXlsx } from '../src/exchange';
-import { parseAutomation, transform } from '../src/analytics';
+import { parseAutomation, runQuery, transform } from '../src/analytics';
 import { buildPivot, type PivotLayout } from '../src/pivot';
 
 describe('portable workbook boundary', () => {
@@ -14,6 +14,8 @@ describe('portable workbook boundary', () => {
     doc.pivots = [{ id: 'pivot1', title: 'Revenue', sheetId: doc.workbook.sheetOrder[0],
       range: { startRow: 3, endRow: 6, startColumn: 0, endColumn: 3 },
       rowField: 0, columnField: null, valueField: 1, aggregate: 'sum', totals: true }];
+    doc.queries = [{ id: 'query1', title: 'Clean revenue', sheetId: doc.workbook.sheetOrder[0],
+      range: { startRow: 3, endRow: 6, startColumn: 0, endColumn: 3 }, steps: ['trim', 'numbers'], hasHeader: true }];
     expect(parseDocument(JSON.stringify(doc))).toEqual({ ok: true, value: doc });
   });
   it.each(['null', '[]', '{', '{"format":"clearcell","version":2}', '{"format":"clearcell","version":1,"workbook":{}}'])('rejects malformed input: %s', text => expect(parseDocument(text).ok).toBe(false));
@@ -138,6 +140,14 @@ describe('analytics and automation', () => {
     expect(transform(data, 'deduplicate')).toHaveLength(2);
     expect(transform(data, 'nonempty')).toHaveLength(2);
     expect(data[0][0]).toBe(' a ');
+  });
+  it('reruns ordered queries on current values and keeps headers outside the transformation', () => {
+    const source = [[' Item ', 'Amount'], [' alpha ', '02'], ['alpha', 2], [' ', null]];
+    const query = { steps: ['trim', 'numbers', 'nonempty', 'deduplicate'] as const, hasHeader: true };
+    expect(runQuery(source, { ...query, steps: [...query.steps] })).toEqual([[' Item ', 'Amount'], ['alpha', 2]]);
+    source.push([' beta ', '5']);
+    expect(runQuery(source, { ...query, steps: [...query.steps] })).toEqual([[' Item ', 'Amount'], ['alpha', 2], ['beta', 5]]);
+    expect(runQuery(source, { ...query, steps: ['deduplicate', 'trim', 'numbers', 'nonempty'] })).toHaveLength(4);
   });
   it('validates all automation steps and rejects ragged data', () => {
     expect(parseAutomation('[{"sheet":"Sheet1","range":"A1:B1","action":"set","values":[[1,2]]}]')).toHaveLength(1);
