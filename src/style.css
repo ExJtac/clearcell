@@ -58,3 +58,13 @@
   padding-left: 22px;
   line-height: 1.7;
 }
+
+.model-section { margin-bottom: 20px; }
+.model-section h3 { margin: 0 0 8px; font-size: 14px; }
+.model-section > button:not(.full) { margin: 0 4px 4px 0; }
+.model-item { display: flex; align-items: center; flex-wrap: wrap; gap: 5px 9px; margin-bottom: 6px; }
+.model-item small { color: #516159; }
+.model-measures { margin: 0 0 12px; border: 1px solid #dce5df; border-radius: 8px; }
+
+#model-report-preview table { width: max-content; min-width: 100%; }
+#model-report-preview th, #model-report-preview td { min-width: 76px; max-width: 160px; }

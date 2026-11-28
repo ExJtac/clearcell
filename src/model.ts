@@ -1,12 +1,13 @@
 import { LocaleType, type IWorkbookData, type ICellData, type IRange } from '@univerjs/core';
 import { isPivotLayout, type PivotSpec } from './pivot';
+import { isDataModel, type DataModel } from './data-model/spec';
 import { isTransform, type QuerySpec } from './analytics';
 import { isProcedureName } from './vba/parser';
 import { isVbaProject, type VbaProject } from './xlsx-vba';
 
 export type ChartSpec = { id: string; title: string; sheetId: string; range: IRange; type: 'bar' | 'line' | 'pie' };
 export type Macro = { id: string; title: string; procedure: string; source: string };
-export type Document = { format: 'clearcell'; version: 1; workbook: IWorkbookData; charts: ChartSpec[]; pivots?: PivotSpec[]; queries?: QuerySpec[]; vba?: VbaProject; macros?: Macro[]; updatedAt: string; warnings: string[] };
+export type Document = { format: 'clearcell'; version: 1; workbook: IWorkbookData; charts: ChartSpec[]; pivots?: PivotSpec[]; queries?: QuerySpec[]; dataModel?: DataModel; vba?: VbaProject; macros?: Macro[]; updatedAt: string; warnings: string[] };
 export type Result<T> = { ok: true; value: T } | { ok: false; error: string };
 export const uid = () => crypto.randomUUID();
 
@@ -142,6 +143,7 @@ export function parseDocument(text: string): Result<Document> {
       }
       macroIds.add(macro.id);
     }
+    if (value.dataModel !== undefined && !isDataModel(value.dataModel)) throw new Error('Workbook data model is invalid.');
     if (value.vba !== undefined && !isVbaProject(value.vba)) throw new Error('VBA project data is invalid.');
     return { ok: true, value: value as unknown as Document };
   } catch (error) { return { ok: false, error: error instanceof Error ? error.message : 'Cannot read workbook.' }; }

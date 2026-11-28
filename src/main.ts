@@ -46,7 +46,7 @@ app.innerHTML = `
     <div class="top-actions"><button id="library" class="quiet">Workbooks</button><button id="open" class="quiet">Open file</button><button id="download" class="primary">↓ Download <span class="desktop-label">workbook</span></button></div>
   </header>
   <nav class="workspace-tools" aria-label="Workbook tools">
-    <div class="tool-group"><button id="new">＋ New</button><button id="sample">Sample</button><span class="divider"></span><button id="chart">▥ Chart</button><button id="pivot">▦ Pivot tables</button><button id="transform">⇄ Queries</button><button id="automate">⌘ Automate</button><button id="macros">VBA</button></div>
+    <div class="tool-group"><button id="new">＋ New</button><button id="sample">Sample</button><span class="divider"></span><button id="chart">▥ Chart</button><button id="pivot">▦ Pivot tables</button><button id="transform">⇄ Queries</button><button id="data-model">Data model</button><button id="automate">⌘ Automate</button><button id="macros">VBA</button></div>
     <div class="tool-group"><span class="local-badge"><span></span>Local workspace</span><button id="help" aria-label="Help and compatibility">ⓘ Guide</button></div>
   </nav>
   <div id="notice" class="notice" hidden></div>
@@ -145,14 +145,24 @@ function sourceLabel(sheetId: string, range: IRange): string {
   return `${sheet.getSheetName()} · ${sheet.getRange(range).getA1Notation()}`;
 }
 
-function rangeValues(sheetId: string, range: IRange): Scalar[][] {
+function sourceRange(sheetId: string, range: IRange) {
   const sheet = workbook().getSheetBySheetId(sheetId);
   if (!sheet || range.endRow >= sheet.getMaxRows() || range.endColumn >= sheet.getMaxColumns()) {
     throw new Error('The source range is no longer available.');
   }
   const cells = (range.endRow - range.startRow + 1) * (range.endColumn - range.startColumn + 1);
   if (cells > 250_000) throw new Error('Select a source range with at most 250,000 cells.');
-  return sheet.getRange(range).getValues().map(row => row.map(value => value ?? null));
+  return sheet.getRange(range);
+}
+function rangeValues(sheetId: string, range: IRange): Scalar[][] {
+  return sourceRange(sheetId, range).getValues().map(row => row.map(value => value ?? null));
+}
+function modelRangeValues(sheetId: string, range: IRange): Scalar[][] {
+  const source = sourceRange(sheetId, range);
+  const cells = source.getCellDatas();
+  return source.getValues().map((row, r) => row.map((value, c) =>
+    cells[r][c]?.t === CellValueType.BOOLEAN && value !== null ? value === true || value === 1 : value ?? null
+  ));
 }
 
 function selected() {
@@ -210,7 +220,7 @@ $<HTMLInputElement>('#file').addEventListener('change', async event => {
 action('#download', () => {
   const vba = current.vba;
   modal('Download workbook', `
-    <p>A Clearcell workbook retains the editor snapshot, charts, pivot definitions, data queries, saved VBA source, and any imported VBA project.</p>
+    <p>A Clearcell workbook retains the editor snapshot, charts, pivot definitions, data queries, the data model, saved VBA source, and any imported VBA project.</p>
     <div class="format-options">
       <button id="save-native"><strong>Clearcell workbook</strong><span>.clearcell · complete app data</span></button>
       <button id="save-xlsx"><strong>Excel workbook</strong><span>.xlsx · macro-free</span></button>
@@ -395,6 +405,26 @@ function editPivot(pivot: PivotSpec) {
 }
 
 action('#pivot', () => showPivots());
+action('#data-model', async () => {
+  const unit = workbook().getId();
+  const { showDataModel } = await import('./data-model/ui');
+  if (workbook().getId() !== unit) return;
+  showDataModel({
+    $, action, escape, uid, panel: openPanel, modal,
+    closeModal: () => dialog.close(),
+    get: () => current.dataModel,
+    save: model => { current.dataModel = model; markDirty(); },
+    newTable: () => {
+      const range = workbook().getActiveRange();
+      if (!range) throw new Error('Select a range in the worksheet first.');
+      const sheet = workbook().getActiveSheet();
+      return { id: uid(), title: sheet.getSheetName(), sheetId: sheet.getSheetId(), range: range.getRange() };
+    },
+    read: table => modelRangeValues(table.sheetId, table.range),
+    sourceLabel: table => sourceLabel(table.sheetId, table.range),
+    output: rows => { addOutput('Model report', rows); toast('Model report copied to a new worksheet.'); },
+  });
+});
 function showQueries(activeId?: string) {
   const queries = current.queries ?? [];
   const active = queries.find(query => query.id === activeId) ?? queries[0];
@@ -779,7 +809,7 @@ function editMacro(macro: Macro) {
 action('#macros', () => showMacros());
 
 action('#help', () => {
-  modal('Room for every idea.', `<p>Clearcell is an independent spreadsheet application built on Univer. It is an early implementation, not a complete Microsoft Excel replacement.</p><div class="guide-grid"><section><h3>Make a workbook</h3><p>Double-click a cell to edit, or select it and type. Start a formula with =. Use the ribbon for formatting, filters, sorting, conditional formats, and validation. Right-click sheet tabs or row and column headers for more actions.</p></section><section><h3>Keep your work</h3><p>Changes autosave in this installation. Workbooks lists earlier files. Browser storage can be cleared, so download a .clearcell backup for durable portability.</p></section></div><h3>Compatibility</h3><p>Charts support column, line, and pie views. Pivot tables group a source selection by row and column fields, support five aggregates, and can copy results to a worksheet. Data queries run saved transformation steps and copy the current results to a new sheet. Automation supports explicit workbook actions.</p><p>Still open: writing edited source back into Excel VBA projects, broader VBA language and Excel object model support, Excel add-ins, advanced M functions and connectors, Power Pivot/DAX, external data connections, Excel PivotTable interchange and slicers, Solver, complete Excel file fidelity, collaboration, and comprehensive function parity certification.</p>${current.warnings.map(w => `<p class="compatibility-note">${escape(w)}</p>`).join('')}<p class="fineprint">${exportNotice}</p><button id="download-source" class="quiet">Download original imported file</button>`);
+  modal('Room for every idea.', `<p>Clearcell is an independent spreadsheet application built on Univer. It is an early implementation, not a complete Microsoft Excel replacement.</p><div class="guide-grid"><section><h3>Make a workbook</h3><p>Double-click a cell to edit, or select it and type. Start a formula with =. Use the ribbon for formatting, filters, sorting, conditional formats, and validation. Right-click sheet tabs or row and column headers for more actions.</p></section><section><h3>Keep your work</h3><p>Changes autosave in this installation. Workbooks lists earlier files. Browser storage can be cleared, so download a .clearcell backup for durable portability.</p></section></div><h3>Compatibility</h3><p>Charts support column, line, and pie views. Pivot tables group a source selection by row and column fields, support five aggregates, and can copy results to a worksheet. Data queries run saved transformation steps and copy the current results to a new sheet. Automation supports explicit workbook actions.</p><p>Still open: writing edited source back into Excel VBA projects, broader VBA language and Excel object model support, Excel add-ins, advanced M functions and connectors, importing and exporting Excel Power Pivot models, full DAX coverage, external data connections, Excel PivotTable interchange and slicers, Solver, complete Excel file fidelity, collaboration, and comprehensive function parity certification.</p>${current.warnings.map(w => `<p class="compatibility-note">${escape(w)}</p>`).join('')}<p class="fineprint">${exportNotice}</p><button id="download-source" class="quiet">Download original imported file</button>`);
   action('#download-source', async () => { const source = await getSource(current.workbook.id); if (!source) throw new Error('This workbook has no original imported file.'); download(source, source.name, source.type); });
 });
 window.addEventListener('beforeunload', event => { if (dirty) { event.preventDefault(); event.returnValue = ''; } });
