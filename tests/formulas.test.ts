@@ -16,6 +16,7 @@ import '@univerjs/sheets-formula/facade';
 import '@univerjs/sheets-numfmt/facade';
 import { blankWorkbook } from '../src/model';
 import { exportSnapshot } from '../src/export-snapshot';
+import { runWorksheetMacro } from '../src/vba/apply';
 import { importXlsx, exportXlsx } from '../src/exchange';
 
 let univer: Univer | undefined;
@@ -106,3 +107,34 @@ it('imports, calculates, and exports scoped XLSX names with constants, formulas,
   await expect.poll(() => roundTrip.getSheets()[0].getRange('B1').getValue(), { timeout: 3000 }).toBe(22);
   expect(roundTrip.getSheets()[1].getRange('B1').getValue()).toBe(11);
 }, 10000);
+
+it('applies VBA results as one undoable editor command and leaves the sheet untouched on a macro error', async () => {
+  const api = startEngine();
+  const book = api.createWorkbook(blankWorkbook());
+  const sheet = book.getActiveSheet();
+  sheet.getRange('A1:A2').setValues([[10], [20]]);
+  const macro = `Sub AddTotal()
+Range("A1").Value2 = 12
+Range("B1").Formula = "=SUM(A1:A2)"
+Range("C1").Value = "=literal"
+Range("D1").Value = True
+End Sub`;
+  expect(runWorksheetMacro(api, sheet, macro, 'AddTotal')).toBe(4);
+  await expect.poll(() => sheet.getRange('B1').getValue()).toBe(32);
+  expect(sheet.getRange('C1').getValue()).toBe('=literal');
+  expect(sheet.getRange('C1').getFormula()).toBe('');
+  expect(runWorksheetMacro(api, sheet, 'Sub Check()\nIf Range("D1").Value Then Range("E1").Value = "truth"\nEnd Sub', 'Check')).toBe(1);
+  expect(sheet.getRange('E1').getValue()).toBe('truth');
+  book.undo();
+  book.undo();
+  await expect.poll(() => sheet.getRange('A1').getValue()).toBe(10);
+  expect(sheet.getRange('B1').getFormula()).toBe('');
+  expect(sheet.getRange('C1').getValue()).toBeNull();
+  expect(() => runWorksheetMacro(api, sheet, 'Sub Broken()\nRange("A1").Value = 8\nRange("A2").Value = 1 / 0\nEnd Sub', 'Broken'))
+    .toThrow('Division by zero');
+  expect(sheet.getRange('A1:A2').getValues()).toEqual([[10], [20]]);
+  await book.getWorkbookPermission().setReadOnly();
+  expect(() => runWorksheetMacro(api, sheet, macro, 'AddTotal')).toThrow();
+  expect(sheet.getRange('A1:A2').getValues()).toEqual([[10], [20]]);
+
+});

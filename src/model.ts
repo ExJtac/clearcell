@@ -1,10 +1,12 @@
 import { LocaleType, type IWorkbookData, type ICellData, type IRange } from '@univerjs/core';
 import { isPivotLayout, type PivotSpec } from './pivot';
 import { isTransform, type QuerySpec } from './analytics';
+import { isProcedureName } from './vba/parser';
 import { isVbaProject, type VbaProject } from './xlsx-vba';
 
 export type ChartSpec = { id: string; title: string; sheetId: string; range: IRange; type: 'bar' | 'line' | 'pie' };
-export type Document = { format: 'clearcell'; version: 1; workbook: IWorkbookData; charts: ChartSpec[]; pivots?: PivotSpec[]; queries?: QuerySpec[]; vba?: VbaProject; updatedAt: string; warnings: string[] };
+export type Macro = { id: string; title: string; procedure: string; source: string };
+export type Document = { format: 'clearcell'; version: 1; workbook: IWorkbookData; charts: ChartSpec[]; pivots?: PivotSpec[]; queries?: QuerySpec[]; vba?: VbaProject; macros?: Macro[]; updatedAt: string; warnings: string[] };
 export type Result<T> = { ok: true; value: T } | { ok: false; error: string };
 export const uid = () => crypto.randomUUID();
 
@@ -128,6 +130,17 @@ export function parseDocument(text: string): Result<Document> {
         throw new Error('Query steps are invalid.');
       }
       queryIds.add(String(query.id));
+    }
+    if (value.macros !== undefined && !Array.isArray(value.macros)) throw new Error('Saved macros are invalid.');
+    const macroIds = new Set<string>();
+    for (const macro of value.macros ?? []) {
+      if (!record(macro) || typeof macro.id !== 'string' || !macro.id || macroIds.has(macro.id)
+        || typeof macro.title !== 'string' || !macro.title.trim()
+        || typeof macro.procedure !== 'string' || !isProcedureName(macro.procedure)
+        || typeof macro.source !== 'string' || !macro.source.trim() || macro.source.length > 65_536) {
+        throw new Error('A saved macro is invalid.');
+      }
+      macroIds.add(macro.id);
     }
     if (value.vba !== undefined && !isVbaProject(value.vba)) throw new Error('VBA project data is invalid.');
     return { ok: true, value: value as unknown as Document };

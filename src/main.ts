@@ -27,12 +27,13 @@ import '@univerjs/preset-sheets-find-replace/lib/index.css';
 import '@univerjs/preset-sheets-hyper-link/lib/index.css';
 import '@univerjs/preset-sheets-drawing/lib/index.css';
 import { Chart, registerables } from 'chart.js';
-import { blankWorkbook, demoWorkbook, documentFor, parseDocument, uid, type Document } from './model';
+import { blankWorkbook, demoWorkbook, documentFor, parseDocument, uid, type Document, type Macro } from './model';
 import { getSource, listDocuments, loadLast, saveDocument, saveSource } from './storage';
 import { exportCsv, exportNotice, exportXlsx, importCsv, importXlsx } from './exchange';
 import { exportSnapshot } from './export-snapshot';
 import { isTransform, parseAutomation, runQuery, transforms, type PowerQuery, type QuerySpec, type Scalar, type StepQuery } from './analytics';
 import { aggregates, buildPivot, type Aggregate, type PivotSpec } from './pivot';
+import { isProcedureName, parseVba } from './vba/parser';
 import './style.css';
 
 Chart.register(...registerables);
@@ -44,7 +45,7 @@ app.innerHTML = `
     <div class="top-actions"><button id="library" class="quiet">Workbooks</button><button id="open" class="quiet">Open file</button><button id="download" class="primary">↓ Download <span class="desktop-label">workbook</span></button></div>
   </header>
   <nav class="workspace-tools" aria-label="Workbook tools">
-    <div class="tool-group"><button id="new">＋ New</button><button id="sample">Sample</button><span class="divider"></span><button id="chart">▥ Chart</button><button id="pivot">▦ Pivot tables</button><button id="transform">⇄ Queries</button><button id="automate">⌘ Automate</button></div>
+    <div class="tool-group"><button id="new">＋ New</button><button id="sample">Sample</button><span class="divider"></span><button id="chart">▥ Chart</button><button id="pivot">▦ Pivot tables</button><button id="transform">⇄ Queries</button><button id="automate">⌘ Automate</button><button id="macros">VBA</button></div>
     <div class="tool-group"><span class="local-badge"><span></span>Local workspace</span><button id="help" aria-label="Help and compatibility">ⓘ Guide</button></div>
   </nav>
   <div id="notice" class="notice" hidden></div>
@@ -208,7 +209,7 @@ $<HTMLInputElement>('#file').addEventListener('change', async event => {
 action('#download', () => {
   const vba = current.vba;
   modal('Download workbook', `
-    <p>A Clearcell workbook retains the editor snapshot, charts, pivot definitions, data queries, and any imported VBA project.</p>
+    <p>A Clearcell workbook retains the editor snapshot, charts, pivot definitions, data queries, saved VBA source, and any imported VBA project.</p>
     <div class="format-options">
       <button id="save-native"><strong>Clearcell workbook</strong><span>.clearcell · complete app data</span></button>
       <button id="save-xlsx"><strong>Excel workbook</strong><span>.xlsx · macro-free</span></button>
@@ -561,7 +562,7 @@ function editMQuery(query: PowerQuery) {
 action('#transform', () => showQueries());
 action('#automate', () => {
   const sample = [{ sheet: workbook().getActiveSheet().getSheetName(), range: 'A1', action: 'bold' }];
-  modal('Repeat the useful parts', `<p>Run declarative workbook steps. Supported actions: <code>set</code>, <code>bold</code>, <code>currency</code>, and <code>percent</code>. These are Clearcell actions; VBA and Office Scripts are not executed.</p><label>Automation steps<textarea id="automation-code" spellcheck="false" rows="10">${escape(JSON.stringify(sample, null, 2))}</textarea></label><p class="fineprint">For set, add a values array, for example: [["Revenue", 250]]. All steps are checked before execution. Each step is undoable from the editor.</p><button id="automation-run" class="primary full">Run steps</button>`);
+  modal('Repeat the useful parts', `<p>Run declarative workbook steps. Supported actions: <code>set</code>, <code>bold</code>, <code>currency</code>, and <code>percent</code>. Use VBA to write and run a Visual Basic macro.</p><label>Automation steps<textarea id="automation-code" spellcheck="false" rows="10">${escape(JSON.stringify(sample, null, 2))}</textarea></label><p class="fineprint">For set, add a values array, for example: [["Revenue", 250]]. All steps are checked before execution. Each step is undoable from the editor.</p><button id="automation-run" class="primary full">Run steps</button>`);
   action('#automation-run', () => {
     const steps = parseAutomation($<HTMLTextAreaElement>('#automation-code').value);
     const prepared = steps.map(step => {
@@ -578,8 +579,119 @@ action('#automate', () => {
     dialog.close(); toast(`Ran ${steps.length} automation step(s).`);
   });
 });
+function showMacros(activeId?: string) {
+  const macros = current.macros ?? [];
+  const active = macros.find(macro => macro.id === activeId) ?? macros[0];
+  openPanel('VBA macros', `
+    <button id="macro-new" class="primary full">＋ New VBA macro</button>
+    <button id="macro-import" class="quiet full">Open .bas module</button>
+    <input id="macro-file" type="file" accept=".bas,text/plain" hidden>
+    ${active ? `
+      <label>Saved macro<select id="macro-saved">
+        ${macros.map(macro => `<option value="${escape(macro.id)}"${macro.id === active.id ? ' selected' : ''}>${escape(macro.title)}</option>`).join('')}
+      </select></label>
+      <p>Run <code>${escape(active.procedure)}</code> on the active worksheet.</p>
+      <button id="macro-run" class="primary full">Run macro</button>
+      <div class="pivot-actions">
+        <button id="macro-edit" class="quiet">Edit source</button>
+        <button id="macro-download" class="quiet">Download .bas</button>
+        <button id="macro-remove" class="quiet">Remove</button>
+      </div>
+    ` : '<p>Write a VBA procedure or paste source from an Excel module.</p>'}
+    ${current.vba ? '<p class="fineprint">The imported VBA project is preserved for XLSM export. Source saved here is stored separately in the Clearcell workbook.</p>' : ''}
+  `);
+  action('#macro-new', () => editMacro({
+    id: uid(), title: 'New macro', procedure: 'AddTotal',
+    source: 'Sub AddTotal()\n    Range("G4").Value = "January total"\n    Range("G5").Formula = "=SUM(B5:B7)"\nEnd Sub',
+  }));
+  const input = $<HTMLInputElement>('#macro-file');
+  action('#macro-import', () => input.click());
+  input.addEventListener('change', async () => {
+    const file = input.files?.[0];
+    input.value = '';
+    if (!file) return;
+    try {
+      const id = workbook().getId();
+      if (file.size > 262_148) throw new Error('VBA source must be at most 65,536 characters.');
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      const encoding = bytes[0] === 0xff && bytes[1] === 0xfe ? 'utf-16le'
+        : bytes[0] === 0xfe && bytes[1] === 0xff ? 'utf-16be' : 'utf-8';
+      let source: string;
+      try { source = new TextDecoder(encoding, { fatal: true }).decode(bytes); }
+      catch (reason) {
+        if (encoding !== 'utf-8') throw reason;
+        source = new TextDecoder('windows-1252').decode(bytes);
+      }
+      if (id !== workbook().getId()) throw new Error('The active workbook changed while opening the VBA module.');
+      if (source.length > 65_536) throw new Error('VBA source must be at most 65,536 characters.');
+      const procedure = /^\s*(?:(?:Public|Private)\s+)?Sub\s+([a-z_][a-z\d_]*)\s*\(/im.exec(source)?.[1] ?? '';
+      editMacro({ id: uid(), title: file.name.replace(/\.bas$/i, ''), procedure, source });
+    } catch (reason) {
+      error(reason);
+    }
+  });
+  if (!active) return;
+  const saved = $<HTMLSelectElement>('#macro-saved');
+  saved.addEventListener('change', () => showMacros(saved.value));
+  action('#macro-edit', () => editMacro(active));
+  action('#macro-download', () => {
+    const safeName = active.title.replace(/[<>:"/\\|?*]/g, '_');
+    download(active.source.replace(/\r?\n/g, '\r\n'), `${safeName}.bas`, 'text/plain;charset=utf-8');
+  });
+  action('#macro-remove', () => {
+    current.macros = macros.filter(macro => macro.id !== active.id);
+    markDirty();
+    showMacros();
+  });
+  action('#macro-run', async () => {
+    const button = $<HTMLButtonElement>('#macro-run');
+    const book = workbook();
+    const sheet = book.getActiveSheet();
+    button.disabled = true;
+    try {
+      const { runWorksheetMacro } = await import('./vba/apply');
+      const activeBook = workbook();
+      if (activeBook.getId() !== book.getId() || activeBook.getActiveSheet().getSheetId() !== sheet.getSheetId()) {
+        throw new Error('The active worksheet changed before the macro ran.');
+      }
+      const count = runWorksheetMacro(univerAPI, sheet, active.source, active.procedure);
+      toast(count ? `Macro updated ${count} cell(s) on ${sheet.getSheetName()}.` : 'Macro finished without worksheet changes.');
+    } finally {
+      button.disabled = false;
+    }
+  });
+}
+
+function editMacro(macro: Macro) {
+  modal('VBA editor', `
+    <label>Name<input id="macro-title" value="${escape(macro.title)}" maxlength="100"></label>
+    <label>Sub to run<input id="macro-procedure" value="${escape(macro.procedure)}" maxlength="120"></label>
+    <label>VBA source<textarea id="macro-source" rows="12" maxlength="65536" spellcheck="false">${escape(macro.source)}</textarea></label>
+    <p class="fineprint">Supports worksheet reads and writes, typed variables, conditions, loops, and calls between parameterless Subs. Runs against the active worksheet. Use Undo to revert the applied cell changes.</p>
+    <button id="macro-save" class="primary full">Save macro</button>
+  `);
+  action('#macro-save', () => {
+    const source = $<HTMLTextAreaElement>('#macro-source').value;
+    const procedure = $<HTMLInputElement>('#macro-procedure').value.trim();
+    if (!isProcedureName(procedure)) throw new Error('Enter a valid Sub name.');
+    if (!parseVba(source).procedures.has(procedure.toLowerCase())) {
+      throw new Error(`Sub "${procedure}" was not found.`);
+    }
+    const updated = { ...macro, source, procedure, title: $<HTMLInputElement>('#macro-title').value.trim() || procedure };
+    const macros = current.macros ?? [];
+    current.macros = macros.some(item => item.id === macro.id)
+      ? macros.map(item => item.id === macro.id ? updated : item)
+      : [...macros, updated];
+    markDirty();
+    dialog.close();
+    showMacros(updated.id);
+  });
+}
+
+action('#macros', () => showMacros());
+
 action('#help', () => {
-  modal('Room for every idea.', `<p>Clearcell is an independent spreadsheet application built on Univer. It is an early implementation, not a complete Microsoft Excel replacement.</p><div class="guide-grid"><section><h3>Make a workbook</h3><p>Double-click a cell to edit, or select it and type. Start a formula with =. Use the ribbon for formatting, filters, sorting, conditional formats, and validation. Right-click sheet tabs or row and column headers for more actions.</p></section><section><h3>Keep your work</h3><p>Changes autosave in this installation. Workbooks lists earlier files. Browser storage can be cleared, so download a .clearcell backup for durable portability.</p></section></div><h3>Compatibility</h3><p>Charts support column, line, and pie views. Pivot tables group a source selection by row and column fields, support five aggregates, and can copy results to a worksheet. Data queries run saved transformation steps and copy the current results to a new sheet. Automation supports explicit workbook actions.</p><p>Not implemented: VBA execution, Excel add-ins, advanced M functions and connectors, Power Pivot/DAX, external data connections, Excel PivotTable interchange and slicers, Solver, complete Excel file fidelity, collaboration, and comprehensive function parity certification.</p>${current.warnings.map(w => `<p class="compatibility-note">${escape(w)}</p>`).join('')}<p class="fineprint">${exportNotice}</p><button id="download-source" class="quiet">Download original imported file</button>`);
+  modal('Room for every idea.', `<p>Clearcell is an independent spreadsheet application built on Univer. It is an early implementation, not a complete Microsoft Excel replacement.</p><div class="guide-grid"><section><h3>Make a workbook</h3><p>Double-click a cell to edit, or select it and type. Start a formula with =. Use the ribbon for formatting, filters, sorting, conditional formats, and validation. Right-click sheet tabs or row and column headers for more actions.</p></section><section><h3>Keep your work</h3><p>Changes autosave in this installation. Workbooks lists earlier files. Browser storage can be cleared, so download a .clearcell backup for durable portability.</p></section></div><h3>Compatibility</h3><p>Charts support column, line, and pie views. Pivot tables group a source selection by row and column fields, support five aggregates, and can copy results to a worksheet. Data queries run saved transformation steps and copy the current results to a new sheet. Automation supports explicit workbook actions.</p><p>Still open: running embedded VBA projects, broader VBA language and Excel object model support, Excel add-ins, advanced M functions and connectors, Power Pivot/DAX, external data connections, Excel PivotTable interchange and slicers, Solver, complete Excel file fidelity, collaboration, and comprehensive function parity certification.</p>${current.warnings.map(w => `<p class="compatibility-note">${escape(w)}</p>`).join('')}<p class="fineprint">${exportNotice}</p><button id="download-source" class="quiet">Download original imported file</button>`);
   action('#download-source', async () => { const source = await getSource(current.workbook.id); if (!source) throw new Error('This workbook has no original imported file.'); download(source, source.name, source.type); });
 });
 window.addEventListener('beforeunload', event => { if (dirty) { event.preventDefault(); event.returnValue = ''; } });
