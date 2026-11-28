@@ -9,7 +9,7 @@ import {
 const vbaRelationship = 'http://schemas.microsoft.com/office/2006/relationships/vbaProject';
 const macroWorkbookType = 'application/vnd.ms-excel.sheet.macroEnabled.main+xml';
 const projectType = 'application/vnd.ms-office.vbaProject';
-const compoundHeader = '\u00d0\u00cf\u0011\u00e0\u00a1\u00b1\u001a\u00e1';
+export const compoundHeader = '\u00d0\u00cf\u0011\u00e0\u00a1\u00b1\u001a\u00e1';
 const signatureTypes: ReadonlyMap<string, string> = new Map([
   [vbaRelationship + 'Signature', 'vbaProjectSignature'],
   [vbaRelationship + 'SignatureAgile', 'vbaProjectSignatureAgile'],

@@ -31,7 +31,7 @@ End Sub
 Private Sub Headings()
     Range("B1").Value = "Result"
 End Sub`;
-  expect(runVba(source, 'Totals', sheet)).toEqual([
+  expect(runVba(source, 'Totals', sheet).writes).toEqual([
     { row: 0, column: 1, kind: 'value', value: 'Result' },
     { row: 0, column: 3, kind: 'value', value: 'John\'s "total"' },
     { row: 1, column: 1, kind: 'value', value: 17 },
@@ -51,7 +51,7 @@ Do
 Loop Until n > 5
 If n = 3 Then Range("C1:C2").Value2 = True Else Range("C1").Value = False
 End Sub`;
-  expect(runVba(source, 'Steps', sheet)).toEqual([
+  expect(runVba(source, 'Steps', sheet).writes).toEqual([
     { row: 0, column: 1, kind: 'value', value: 2 },
     { row: 1, column: 1, kind: 'value', value: 4 },
     { row: 0, column: 2, kind: 'value', value: true },
@@ -77,4 +77,23 @@ it('preserves saved source and procedure names in a portable workbook', () => {
   expect(parseDocument(JSON.stringify(doc))).toEqual({ ok: true, value: doc });
   doc.macros.push(doc.macros[0]);
   expect(parseDocument(JSON.stringify(doc))).toMatchObject({ ok: false, error: 'A saved macro is invalid.' });
+});
+
+it('stages the active range and executes recorded Excel FormulaR1C1 assignments', () => {
+  const source = `Sub Recorded()
+Attribute Recorded.VB_ProcData.VB_Invoke_Func = " \\n14"
+    Range("B2:C3").Select
+    ActiveCell.FormulaR1C1 = "123"
+    ActiveCell.Offset
+End Sub`;
+  expect(() => runVba(source, 'Recorded', sheet)).toThrow('Unsupported range method');
+  const executable = source.replace('ActiveCell.Offset', 'Range("C3:C4").FormulaR1C1 = "=R[-1]C[-1]+R2C1&""RC"""');
+  expect(runVba(executable, 'Recorded', sheet)).toEqual({
+    writes: [
+      { row: 1, column: 1, kind: 'value', value: 123 },
+      { row: 2, column: 2, kind: 'formula', formula: '=B2+$A$2&"RC"' },
+      { row: 3, column: 2, kind: 'formula', formula: '=B3+$A$2&"RC"' },
+    ],
+    selection: [{ row: 1, column: 1 }, { row: 2, column: 2 }],
+  });
 });

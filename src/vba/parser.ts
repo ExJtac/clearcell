@@ -1,7 +1,7 @@
 export type Value = number | string | boolean | null;
 export type ScalarType = 'variant' | 'string' | 'integer' | 'long' | 'double' | 'single' | 'boolean';
-export type CellProperty = 'value' | 'value2' | 'formula';
-export type CellRef = { kind: 'cell'; addressType: 'cells' | 'range'; args: Expression[]; property: CellProperty };
+export type CellProperty = 'value' | 'value2' | 'formula' | 'formular1c1';
+export type CellRef = { kind: 'cell'; addressType: 'cells' | 'range' | 'activecell'; args: Expression[]; property: CellProperty };
 type Variable = { kind: 'variable'; name: string };
 export type Expression = CellRef | Variable
   | { kind: 'literal'; value: Value }
@@ -13,7 +13,7 @@ type Test = { mode: 'while' | 'until'; value: Expression };
 export type Statement = { line: number } & (
   | { kind: 'dim'; variables: { name: string; type: ScalarType }[] }
   | { kind: 'assign'; target: CellRef | Variable; value: Expression }
-  | { kind: 'clear'; target: CellRef }
+  | { kind: 'clear' | 'select'; target: CellRef }
   | { kind: 'if'; branches: { test: Expression; body: Statement[] }[]; fallback: Statement[] }
   | { kind: 'for'; name: string; start: Expression; end: Expression; step?: Expression; body: Statement[] }
   | { kind: 'do'; before?: Test; after?: Test; body: Statement[] }
@@ -108,7 +108,7 @@ class Parser {
 
   private attribute() {
     this.word();
-    if (this.match('.')) this.word();
+    while (this.match('.')) this.word();
     this.expect('=');
     if (!['text', 'number'].includes(this.peek().kind) && !this.at('true', 'false')) {
       this.fail('Expected a VBA module attribute value.');
@@ -248,19 +248,20 @@ class Parser {
     this.match('let');
     const name = this.word();
     let target: Variable | CellRef = { kind: 'variable', name };
-    if (name !== 'cells' && name !== 'range' && !this.at('=')) {
+    if (name !== 'cells' && name !== 'range' && name !== 'activecell' && !this.at('=')) {
       if (this.match('(')) this.expect(')');
       if (this.peek().kind === 'end' || this.peek().kind === 'eof' || this.at('else')) {
         return { line, kind: 'call', name };
       }
       this.fail('Expected an assignment or a parameterless Sub call.');
     }
-    if (name === 'cells' || name === 'range') {
+    if (name === 'cells' || name === 'range' || name === 'activecell') {
       target = this.cell(name);
       if (this.match('.')) {
-        this.expect('clearcontents');
+        const method = this.word();
+        if (method !== 'select' && method !== 'clearcontents') this.fail(`Unsupported range method "${method}".`);
         if (this.match('(')) this.expect(')');
-        return { line, kind: 'clear', target };
+        return { line, kind: method === 'select' ? 'select' : 'clear', target };
       }
     }
     this.expect('=');
@@ -277,12 +278,12 @@ class Parser {
     return args;
   }
   private cell(addressType: CellRef['addressType']): CellRef {
-    const args = this.arguments();
-    if (args.length !== (addressType === 'cells' ? 2 : 1)) this.fail(`Invalid ${addressType} argument count.`);
+    const args = addressType === 'activecell' ? [] : this.arguments();
+    if (args.length !== (addressType === 'cells' ? 2 : addressType === 'range' ? 1 : 0)) this.fail(`Invalid ${addressType} argument count.`);
     let property: CellProperty = 'value';
     if (this.at('.')) {
       const next = this.tokens[this.cursor + 1].text;
-      if (next === 'value' || next === 'value2' || next === 'formula') {
+      if (next === 'value' || next === 'value2' || next === 'formula' || next === 'formular1c1') {
         this.cursor += 2;
         property = next;
       }
@@ -323,7 +324,7 @@ class Parser {
     const name = this.word();
     if (name === 'true' || name === 'false') return { kind: 'literal', value: name === 'true' };
     if (name === 'empty') return { kind: 'literal', value: null };
-    if (name === 'cells' || name === 'range') return this.cell(name);
+    if (name === 'cells' || name === 'range' || name === 'activecell') return this.cell(name);
     if (this.at('(')) {
       if (!functions.has(name)) this.fail(`Unsupported VBA function "${name}".`);
       return { kind: 'function', name, args: this.arguments() };

@@ -1,22 +1,25 @@
 import { parseVba, type CellRef, type Expression, type ScalarType, type Statement, type Value } from './parser';
+import { translateR1C1 } from './r1c1';
 
 type Cell = { row: number; column: number };
 export type MacroWrite = Cell & ({ kind: 'value'; value: Value } | { kind: 'formula'; formula: string });
 export type SheetInput = {
   rows: number;
   columns: number;
+  activeCell?: Cell;
   read: (row: number, column: number) => { value: Value; formula?: string };
 };
 type Local = { type: ScalarType; value: Value };
 type Exit = 'sub' | 'for' | 'do';
 const maxWork = 30_000;
 const maxWrites = 10_000;
+const numberText = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i;
 
 function numeric(value: Value): number {
   if (value === null) return 0;
   if (typeof value === 'number') return value;
   if (typeof value === 'boolean') return value ? -1 : 0;
-  if (/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i.test(value.trim())) {
+  if (numberText.test(value.trim())) {
     const parsed = Number(value);
     if (Number.isFinite(parsed)) return parsed;
   }
@@ -142,11 +145,12 @@ function parseAddress(address: string): Cell {
   return { row: Number(match[2]) - 1, column: column - 1 };
 }
 
-export function runVba(source: string, procedure: string, sheet: SheetInput): MacroWrite[] {
+export function runVba(source: string, procedure: string, sheet: SheetInput) {
   const program = parseVba(source);
   const writes = new Map<string, MacroWrite>();
   const callStack = new Set<string>();
   let remaining = maxWork;
+  let selection: [Cell, Cell] | undefined;
 
   function tick(amount = 1) {
     remaining -= amount;
@@ -162,6 +166,10 @@ export function runVba(source: string, procedure: string, sheet: SheetInput): Ma
   }
 
   function cells(ref: CellRef, locals: Map<string, Local>): [Cell, Cell] {
+    if (ref.addressType === 'activecell') {
+      const cell = validate(selection?.[0] ?? sheet.activeCell ?? { row: 0, column: 0 });
+      return [cell, cell];
+    }
     if (ref.addressType === 'cells') {
       const [row, column] = ref.args.map(arg => numeric(evaluate(arg, locals)) - 1);
       const cell = validate({ row, column });
@@ -201,6 +209,7 @@ export function runVba(source: string, procedure: string, sheet: SheetInput): Ma
         return (expression.operator === '-' ? -1 : 1) * numeric(value);
       }
       case 'cell': {
+        if (expression.property === 'formular1c1') throw new Error('Reading FormulaR1C1 is unsupported.');
         const [a, b] = cells(expression, locals);
         if (a.row !== b.row || a.column !== b.column) throw new Error('Reading a multi-cell Range as a scalar is unsupported.');
         const staged = writes.get(`${a.row}:${a.column}`);
@@ -223,8 +232,15 @@ export function runVba(source: string, procedure: string, sheet: SheetInput): Ma
     if (typeof value === 'string' && value.length > 32_767) throw new Error('A cell can contain at most 32,767 characters.');
     for (let row = first.row; row <= last.row; row++) {
       for (let column = first.column; column <= last.column; column++) {
-        const change: MacroWrite = target.property === 'formula' && typeof value === 'string' && value.startsWith('=')
-          ? { row, column, kind: 'formula', formula: value } : { row, column, kind: 'value', value };
+        let change: MacroWrite = { row, column, kind: 'value', value };
+        if ((target.property === 'formula' || target.property === 'formular1c1') && typeof value === 'string') {
+          if (value.startsWith('=')) {
+            const formula = target.property === 'formular1c1' ? translateR1C1(value, row, column) : value;
+            change = { row, column, kind: 'formula', formula };
+          } else if (numberText.test(value.trim()) && Number.isFinite(Number(value))) {
+            change.value = Number(value);
+          }
+        }
         writes.set(`${row}:${column}`, change);
         if (writes.size > maxWrites) throw new Error(`A macro can change at most ${maxWrites.toLocaleString('en-US')} cells.`);
       }
@@ -261,6 +277,7 @@ export function runVba(source: string, procedure: string, sheet: SheetInput): Ma
         return;
       }
       case 'clear': write(statement.target, null, locals); return;
+      case 'select': selection = cells(statement.target, locals); return;
       case 'exit': return statement.scope;
       case 'call': run(statement.name); return;
       case 'if': {
@@ -333,5 +350,5 @@ export function runVba(source: string, procedure: string, sheet: SheetInput): Ma
   }
 
   run(procedure);
-  return [...writes.values()];
+  return { writes: [...writes.values()], selection };
 }

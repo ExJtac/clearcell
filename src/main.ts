@@ -34,6 +34,7 @@ import { exportSnapshot } from './export-snapshot';
 import { isTransform, parseAutomation, runQuery, transforms, type PowerQuery, type QuerySpec, type Scalar, type StepQuery } from './analytics';
 import { aggregates, buildPivot, type Aggregate, type PivotSpec } from './pivot';
 import { isProcedureName, parseVba } from './vba/parser';
+import type { EmbeddedModule } from './vba/project';
 import './style.css';
 
 Chart.register(...registerables);
@@ -598,7 +599,7 @@ function showMacros(activeId?: string) {
         <button id="macro-remove" class="quiet">Remove</button>
       </div>
     ` : '<p>Write a VBA procedure or paste source from an Excel module.</p>'}
-    ${current.vba ? '<p class="fineprint">The imported VBA project is preserved for XLSM export. Source saved here is stored separately in the Clearcell workbook.</p>' : ''}
+    ${current.vba ? '<button id="macro-project" class="quiet full">Browse embedded VBA</button>' : ''}
   `);
   action('#macro-new', () => editMacro({
     id: uid(), title: 'New macro', procedure: 'AddTotal',
@@ -630,36 +631,123 @@ function showMacros(activeId?: string) {
       error(reason);
     }
   });
+  const project = current.vba;
+  if (project) action('#macro-project', async () => {
+    const button = $<HTMLButtonElement>('#macro-project');
+    button.disabled = true;
+    try {
+      const { readEmbeddedModules } = await import('./vba/project');
+      if (button.isConnected) showEmbeddedModules(readEmbeddedModules(project));
+    } finally {
+      button.disabled = false;
+    }
+  });
   if (!active) return;
   const saved = $<HTMLSelectElement>('#macro-saved');
   saved.addEventListener('change', () => showMacros(saved.value));
   action('#macro-edit', () => editMacro(active));
   action('#macro-download', () => {
-    const safeName = active.title.replace(/[<>:"/\\|?*]/g, '_');
-    download(active.source.replace(/\r?\n/g, '\r\n'), `${safeName}.bas`, 'text/plain;charset=utf-8');
+    downloadVbaSource(active.title, active.source, 'bas');
   });
   action('#macro-remove', () => {
     current.macros = macros.filter(macro => macro.id !== active.id);
     markDirty();
     showMacros();
   });
-  action('#macro-run', async () => {
-    const button = $<HTMLButtonElement>('#macro-run');
-    const book = workbook();
-    const sheet = book.getActiveSheet();
-    button.disabled = true;
-    try {
-      const { runWorksheetMacro } = await import('./vba/apply');
-      const activeBook = workbook();
-      if (activeBook.getId() !== book.getId() || activeBook.getActiveSheet().getSheetId() !== sheet.getSheetId()) {
-        throw new Error('The active worksheet changed before the macro ran.');
-      }
-      const count = runWorksheetMacro(univerAPI, sheet, active.source, active.procedure);
-      toast(count ? `Macro updated ${count} cell(s) on ${sheet.getSheetName()}.` : 'Macro finished without worksheet changes.');
-    } finally {
-      button.disabled = false;
+  action('#macro-run', async () => { await runMacro($('#macro-run'), active.source, active.procedure); });
+}
+
+function downloadVbaSource(name: string, source: string, extension: 'bas' | 'txt') {
+  const safeName = name.replace(/[<>:"/\\|?*\x00-\x1f]/g, '_');
+  download(source.replace(/\r\n|[\r\n]/g, '\r\n'), `${safeName}.${extension}`, 'text/plain;charset=utf-8');
+}
+
+async function runMacro(button: HTMLButtonElement, source: string, procedure: string) {
+  const book = workbook();
+  const sheet = book.getActiveSheet();
+  button.disabled = true;
+  try {
+    const { runWorksheetMacro } = await import('./vba/apply');
+    if (!button.isConnected) return;
+    const activeBook = workbook();
+    if (activeBook.getId() !== book.getId() || activeBook.getActiveSheet().getSheetId() !== sheet.getSheetId()) {
+      throw new Error('The active worksheet changed before the macro ran.');
     }
-  });
+    const count = runWorksheetMacro(univerAPI, sheet, source, procedure);
+    toast(count ? `Macro updated ${count} cell(s) on ${sheet.getSheetName()}.` : 'Macro finished without worksheet changes.');
+    return count;
+  } finally {
+    button.disabled = false;
+  }
+}
+
+function showEmbeddedModules(modules: EmbeddedModule[]) {
+  modal('Embedded VBA', modules.length ? `
+    <label>Module<select id="embedded-module">
+      ${modules.map((module, index) => `<option value="${index}">${escape(module.name)}${module.kind === 'object' ? ' · object module' : ''}</option>`).join('')}
+    </select></label>
+    <div id="embedded-source-detail"></div>
+  ` : '<p>This workbook has no VBA modules.</p>');
+  if (!modules.length) return;
+  const selected = $<HTMLSelectElement>('#embedded-module');
+  const detail = $('#embedded-source-detail');
+  const renderSource = () => {
+    const module = modules[Number(selected.value)];
+    let source: string;
+    try {
+      source = module.readSource();
+    } catch (reason) {
+      detail.textContent = reason instanceof Error ? reason.message : String(reason);
+      return;
+    }
+
+    let procedures: string[] = [];
+    let status: string;
+    if (module.kind === 'object') {
+      status = 'Object module source is available for inspection. Workbook and worksheet events require Excel.';
+    } else if (source.length > 65_536) {
+      status = 'This module exceeds the 65,536-character limit for running VBA in Clearcell.';
+    } else {
+      try {
+        procedures = [...parseVba(source).procedures.keys()];
+        status = `Runs against the active worksheet (${workbook().getActiveSheet().getSheetName()}). Use Undo to revert the cell changes.`;
+      } catch (reason) {
+        status = reason instanceof Error ? reason.message : String(reason);
+      }
+    }
+    detail.innerHTML = `
+      <label>VBA source<textarea id="embedded-source" rows="10" spellcheck="false" readonly></textarea></label>
+      <p class="fineprint">${escape(status)}</p>
+      ${procedures.length ? `<label>Sub to run<select id="embedded-procedure">
+        ${procedures.map(name => `<option>${escape(name)}</option>`).join('')}
+      </select></label>` : ''}
+      <div class="pivot-actions">
+        ${procedures.length ? '<button id="embedded-run" class="primary">Run macro</button>' : ''}
+        ${module.kind === 'standard' && source.length <= 65_536 ? '<button id="embedded-copy" class="quiet">Copy to VBA editor</button>' : ''}
+        <button id="embedded-download" class="quiet">${module.kind === 'standard' ? 'Download .bas' : 'Download source'}</button>
+      </div>
+      <p id="embedded-run-error" class="compatibility-note" role="alert" hidden></p>`;
+    $<HTMLTextAreaElement>('#embedded-source').value = source;
+    action('#embedded-download', () => downloadVbaSource(module.name, source, module.kind === 'standard' ? 'bas' : 'txt'));
+    if (module.kind === 'standard' && source.length <= 65_536) action('#embedded-copy', () => {
+      const procedure = procedures.length ? $<HTMLSelectElement>('#embedded-procedure').value : '';
+      dialog.close();
+      editMacro({ id: uid(), title: module.name, procedure, source });
+    });
+    if (procedures.length) action('#embedded-run', async () => {
+      const status = $('#embedded-run-error');
+      status.hidden = true;
+      try {
+        const count = await runMacro($('#embedded-run'), source, $<HTMLSelectElement>('#embedded-procedure').value);
+        if (count !== undefined && status.isConnected) dialog.close();
+      } catch (reason) {
+        status.textContent = reason instanceof Error ? reason.message : String(reason);
+        status.hidden = false;
+      }
+    });
+  };
+  selected.addEventListener('change', renderSource);
+  renderSource();
 }
 
 function editMacro(macro: Macro) {
@@ -691,7 +779,7 @@ function editMacro(macro: Macro) {
 action('#macros', () => showMacros());
 
 action('#help', () => {
-  modal('Room for every idea.', `<p>Clearcell is an independent spreadsheet application built on Univer. It is an early implementation, not a complete Microsoft Excel replacement.</p><div class="guide-grid"><section><h3>Make a workbook</h3><p>Double-click a cell to edit, or select it and type. Start a formula with =. Use the ribbon for formatting, filters, sorting, conditional formats, and validation. Right-click sheet tabs or row and column headers for more actions.</p></section><section><h3>Keep your work</h3><p>Changes autosave in this installation. Workbooks lists earlier files. Browser storage can be cleared, so download a .clearcell backup for durable portability.</p></section></div><h3>Compatibility</h3><p>Charts support column, line, and pie views. Pivot tables group a source selection by row and column fields, support five aggregates, and can copy results to a worksheet. Data queries run saved transformation steps and copy the current results to a new sheet. Automation supports explicit workbook actions.</p><p>Still open: running embedded VBA projects, broader VBA language and Excel object model support, Excel add-ins, advanced M functions and connectors, Power Pivot/DAX, external data connections, Excel PivotTable interchange and slicers, Solver, complete Excel file fidelity, collaboration, and comprehensive function parity certification.</p>${current.warnings.map(w => `<p class="compatibility-note">${escape(w)}</p>`).join('')}<p class="fineprint">${exportNotice}</p><button id="download-source" class="quiet">Download original imported file</button>`);
+  modal('Room for every idea.', `<p>Clearcell is an independent spreadsheet application built on Univer. It is an early implementation, not a complete Microsoft Excel replacement.</p><div class="guide-grid"><section><h3>Make a workbook</h3><p>Double-click a cell to edit, or select it and type. Start a formula with =. Use the ribbon for formatting, filters, sorting, conditional formats, and validation. Right-click sheet tabs or row and column headers for more actions.</p></section><section><h3>Keep your work</h3><p>Changes autosave in this installation. Workbooks lists earlier files. Browser storage can be cleared, so download a .clearcell backup for durable portability.</p></section></div><h3>Compatibility</h3><p>Charts support column, line, and pie views. Pivot tables group a source selection by row and column fields, support five aggregates, and can copy results to a worksheet. Data queries run saved transformation steps and copy the current results to a new sheet. Automation supports explicit workbook actions.</p><p>Still open: writing edited source back into Excel VBA projects, broader VBA language and Excel object model support, Excel add-ins, advanced M functions and connectors, Power Pivot/DAX, external data connections, Excel PivotTable interchange and slicers, Solver, complete Excel file fidelity, collaboration, and comprehensive function parity certification.</p>${current.warnings.map(w => `<p class="compatibility-note">${escape(w)}</p>`).join('')}<p class="fineprint">${exportNotice}</p><button id="download-source" class="quiet">Download original imported file</button>`);
   action('#download-source', async () => { const source = await getSource(current.workbook.id); if (!source) throw new Error('This workbook has no original imported file.'); download(source, source.name, source.type); });
 });
 window.addEventListener('beforeunload', event => { if (dirty) { event.preventDefault(); event.returnValue = ''; } });

@@ -125,7 +125,7 @@ export async function importXlsx(bytes: ArrayBuffer, name: string): Promise<Resu
     if (omittedNames) warnings.push(`${omittedNames} defined name(s) with invalid or duplicate definitions were omitted.`);
     if (book.sheetOrder.every(id => book.sheets[id].hidden)) book.sheets[book.sheetOrder[0]].hidden = 0;
     const vba = await readVbaProject(source.zip, book);
-    if (vba) warnings.push('The embedded VBA project is preserved for XLSM export. Clearcell preserves this embedded project without executing it. Workbook controls and signature verification are outside the current support.');
+    if (vba) warnings.push('Clearcell preserves the embedded VBA project for XLSM export. Open VBA to inspect its modules and run supported worksheet procedures. Workbook controls and signature verification are outside the current support.');
     return { ok: true, value: { ...documentFor(book), warnings, ...(vba ? { vba } : {}) } };
   } catch (error) { return { ok: false, error: `Cannot open this XLSX workbook: ${error instanceof Error ? error.message : 'invalid file'}` }; }
 }

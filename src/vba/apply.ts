@@ -5,7 +5,9 @@ import type { FWorksheet } from '@univerjs/sheets/facade';
 import { runVba } from './runtime';
 
 export function runWorksheetMacro(api: FUniver, sheet: FWorksheet, source: string, procedure: string): number {
-  const writes = runVba(source, procedure, {
+  const active = sheet.getActiveCell();
+  const { writes, selection } = runVba(source, procedure, {
+    activeCell: active ? { row: active.getRow(), column: active.getColumn() } : undefined,
     rows: sheet.getMaxRows(),
     columns: sheet.getMaxColumns(),
     read(row, column) {
@@ -16,7 +18,15 @@ export function runWorksheetMacro(api: FUniver, sheet: FWorksheet, source: strin
       return { value: cell?.t === CellValueType.BOOLEAN && value !== null ? value === true || value === 1 : value, formula };
     },
   });
-  if (!writes.length) return 0;
+  if (writes.length) applyWrites(api, sheet, writes);
+  if (selection) {
+    const [start, end] = selection;
+    sheet.setActiveRange(sheet.getRange(start.row, start.column, end.row - start.row + 1, end.column - start.column + 1));
+  }
+  return writes.length;
+}
+
+function applyWrites(api: FUniver, sheet: FWorksheet, writes: ReturnType<typeof runVba>['writes']) {
 
   const value: Record<number, Record<number, ICellData>> = {};
   const first = writes[0];
@@ -45,6 +55,4 @@ export function runWorksheetMacro(api: FUniver, sheet: FWorksheet, source: strin
     range,
     value,
   })) throw new Error('The editor rejected the macro’s worksheet changes.');
-
-  return writes.length;
 }
