@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createServer } from 'node:http';
 import ExcelJS from 'exceljs';
 import JSZip from 'jszip';
 import { chromium, firefox, webkit } from 'playwright';
@@ -161,7 +162,16 @@ async function testLocalQuery(page) {
   await waitForCell(page, 1, 1, 16, undefined, true);
 }
 
-async function testBrowser(browser, url, source, arraySource, projectBytes) {
+async function testWebQuery(page, endpoint) {
+  await page.locator('#m-query-new').click();
+  await page.locator('#m-query-source').fill(`Table.FromRecords(Json.Document(Web.Contents("${endpoint}/api", [RelativePath="inventory", Query=[name="Lilac & Fern"]]))[items])`);
+  await page.locator('#query-save').click();
+  await page.locator('#query-load').click();
+  await waitForCell(page, 1, 0, 'Lilac & Fern', undefined, true);
+  await waitForCell(page, 1, 1, 31, undefined, true);
+}
+
+async function testBrowser(browser, url, endpoint, source, arraySource, projectBytes) {
   const formulaPage = await openSpreadsheet(browser, url);
   await waitForCell(formulaPage, 7, 4, 144300);
   await formulaPage.locator('#file').setInputFiles({ name: 'Dynamic arrays.xlsx', mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', buffer: arraySource });
@@ -174,6 +184,7 @@ async function testBrowser(browser, url, source, arraySource, projectBytes) {
 
   const queryPage = await openSpreadsheet(browser, url);
   await testLocalQuery(queryPage);
+  await testWebQuery(queryPage, endpoint);
   await queryPage.close();
 
   const page = await openSpreadsheet(browser, url);
@@ -211,17 +222,35 @@ for (const name of selected) {
 const projectBytes = vbaFixture();
 const [source, arraySource] = await Promise.all([macroWorkbook(projectBytes), arrayWorkbook()]);
 const server = await preview({ preview: { port: 0, host: '127.0.0.1' } });
+const queryWeb = createServer((request, response) => {
+  const url = new URL(request.url, 'http://127.0.0.1');
+  const name = url.searchParams.get('name');
+  response.setHeader('Access-Control-Allow-Origin', '*');
+  if (request.method !== 'GET' || url.pathname !== '/api/inventory' || name !== 'Lilac & Fern') {
+    response.writeHead(404).end();
+    return;
+  }
+  response.writeHead(200, { 'Content-Type': 'application/json' });
+  response.end(JSON.stringify({ items: [{ Product: name, Quantity: 31 }] }));
+});
 try {
+  await new Promise((resolve, reject) => {
+    queryWeb.once('error', reject);
+    queryWeb.listen(0, '127.0.0.1', resolve);
+  });
+  const endpoint = `http://127.0.0.1:${queryWeb.address().port}`;
   const url = `http://127.0.0.1:${server.httpServer.address().port}/`;
   for (const name of selected) {
     const browser = await browsers[name].launch();
     try {
-      await testBrowser(browser, url, source, arraySource, projectBytes);
-      console.log(`${name} ${browser.version()} passed formulas, spill references, autosave, PivotTable filters and percentages, Power Query file refresh, XLSM import, embedded VBA and XLSM export.`);
+      await testBrowser(browser, url, endpoint, source, arraySource, projectBytes);
+      console.log(`${name} ${browser.version()} passed formulas, spill references, autosave, PivotTable filters and percentages, Power Query file and web refresh, XLSM import, embedded VBA and XLSM export.`);
     } finally {
       await browser.close();
     }
   }
 } finally {
+  queryWeb.closeAllConnections();
+  if (queryWeb.listening) await new Promise(resolve => queryWeb.close(resolve));
   await new Promise((resolve, reject) => server.httpServer.close(error => error ? reject(error) : resolve()));
 }

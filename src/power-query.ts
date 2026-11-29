@@ -2,16 +2,18 @@ import { DefaultSettings, Language, ResultKind, TaskUtils } from '@microsoft/pow
 import { maxQueryCells, type Scalar } from './analytics';
 import { decodeQueryBinary, maxQueryFileBytes, queryTextEncodings, readQueryCsv } from './queries/files';
 import type { openQueryWorkbook, QueryWorkbookItem } from './queries/excel-file';
+import { queryWebAddress, readQueryWeb, webRequestKey, type QueryWebRequest, type QueryWebResponse } from './queries/web';
 
 import Ast = Language.Ast;
 
 type MType = { kind: 'type'; name: string };
 type MTableType = { kind: 'tableType'; columns: { name: string; type: string }[] };
 type MBinary = { kind: 'binary'; bytes: Uint8Array; path: string };
+type MDuration = { kind: 'duration'; milliseconds: number };
 type MTable = { kind: 'table'; columns: string[]; rows: Value[][] };
 type MRecord = Map<string, () => Value>;
 type MFunction = (args: Value[]) => Value;
-type Value = Scalar | Value[] | MTable | MType | MTableType | MBinary | MRecord | MFunction;
+type Value = Scalar | Value[] | MTable | MType | MTableType | MBinary | MDuration | MRecord | MFunction;
 type Environment = Map<string, () => Value>;
 
 const maxEvaluations = 2_000_000;
@@ -419,12 +421,20 @@ type WorkbookSources = ReadonlyMap<string, WorkbookQuerySource>;
 type QuerySection = { active: string; members: ReadonlyMap<string, string> };
 type ParsedQuery = Awaited<ReturnType<typeof TaskUtils.tryLexParse>>;
 type WorkbookReader = Awaited<ReturnType<typeof openQueryWorkbook>>;
-type ResolvedWorkbooks = (binary: MBinary, infer: boolean) => QueryWorkbookItem[];
+type QuerySources = {
+  workbook: (binary: MBinary, infer: boolean) => QueryWorkbookItem[];
+  web: (request: QueryWebRequest) => QueryWebResponse;
+};
+type QueryRequest = { kind: 'workbook'; source: MBinary; infer: boolean } | { kind: 'web'; request: QueryWebRequest; key: string };
 
-class QueryWorkbookRequest {
-  constructor(readonly source: MBinary, readonly infer: boolean) {}
+class QuerySourceRequest {
+  constructor(readonly details: QueryRequest) {}
 }
 
+class HeaderRecord extends Map<string, () => Value> {
+  override get(field: string) { return super.get(field.toLowerCase()); }
+  override has(field: string) { return super.has(field.toLowerCase()); }
+}
 export async function readPowerQuerySection(source: string) {
   const parsed = await TaskUtils.tryLexParse(DefaultSettings, source);
   if (parsed.resultKind !== ResultKind.Ok || parsed.ast.kind !== Ast.NodeKind.Section) {
@@ -439,7 +449,7 @@ export async function readPowerQuerySection(source: string) {
 
 export async function evaluatePowerQuery(
   source: string, rows: Scalar[][], hasHeader: boolean, workbookSources: WorkbookSources = new Map(),
-  section?: QuerySection, files: ReadonlyMap<string, Uint8Array> = new Map(),
+  section?: QuerySection, files: ReadonlyMap<string, Uint8Array> = new Map(), signal?: AbortSignal,
 ): Promise<Scalar[][]> {
   if (source.length > 65_536) throw new Error('Power Query source must be at most 65,536 characters.');
   const parsed = await TaskUtils.tryLexParse(DefaultSettings, source);
@@ -447,27 +457,42 @@ export async function evaluatePowerQuery(
   const members = section ? await Promise.all([...section.members].map(async ([name, expression]) =>
     [name, name === section.active ? parsed : await TaskUtils.tryLexParse(DefaultSettings, expression)] as const)) : [];
   const workbooks = new WeakMap<Uint8Array, { read: WorkbookReader; items: Map<boolean, QueryWorkbookItem[]> }>();
-  const resolveWorkbook = (source: MBinary, infer: boolean) => {
-    const items = workbooks.get(source.bytes)?.items.get(infer);
-    if (!items) throw new QueryWorkbookRequest(source, infer);
-    return items;
+  const web = new Map<string, QueryWebResponse>();
+  const sources: QuerySources = {
+    workbook(source, infer) {
+      const items = workbooks.get(source.bytes)?.items.get(infer);
+      if (!items) throw new QuerySourceRequest({ kind: 'workbook', source, infer });
+      return items;
+    },
+    web(request) {
+      const key = webRequestKey(request);
+      const response = web.get(key);
+      if (!response) throw new QuerySourceRequest({ kind: 'web', request, key });
+      return response;
+    },
   };
   const engine = evaluator();
-  // Evaluation is pure. Materialize each requested workbook once, then replay
+  // Evaluation is pure. Materialize each requested source once, then replay
   // the expression with the same input and the remaining evaluation budget.
   for (;;) {
+    signal?.throwIfAborted();
     try {
-      return evaluateParsedQuery(parsed.ast, rows, hasHeader, workbookSources, members, section?.active, files, resolveWorkbook, engine);
+      return evaluateParsedQuery(parsed.ast, rows, hasHeader, workbookSources, members, section?.active, files, sources, engine);
     } catch (reason) {
-      if (!(reason instanceof QueryWorkbookRequest)) throw reason;
-      const { bytes, path } = reason.source;
+      if (!(reason instanceof QuerySourceRequest)) throw reason;
+      const details = reason.details;
+      if (details.kind === 'web') {
+        web.set(details.key, await readQueryWeb(details.request, signal));
+        continue;
+      }
+      const { bytes, path } = details.source;
       let workbook = workbooks.get(bytes);
       if (!workbook) {
         const { openQueryWorkbook } = await import('./queries/excel-file');
         workbook = { read: await openQueryWorkbook(bytes, path), items: new Map() };
         workbooks.set(bytes, workbook);
       }
-      workbook.items.set(reason.infer, await workbook.read(reason.infer));
+      workbook.items.set(details.infer, await workbook.read(details.infer));
     }
   }
 }
@@ -475,9 +500,10 @@ export async function evaluatePowerQuery(
 function evaluateParsedQuery(
   ast: Ast.TNode, rows: Scalar[][], hasHeader: boolean, workbookSources: WorkbookSources,
   members: ReadonlyArray<readonly [string, ParsedQuery]>, active: string | undefined, files: ReadonlyMap<string, Uint8Array>,
-  resolveWorkbook: ResolvedWorkbooks, { evaluate, tick }: ReturnType<typeof evaluator>,
+  sources: QuerySources, { evaluate, tick }: ReturnType<typeof evaluator>,
 ): Scalar[][] {
   const env: Environment = new Map();
+  const metadata = new WeakMap<object, MRecord>();
   env.set('Source', () => fromGrid(rows, hasHeader));
   env.set('Int64.Type', () => ({ kind: 'type', name: 'Int64.Type' }));
   const csvStyles = {
@@ -516,6 +542,41 @@ function evaluateParsedQuery(
   });
   bind('Binary.Buffer', 1, ([input]) => asBinary(input));
   bind('Binary.Length', 1, ([input]) => bytes(input).byteLength);
+  bind('#duration', 4, ([days, hours, minutes, seconds]) => {
+    const milliseconds = (((number(days) * 24 + number(hours)) * 60 + number(minutes)) * 60 + number(seconds)) * 1000;
+    if (!Number.isFinite(milliseconds)) throw new Error('The duration is outside the supported range.');
+    return { kind: 'duration', milliseconds };
+  });
+  const webOptions = new Set(['RelativePath', 'Query', 'Headers', 'Timeout', 'ManualStatusHandling']);
+  for (const [name, method] of [['Web.Contents', 'GET'], ['Web.Headers', 'HEAD']] as const) {
+    bind(name, [1, 2], ([input, options]) => {
+      const optionsRecord = options == null ? undefined : record(options);
+      for (const key of optionsRecord?.keys() ?? []) if (!webOptions.has(key)) throw new Error(`${name} does not support the ${key} option.`);
+      const get = (key: string) => optionsRecord?.get(key)?.() ?? null;
+      const textFields = (key: string) => {
+        const data = get(key);
+        return data === null ? [] : [...record(data)].map(([key, value]) => [key, text(value())] as [string, string]);
+      };
+      const relative = get('RelativePath');
+      const address = queryWebAddress(text(input), relative === null ? undefined : text(relative), textFields('Query'));
+      const requestedTimeout = get('Timeout');
+      const timeout = requestedTimeout === null ? 100_000
+        : typeof requestedTimeout === 'object' && 'kind' in requestedTimeout && requestedTimeout.kind === 'duration'
+          ? Math.ceil(requestedTimeout.milliseconds) : NaN;
+      if (!Number.isSafeInteger(timeout) || timeout < 1 || timeout > 2_147_483_647) throw new Error('Choose a positive supported duration for the web query timeout.');
+      const manual = get('ManualStatusHandling');
+      const statuses = manual === null ? [] : [...new Set(list(manual).map(number))].sort((a, b) => a - b);
+      if (statuses.some(status => !Number.isInteger(status) || status < 100 || status > 599)) {
+        throw new Error('ManualStatusHandling requires HTTP status codes.');
+      }
+      const response = sources.web({ address, method, headers: new Headers(textFields('Headers')), timeout, statuses });
+      const headers = new HeaderRecord([...response.headers].map(([header, value]) => [header, () => value]));
+      const output: MBinary | MRecord = method === 'HEAD' ? headers : { kind: 'binary', bytes: response.bytes, path: address };
+      metadata.set(output, new Map<string, () => Value>([['Response.Status', () => response.status], ['Headers', () => headers]]));
+      return output;
+    });
+  }
+  bind('Value.Metadata', 1, ([input]) => input && typeof input === 'object' ? metadata.get(input) ?? new Map() : new Map());
   bind('Text.FromBinary', [1, 2], ([input, encoding]) => input === null ? null
     : decodeQueryBinary(bytes(input), encoding == null ? undefined : number(encoding)));
   bind('Excel.Workbook', [1, 3], ([input, header, delay]) => {
@@ -525,7 +586,7 @@ function evaluateParsedQuery(
     const headers = logical((options ? get('UseHeaders') : header) ?? false);
     logical(get('DelayTypes') ?? delay ?? false);
     const infer = logical(get('InferSheetDimensions') ?? false);
-    const items = resolveWorkbook(asBinary(input), infer);
+    const items = sources.workbook(asBinary(input), infer);
     const rows: Value[][] = items.map(item => {
       let cached: MTable | undefined;
       const load = () => {

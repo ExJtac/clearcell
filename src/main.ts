@@ -89,6 +89,7 @@ dialog.addEventListener('close', () => {
 });
 let current: Document;
 const localQueryFiles = new Map<string, { name: string; bytes: Uint8Array }>();
+let activeQueryRequest: AbortController | undefined;
 let encryptedSource: File | undefined;
 let dirty = false;
 let timer: ReturnType<typeof setTimeout> | undefined;
@@ -223,6 +224,8 @@ function download(data: BlobPart, filename: string, mime = 'application/octet-st
 }
 function filename(extension: string) { return `${workbook().getName().replace(/[<>:"/\\|?*]/g, '_')}.${extension}`; }
 function closePanel() {
+  activeQueryRequest?.abort();
+  activeQueryRequest = undefined;
   clearTimeout(chartRefresh);
   chartInstances.forEach(chart => chart.destroy());
   chartInstances = [];
@@ -1131,6 +1134,8 @@ function showQueries(activeId?: string) {
   const execute = async (linked: boolean) => {
     if (runButton.disabled) return;
     const bookId = workbook().getId();
+    const request = new AbortController();
+    activeQueryRequest = request;
     runButton.disabled = loadButton.disabled = true;
     try {
       const source = active.language === 'm' && active.excelMember ? [[null]] : rangeValues(active.sheetId, active.range);
@@ -1144,12 +1149,12 @@ function showQueries(activeId?: string) {
           query.language === 'm' && query.excelMember?.group === member.group
             ? [[query.excelMember.name, query.source] as const] : [])) } : undefined;
         const files = new Map([...localQueryFiles].map(([name, file]) => [name, file.bytes]));
-        rows = await evaluatePowerQuery(active.source, source, active.hasHeader, namedQuerySources(), section, files);
+        rows = await evaluatePowerQuery(active.source, source, active.hasHeader, namedQuerySources(), section, files, request.signal);
       } else {
         rows = runQuery(source, active);
       }
+      if (request.signal.aborted || !runButton.isConnected) return;
       if (workbook().getId() !== bookId) throw new Error('The active workbook changed during the query.');
-      if (!runButton.isConnected) return;
       if (!linked) {
         addOutput('Query', rows, { hasHeader: isM || active.hasHeader });
         toast('Query results copied to a new worksheet.');
@@ -1166,7 +1171,10 @@ function showQueries(activeId?: string) {
         showQueries(active.id);
         toast('Query output loaded to a worksheet.');
       }
+    } catch (reason) {
+      if (!request.signal.aborted) throw reason;
     } finally {
+      if (activeQueryRequest === request) activeQueryRequest = undefined;
       runButton.disabled = loadButton.disabled = false;
     }
   };
@@ -1340,7 +1348,7 @@ function editMQuery(query: PowerQuery) {
     <label>Name<input id="query-title" value="${escape(query.title)}" maxlength="100"></label>
     <label class="checkbox-label"><input type="checkbox" id="query-header"> First row of Source is a header</label>
     <label>M code<textarea id="m-query-source" rows="12" maxlength="65536" spellcheck="false">${escape(query.source)}</textarea></label>
-    <p class="fineprint">Read attached files with <code>File.Contents</code>. Use <code>Csv.Document</code>, <code>Excel.Workbook</code>, or <code>Json.Document</code> for the corresponding file format.</p>
+    <p class="fineprint">Read attached files with <code>File.Contents</code>. Use <code>Csv.Document</code>, <code>Excel.Workbook</code>, or <code>Json.Document</code> for the corresponding file format. Read HTTP or HTTPS sources with <code>Web.Contents</code>.</p>
     <button id="query-save" class="primary full">Save query</button>
   `);
   $<HTMLInputElement>('#query-header').checked = query.hasHeader;

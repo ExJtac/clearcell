@@ -1,5 +1,6 @@
 const { app, BrowserWindow } = require('electron');
 const { mkdtempSync, readFileSync } = require('node:fs');
+const { createServer } = require('node:http');
 const { tmpdir } = require('node:os');
 const path = require('node:path');
 
@@ -210,6 +211,7 @@ app.once('browser-window-created', (_event, window) => {
       await testNote(window);
       stage = 'Power Query';
       await testPowerQuery(window);
+      await testWebQuery(window);
       stage = 'nested PivotTable rows, columns, measures, and filters';
       await testPivotAxes(window);
       stage = 'encrypted Excel import, export, and session storage';
@@ -716,6 +718,66 @@ async function testPowerQuery(window) {
       database.close();
     }
   })()`, true);
+}
+
+async function testWebQuery(window) {
+  const server = createServer((request, response) => {
+    const url = new URL(request.url, 'http://127.0.0.1');
+    response.setHeader('Access-Control-Allow-Origin', '*');
+    if (request.method !== 'GET' || url.pathname !== '/stock' || url.searchParams.get('category') !== 'Fruit & Nuts') {
+      response.writeHead(404).end();
+      return;
+    }
+    response.writeHead(200, { 'Content-Type': 'application/json' });
+    response.end(JSON.stringify([{ Product: 'Apricots', Units: 43 }]));
+  });
+  try {
+    await new Promise((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(0, '127.0.0.1', resolve);
+    });
+    const script = `Table.FromRecords(Json.Document(Web.Contents("http://127.0.0.1:${server.address().port}", [RelativePath="stock", Query=[category="Fruit & Nuts"]])))`;
+    await window.webContents.executeJavaScript(`(async () => {
+      const wait = async (find, failure) => {
+        for (let attempt = 0; attempt < 160; attempt++) {
+          const value = await find();
+          if (value) return value;
+          await new Promise(resolve => setTimeout(resolve, 50));
+        }
+        throw new Error(failure + ' ' + document.querySelector('#toast').textContent);
+      };
+      if (!document.querySelector('#m-query-new')) document.querySelector('#transform').click();
+      (await wait(() => document.querySelector('#m-query-new'), 'The Queries panel did not open.')).click();
+      (await wait(() => document.querySelector('dialog[open] #m-query-source'), 'The web query editor did not open.')).value = ${JSON.stringify(script)};
+      document.querySelector('#query-save').click();
+      const load = await wait(() => {
+        const button = document.querySelector('#query-load');
+        return button?.textContent === 'Load to worksheet' && !document.querySelector('dialog[open]') && button;
+      }, 'The web query was not saved.');
+      load.click();
+      const database = await new Promise((resolve, reject) => {
+        const request = indexedDB.open('clearcell');
+        request.onsuccess = () => resolve(request.result);
+        request.onerror = () => reject(request.error);
+      });
+      try {
+        await wait(async () => {
+          const documents = await new Promise((resolve, reject) => {
+            const request = database.transaction('workbooks').objectStore('workbooks').getAll();
+            request.onsuccess = () => resolve(request.result);
+            request.onerror = () => reject(request.error);
+          });
+          return documents.some(({ workbook }) => Object.values(workbook.sheets).some(({ cellData }) =>
+            cellData?.[1]?.[0]?.v === 'Apricots' && cellData?.[1]?.[1]?.v === 43));
+        }, 'The desktop did not save the web query result.');
+      } finally {
+        database.close();
+      }
+    })()`, true);
+  } finally {
+    server.closeAllConnections();
+    if (server.listening) await new Promise(resolve => server.close(resolve));
+  }
 }
 
 async function testPivotAxes(window) {

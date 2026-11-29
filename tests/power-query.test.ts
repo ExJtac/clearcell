@@ -1,7 +1,46 @@
+import { createServer } from 'node:http';
 import { expect, it } from 'vitest';
 import ExcelJS from 'exceljs';
 import JSZip from 'jszip';
 import { evaluatePowerQuery } from '../src/power-query';
+
+it('reads web data and response metadata with per-run request reuse', async () => {
+  const requests: string[][] = [];
+  const server = createServer((request, response) => {
+    const url = new URL(request.url!, 'http://127.0.0.1');
+    requests.push([request.method!, url.pathname, url.searchParams.get('q') ?? '', String(request.headers['x-units'] ?? '')]);
+    if (url.pathname === '/slow') return;
+    const missing = url.pathname === '/missing';
+    response.writeHead(missing ? 404 : 200, { 'Content-Type': 'application/json', 'X-Units': 'cases' });
+    response.end(JSON.stringify({ count: missing ? 0 : 24 }));
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address();
+  if (!address || typeof address === 'string') throw new Error('HTTP test fixture has no port.');
+  const base = `http://127.0.0.1:${address.port}`;
+  const get = `Web.Contents("${base}/api", [RelativePath="orders", Query=[q="A&B"], Headers=[#"X-Units"="cases"]])`;
+  const query = `#table({"Count", "Status", "Units"}, {{
+    Json.Document(${get})[count],
+    Value.Metadata(${get})[#"Response.Status"],
+    Record.Field(Web.Headers("${base}/api/orders"), "X-Units")
+  }})`;
+  try {
+    await expect(evaluatePowerQuery(query, [], false)).resolves.toEqual([['Count', 'Status', 'Units'], [24, 200, 'cases']]);
+    expect(requests).toEqual([['GET', '/api/orders', 'A&B', 'cases'], ['HEAD', '/api/orders', '', '']]);
+    await expect(evaluatePowerQuery(query, [], false)).resolves.toEqual([['Count', 'Status', 'Units'], [24, 200, 'cases']]);
+    expect(requests).toHaveLength(4);
+
+    const response = `Web.Contents("${base}/missing", [ManualStatusHandling={404}])`;
+    await expect(evaluatePowerQuery(`#table({"Count", "Status"}, {{Json.Document(${response})[count], Value.Metadata(${response})[#"Response.Status"]}})`, [], false))
+      .resolves.toEqual([['Count', 'Status'], [0, 404]]);
+    await expect(evaluatePowerQuery(`Web.Contents("${base}/missing")`, [], false)).rejects.toThrow('HTTP 404');
+    await expect(evaluatePowerQuery('Web.Contents("file:///inventory")', [], false)).rejects.toThrow('HTTP or HTTPS');
+    await expect(evaluatePowerQuery(`Web.Contents("${base}/slow", [Timeout=#duration(0,0,0,0.025)])`, [], false)).rejects.toThrow('timed out');
+  } finally {
+    server.closeAllConnections();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  }
+});
 
 it('reads an attached file by its exact M path with typed CSV conversion', async () => {
   const path = String.raw`C:\Exports\orders.csv`;
