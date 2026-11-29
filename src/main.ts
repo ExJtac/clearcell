@@ -38,6 +38,7 @@ import { runExcelEncryption } from './excel-encryption-client';
 import type { WorkbookQuerySource } from './power-query';
 import { exportSnapshot } from './export-snapshot';
 import { ClearcellSpillPlugin } from './formulas/spill';
+import { ClearcellGetPivotDataPlugin } from './formulas/getpivotdata';
 import { watchDataTables } from './what-if/live';
 import { isTransform, parseAutomation, runQuery, transforms, type PowerQuery, type QuerySpec, type Scalar, type StepQuery } from './analytics';
 import { queryNumberFormatKey, queryOutputMetadata, refreshQueryOutput, type QueryOutput } from './queries/load';
@@ -47,7 +48,7 @@ import { pivotDateFieldFormats } from './pivot-dates';
 import { excelCellError, excelTextCellType, setExcelCellError } from './formulas/xlsx-errors';
 import { aggregates, buildPivot, maxPivotMeasures, pivotColumnFields, pivotItems, pivotMeasureNames, pivotRowFields, pivotSubtotalFunctions, summarizePivot, type Aggregate, type PivotMeasure, type PivotSpec, type PivotSubtotal } from './pivot';
 import { groupedPivotRows, isPivotDateGroupUnit, isPivotDayInterval, pivotDateGroupName, pivotDateGroupUnits, preparePivotDateGroups, type PivotDateGroup } from './pivot-date-groups';
-import { markPivotReport, pivotReportCells, pivotReportDestination, preparePivotReports } from './pivot-report';
+import { markPivotReport, pivotReportCells, pivotReportDestination, pivotReportMarker, preparePivotReports } from './pivot-report';
 import { hasPivotDisplayBaseField, isPivotComparisonDisplay, isPivotResultError, isPivotValueDisplay, pivotDisplayNumberFormat, pivotValueDisplays, type PivotBaseItem } from './pivot-values';
 import { maxQueryFileBytes } from './queries/files';
 import { isProcedureName, parseVba } from './vba/parser';
@@ -94,6 +95,7 @@ dialog.addEventListener('close', () => {
   modalSession = undefined;
 });
 let current: Document;
+let openingDocument: Document | undefined;
 const localQueryFiles = new Map<string, { name: string; bytes: Uint8Array }>();
 let activeQueryRequest: AbortController | undefined;
 let encryptedSource: File | undefined;
@@ -109,10 +111,30 @@ let chartRefresh: ReturnType<typeof setTimeout> | undefined;
 let loading = false;
 let toastTimer: ReturnType<typeof setTimeout>;
 
+function pivotFormulaReport(unitId: string, sheetId: string, anchor: IRange) {
+  const document = openingDocument?.workbook.id === unitId ? openingDocument : current?.workbook.id === unitId ? current : undefined;
+  const pivots = document?.pivots ?? [];
+  for (let index = pivots.length - 1; index >= 0; index--) {
+    const pivot = pivots[index];
+    let destination = pivot.destination;
+    if (destination?.sheetId !== sheetId) continue;
+    if (destination.linked) {
+      const sheet = univerAPI.getWorkbook(unitId)?.getSheetBySheetId(sheetId)?.getSheet();
+      if (sheet) destination = pivotReportMarker(sheet.getCellRaw(destination.range.startRow, destination.range.startColumn) ?? null, pivot);
+    }
+    if (!destination?.lookup) continue;
+    const { range, lookup } = destination;
+    if (anchor.startRow <= range.endRow && anchor.endRow >= range.startRow && anchor.startColumn <= range.endColumn && anchor.endColumn >= range.startColumn) {
+      return { range, lookup };
+    }
+  }
+  return undefined;
+}
+
 const { univer, univerAPI } = createUniver({
   locale: LocaleType.EN_US,
   locales: { [LocaleType.EN_US]: mergeLocales(CoreEn, FilterEn, SortEn, ValidationEn, ConditionalEn, FindEn, LinkEn, DrawingEn, { clearcellValidation: { time: 'Time', timeCriterion: 'Enter a time, fractional day, or formula.' } }) },
-  plugins: [ClearcellValidationPlugin, ClearcellTablesPlugin, ClearcellSpillPlugin],
+  plugins: [ClearcellValidationPlugin, ClearcellTablesPlugin, ClearcellSpillPlugin, [ClearcellGetPivotDataPlugin, pivotFormulaReport]],
   presets: [UniverSheetsCorePreset({ container: 'editor', formula: { initialFormulaComputing: CalculationMode.FORCED } }), UniverSheetsFilterPreset(), UniverSheetsSortPreset(), UniverSheetsDataValidationPreset(), UniverSheetsConditionalFormattingPreset(), UniverSheetsFindReplacePreset(), UniverSheetsHyperLinkPreset(), UniverSheetsDrawingPreset()],
 });
 const workbook = () => {
@@ -187,9 +209,10 @@ async function openDocument(document: Document, protectedSource?: File) {
   const deferred = old ? data.resources?.find(item => item.name === SHEET_CONDITIONAL_FORMATTING_PLUGIN) : undefined;
   let book;
   try {
+    openingDocument = document;
     book = univerAPI.createWorkbook(deferred ? { ...data, resources: data.resources?.filter(item => item !== deferred) } : data);
-  }
-  catch (reason) { loading = false; throw reason; }
+  } catch (reason) { loading = false; throw reason; }
+  finally { openingDocument = undefined; }
   if (modalSession?.workbookId && modalSession.workbookId !== book.getId()) {
     modalSession.controller.abort();
     modalSession = undefined;
@@ -778,7 +801,7 @@ function loadPivotReport(pivot: PivotSpec) {
     .filter(table => table.sheetId === sheetId).map(table => table.range) : [];
   const { book: planned, plans: [plan] } = preparePivotReports(before, pivots, { pivotId: pivot.id, protectedRanges });
   if (!plan) throw new Error('This PivotTable is no longer in the active workbook.');
-  const destination = { sheetId: plan.outputSheetId, range: plan.destination, filterRange: plan.filterRange, linked: true } as const;
+  const destination = { sheetId: plan.outputSheetId, range: plan.destination, filterRange: plan.filterRange, linked: true, lookup: plan.lookup } as const;
   const sheet = planned.sheets[plan.outputSheetId];
   markPivotReport(sheet, pivot.id, destination);
   if (previous) {

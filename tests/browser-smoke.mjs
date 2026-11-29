@@ -355,7 +355,7 @@ async function testLinkedPivotReport(page) {
   await page.getByText('Linked worksheet Sales report', { exact: true }).waitFor();
   await waitForCell(page, 1, 1, 12, 'Linked pivot', true);
 
-  await write([{ sheet: 'Source data', range: 'D2', action: 'set', values: [["=GETPIVOTDATA(\"Amount\",'Sales report'!A1,\"Area\",\"East\")"]] }]);
+  await write([{ sheet: 'Source data', range: 'D2', action: 'set', values: [["=GETPIVOTDATA(\"Amount\",'Sales report'!B3,\"Area\",\"East\")"]] }]);
   await waitForCell(page, 1, 3, 12, 'Linked pivot');
   await write([{ sheet: 'Source data', range: 'B2', action: 'set', values: [[10]] }]);
   await page.locator('#pivot-refresh').click();
@@ -366,11 +366,12 @@ async function testLinkedPivotReport(page) {
   const [download] = await Promise.all([page.waitForEvent('download'), page.locator('#save-xlsx').click()]);
   const chunks = [];
   for await (const chunk of await download.createReadStream()) chunks.push(chunk);
+  const exported = Buffer.concat(chunks);
   const excel = new ExcelJS.Workbook();
-  await excel.xlsx.load(Buffer.concat(chunks));
+  await excel.xlsx.load(exported);
   assert.deepEqual(excel.worksheets.map(sheet => sheet.name), ['Source data', 'Sales report']);
   assert.equal(excel.getWorksheet('Sales report').getCell('B2').value, 18);
-  const bundle = await JSZip.loadAsync(Buffer.concat(chunks));
+  const bundle = await JSZip.loadAsync(exported);
   assert.ok(bundle.file('xl/pivotTables/pivotTable1.xml'));
   await page.locator('#dialog').waitFor({ state: 'hidden' });
 
@@ -382,6 +383,15 @@ async function testLinkedPivotReport(page) {
   await page.locator('#toast').getByText('The PivotTable does not fit in its worksheet.', { exact: false }).waitFor();
   await waitForCell(page, 4, 1, 'Reserved', 'Linked pivot', true);
   await waitForCell(page, 1, 1, 18, 'Linked pivot', true);
+
+  await page.locator('#file').setInputFiles({ name: 'Native pivot lookup.xlsx', mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', buffer: exported });
+  await page.waitForFunction(() => document.querySelector('#document-name').value === 'Native pivot lookup');
+  await write([
+    { sheet: 'Source data', range: 'D3', action: 'set', values: [["=GETPIVOTDATA(\"Amount\",'Sales report'!B3,\"Area\",\"East\")"]] },
+    { sheet: 'Source data', range: 'D4', action: 'set', values: [["=GETPIVOTDATA(\"Amount\",'Sales report'!A2:B3,\"Area\",\"East\")"]] },
+  ]);
+  await waitForCell(page, 2, 3, 18, 'Native pivot lookup');
+  await waitForCell(page, 3, 3, 18, 'Native pivot lookup');
 }
 
 async function openSpreadsheet(browser, url) {

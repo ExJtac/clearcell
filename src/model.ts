@@ -1,5 +1,6 @@
 import { LocaleType, RichTextValue, type IWorkbookData, type ICellData, type IRange } from '@univerjs/core';
 import { isPivotLayout, type PivotSpec } from './pivot';
+import { isPivotLookup } from './pivot-lookup';
 import { isDataModel, type DataModel } from './data-model/spec';
 import { isTransform, type QuerySpec } from './analytics';
 import { isProcedureName } from './vba/parser';
@@ -88,7 +89,8 @@ function validSheetRange(source: Record<string, unknown>, sheets: Record<string,
 export function validPivotDestination(destination: unknown, sheets: Record<string, unknown>): destination is NonNullable<PivotSpec['destination']> {
   if (!record(destination) || !validSheetRange(destination, sheets)) return false;
   if (destination.linked !== undefined && destination.linked !== true) return false;
-  const { range, filterRange, sheetId } = destination;
+  const { range, filterRange, sheetId, lookup } = destination;
+  if (lookup !== undefined && !isPivotLookup(lookup, range as IRange)) return false;
   return filterRange === undefined || record(range) && record(filterRange)
     && validSheetRange({ sheetId, range: filterRange }, sheets)
     && Number(filterRange.endRow) < Number(range.startRow);

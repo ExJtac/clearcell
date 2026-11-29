@@ -4,6 +4,7 @@ import { excelCellError, excelTextCellType, setExcelCellError } from './formulas
 import { cellText, validPivotDestination } from './model';
 import { insertAxisItem, pivotColumnFields, pivotRowFields, pivotSubtotalCaption, summarizePivot, type PivotSourceErrors, type PivotSpec } from './pivot';
 import { pivotDateFieldFormats } from './pivot-dates';
+import { isPivotLookup, type PivotLookup, type PivotLookupAxis, type PivotLookupValue } from './pivot-lookup';
 import { isPivotResultError } from './pivot-values';
 import { cellCount, maxColumns, maxRows, reference } from './xlsx-package';
 import { maxPivotCells } from './xlsx-pivot/package';
@@ -20,6 +21,7 @@ export type PivotPlan = {
   formatCells: (string | undefined)[];
   destination: IRange;
   filterRange?: IRange;
+  lookup?: PivotLookup;
   records: Scalar[][];
   errors: PivotSourceErrors;
   dateSystem: DateSystem;
@@ -180,12 +182,18 @@ export function pivotReportDestination(book: IWorkbookData, pivot: PivotSpec): P
   if (!destination.linked) return destination;
   const sheet = book.sheets[destination.sheetId];
   const { startRow, startColumn } = destination.range;
-  const marker = sheet.cellData?.[startRow]?.[startColumn]?.custom?.[reportMarker];
-  if (!marker || typeof marker !== 'object' || !('pivotId' in marker) || marker.pivotId !== pivot.id || !('destination' in marker)
-    || !validPivotDestination(marker.destination, book.sheets) || !marker.destination.linked || marker.destination.sheetId !== destination.sheetId
-    || marker.destination.range.startRow !== startRow || marker.destination.range.startColumn !== startColumn) return undefined;
-  if (previousAreas(marker.destination).some(range => range.endRow >= (sheet.rowCount ?? maxRows) ||
+  const marked = pivotReportMarker(sheet.cellData?.[startRow]?.[startColumn], pivot);
+  if (!marked || previousAreas(marked).some(range => range.endRow >= (sheet.rowCount ?? maxRows) ||
     range.endColumn >= (sheet.columnCount ?? maxColumns) || cellCount(range) > maxPivotCells)) return undefined;
+  return marked;
+}
+
+export function pivotReportMarker(cell: ICellData | null | undefined, pivot: PivotSpec) {
+  const location = pivot.destination;
+  const marker = cell?.custom?.[reportMarker];
+  if (!location || !marker || typeof marker !== 'object' || !('pivotId' in marker) || marker.pivotId !== pivot.id || !('destination' in marker)
+    || !validPivotDestination(marker.destination, { [location.sheetId]: true }) || !marker.destination.linked
+    || marker.destination.range.startRow !== location.range.startRow || marker.destination.range.startColumn !== location.range.startColumn) return undefined;
   return marker.destination;
 }
 
@@ -243,6 +251,32 @@ function filterNumberFormat(book: IWorkbookData, pivot: PivotSpec, sheetValues: 
   if (typeof value !== 'number') return undefined;
   const row = sheetValues.findIndex((row, index) => index > 0 && row[field] === value);
   return row < 1 ? undefined : sourceNumberFormat(book, pivot, row, field);
+}
+
+function reportLookup(pivot: PivotSpec, summary: PivotPlan['summary'], axisHeaders: string[], sourceHeaders: string[], range: IRange, dateSystem: DateSystem) {
+  const item = (field: number, value: Scalar): PivotLookupValue => {
+    const pattern = summary.dateFormats.get(field);
+    return typeof value === 'number' && pattern ? { date: value, label: numfmt.format(pattern, value, { dateSystem, throws: false }) } : value;
+  };
+  const axis = (fields: number[], entries: PivotPlan['summary']['rowItems'], grand: boolean, measurePosition?: number): PivotLookupAxis => {
+    const visible = entries.map(({ path, measure, subtotalAggregate, innerSubtotal }) => subtotalAggregate || innerSubtotal ? null
+      : { values: path.map((value, index) => item(fields[index], value)), measure });
+    if (grand) {
+      for (const measure of measurePosition === undefined ? [undefined] : summary.measures.map((_, index) => index)) {
+        visible.push({ values: [], measure });
+      }
+    }
+    return { fields: fields.map(field => axisHeaders[field]), entries: visible };
+  };
+  const lookup = {
+    dataRow: summary.headerRows, dataColumn: summary.rowHeadings.length,
+    measures: summary.measures.map(({ field }, index) => ({ caption: summary.measureNames[index], source: sourceHeaders[field] })),
+    rows: axis(pivotRowFields(pivot), summary.rowItems, summary.columnTotals, summary.rowMeasurePosition),
+    columns: axis(pivotColumnFields(pivot), summary.columnItems, summary.rowTotals, summary.columnMeasurePosition),
+    filters: (pivot.reportFilters ?? []).flatMap(({ field, selection }) => selection?.mode !== 'one' ? []
+      : [{ field: axisHeaders[field], value: item(field, selection.value) }]),
+  };
+  return isPivotLookup(lookup, range) ? lookup : undefined;
 }
 
 export function preparePivotReports(book: IWorkbookData, pivots: PivotSpec[], live?: LiveReport) {
@@ -390,7 +424,8 @@ export function preparePivotReports(book: IWorkbookData, pivots: PivotSpec[], li
     });
     const names = pivotNames.get(outputName) ?? new Set<string>();
     pivotNames.set(outputName, names);
-    plans.push({ pivot, name: nameForPivot(pivot.title, names), headers, records, errors, formatCells, dateSystem,
+    const lookup = live ? reportLookup(pivot, summary, axisHeaders, [...headers, ...(pivot.calculatedFields ?? []).map(field => field.name)], destination, dateSystem) : undefined;
+    plans.push({ pivot, name: nameForPivot(pivot.title, names), headers, records, errors, formatCells, dateSystem, lookup,
       sourceName: book.sheets[pivot.sheetId].name ?? 'Sheet', outputName, outputSheetId, destination, filterRange: blocks[1]?.range, summary });
   }
   return { book: result, plans };

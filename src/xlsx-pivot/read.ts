@@ -1,5 +1,5 @@
 import type { WorkbookTable } from '../workbook-tables';
-import { DateSystem, type IRange, type IWorkbookData } from '@univerjs/core';
+import { DateSystem, numfmt, type IRange, type IWorkbookData } from '@univerjs/core';
 import { compilePivotCalculations, type PivotCalculatedField } from '../pivot-calculations';
 import { decodeExcelFormula } from '../formulas/excel-syntax';
 import { isPivotDateGroup, isPivotDateGroupUnit, pivotDateGroupName, pivotDateGroupUnits, type PivotDateGroup } from '../pivot-date-groups';
@@ -7,6 +7,7 @@ import type { PivotDateFilter } from '../pivot-dates';
 import type JSZip from 'jszip';
 import type { Scalar } from '../analytics';
 import type { PivotLabelFilter } from '../pivot-labels';
+import { isPivotLookup, type PivotLookupAxis, type PivotLookupValue } from '../pivot-lookup';
 import { hasPivotDisplayBaseField, isExtendedPivotValueDisplay, isPivotComparisonDisplay, isPivotValueDisplay, pivotDisplayNumberFormat, pivotPercentFormat, type PivotMeasureSort, type PivotValueFilter } from '../pivot-values';
 import { uid } from '../model';
 import { aggregates, isPivotLayout, maxPivotMeasures, pivotCategory, pivotSubtotalFunctions, type Aggregate, type PivotMeasure, type PivotReportFilter, type PivotSpec, type PivotSubtotal } from '../pivot';
@@ -17,7 +18,7 @@ import { readPivotFilters } from './advanced-filters';
 import { excelPivotSubtotals } from './subtotals';
 
 type Source = { sheetId: string; range: IRange; fields: Scalar[][]; calculatedFields?: PivotCalculatedField[];
-  dateGroups?: PivotDateGroup[]; axisFields: Map<number, number>; valueFields: Map<number, number> };
+  dateGroups?: PivotDateGroup[]; axisFields: Map<number, number>; valueFields: Map<number, number>; names: string[]; dateFields: Set<number> };
 type CacheDateGroup = { base: number; parent?: number; unit?: string; interval?: number; start?: string; end?: string;
   fixedStart?: true; fixedEnd?: true; labels: (string | null)[] };
 type PivotItem = { cacheIndex: number; hidden: boolean; customCaption: boolean };
@@ -25,9 +26,10 @@ type PivotField = { items: PivotItem[]; multiple: boolean; outline?: boolean; su
 type PageField = { field: number; selected?: number };
 type DataField = { field: number; name?: string; aggregate: string; baseField: number; baseItemIndex: number; numFmtId: number;
   calculation?: string; extendedCalculation?: string };
-type AxisItems = { count: number; grand: boolean; subtotalDepths: Set<number>; outlineDepths: Set<number> };
+type AxisItem = { kind: string; repeat: number; measure: number; items: number[] };
+type AxisItems = { count: number; grand: boolean; subtotalDepths: Set<number>; outlineDepths: Set<number>; entries: AxisItem[] };
 type LayoutPart = {
-  name: string; cacheId: string; ref?: string; rowTotals: boolean; columnTotals: boolean; outline: boolean;
+  name: string; cacheId: string; ref?: string; dataRow: number; dataColumn: number; rowTotals: boolean; columnTotals: boolean; outline: boolean;
   dataOnRows?: boolean; dataPosition?: number; errorCaption?: string;
   rows: number[]; columns: number[]; data: (PivotMeasure & { baseItemIndex?: number })[];
   rowItems: AxisItems; colItems: AxisItems;
@@ -39,18 +41,18 @@ type LayoutPart = {
 };
 const enabled = (value: string | undefined) => value === '1' || value === 'true';
 const disabled = (value: string | undefined) => value === '0' || value === 'false';
-const axisItems = (): AxisItems => ({ count: 0, grand: false, subtotalDepths: new Set(), outlineDepths: new Set() });
+const axisItems = (): AxisItems => ({ count: 0, grand: false, subtotalDepths: new Set(), outlineDepths: new Set(), entries: [] });
 function supported(expression: unknown): asserts expression {
   if (!expression) throw new Error('Unsupported Excel PivotTable layout or source.');
 }
 
 function pivotLayout(xml: string): LayoutPart {
   const result: LayoutPart = {
-    name: '', cacheId: '', rowTotals: true, columnTotals: true, outline: false, rows: [], columns: [], data: [],
+    name: '', cacheId: '', dataRow: NaN, dataColumn: NaN, rowTotals: true, columnTotals: true, outline: false, rows: [], columns: [], data: [],
     rowItems: axisItems(), colItems: axisItems(), fields: [], pages: [], pageRows: 0, pageColumns: 1, supported: true, measureSorts: [],
   };
   let lastSection = '';
-  let axisItem: { depth: number; subtotal: boolean } | undefined;
+  let axisItem: AxisItem | undefined;
   let hasFilters = false;
   let sortDirection: PivotMeasureSort['direction'] | undefined;
   let sortScope: { refs: number; measures: number[]; supported: boolean } | undefined;
@@ -79,6 +81,8 @@ function pivotLayout(xml: string): LayoutPart {
       if (tag.local === 'filters') hasFilters = true;
       if (tag.local === 'location') {
         result.ref = attr('ref');
+        result.dataRow = index('firstDataRow');
+        result.dataColumn = index('firstDataCol');
         result.pageRows = Number(attr('rowPageCount') ?? 0);
         result.pageColumns = Number(attr('colPageCount') ?? 1);
       }
@@ -115,9 +119,9 @@ function pivotLayout(xml: string): LayoutPart {
         axis.count++;
         const kind = attr('t') ?? 'data';
         if (kind === 'grand') axis.grand = true;
-        if (kind === 'default' || kind === 'data') axisItem = { depth: Number(attr('r') ?? 0), subtotal: kind === 'default' };
+        axisItem = { kind, repeat: Number(attr('r') ?? 0), measure: Number(attr('i') ?? 0), items: [] };
       }
-      if (depth === 3 && tag.local === 'x' && axisItem) axisItem.depth++;
+      if (depth === 3 && tag.local === 'x' && axisItem) axisItem.items.push(Number(attr('v') ?? 0));
     }
     if (depth === 4 && lastSection === 'pivotFields' && tag.local === 'item') {
       result.fields.at(-1)?.items.push({ cacheIndex: index('x'), hidden: enabled(attr('h')), customCaption: attr('n') !== undefined });
@@ -159,8 +163,11 @@ function pivotLayout(xml: string): LayoutPart {
     }
     if (depth === 2 && tag.local === 'i' && axisItem && (lastSection === 'rowItems' || lastSection === 'colItems')) {
       const axis = result[lastSection];
+      axis.entries.push(axisItem);
+      const depth = axisItem.repeat + axisItem.items.length;
       // Excel can encode a subtotal above its children as a shorter ordinary axis item.
-      (axisItem.subtotal ? axis.subtotalDepths : axis.outlineDepths).add(axisItem.depth);
+      if (axisItem.kind === 'default') axis.subtotalDepths.add(depth);
+      if (axisItem.kind === 'data') axis.outlineDepths.add(depth);
       axisItem = undefined;
     }
   });
@@ -242,6 +249,7 @@ async function cacheSource(
   const axisFields = new Map<number, number>();
   const valueFields = new Map<number, number>();
   const dateFields = new Map<number, CacheDateGroup>();
+  const dateValues = new Set<number>();
   const derived = new Set<number>();
   scanXml(await readPart(zip, path), entry => {
     if (!isPartTag(entry)) return;
@@ -276,6 +284,7 @@ async function cacheSource(
     }
     if (depth === 3 && section === 'cacheFields') {
       fieldSection = tag.local;
+      if (tag.local === 'sharedItems' && enabled(attr('containsDate'))) dateValues.add(fields.length - 1);
       if (tag.local === 'fieldGroup') dateFields.set(fields.length - 1, {
         base: Number(attr('base') ?? NaN), parent: attr('par') === undefined ? undefined : Number(attr('par')), labels: [],
       });
@@ -333,7 +342,7 @@ async function cacheSource(
     groups.push(group);
     fields[index] = labels;
   }
-  return { ...source, fields, axisFields, valueFields,
+  return { ...source, fields, axisFields, valueFields, names: fieldNames, dateFields: dateValues,
     calculatedFields: calculatedFields.length ? calculatedFields : undefined, dateGroups: groups.length ? groups : undefined };
 }
 
@@ -370,6 +379,55 @@ function filterRange(layout: LayoutPart, range: IRange) {
   const startRow = range.startRow - (layout.pageRows || layout.pages.length) - 1;
   if (startRow < 0) return undefined;
   return { startRow, endRow: range.startRow - 2, startColumn: range.startColumn, endColumn: range.startColumn + 1 };
+}
+
+function nativePivotLookup(layout: LayoutPart, source: Source, book: IWorkbookData, sheetId: string, range: IRange) {
+  const { dataRow, dataColumn } = layout;
+  const sheet = book.sheets[sheetId];
+  const dateSystem = book.dateSystem ?? DateSystem.Date1900;
+  const style = (value: typeof sheet.defaultStyle) => typeof value === 'string' ? book.styles[value] : value;
+  const displayDate = (value: number, row: number, column: number): PivotLookupValue => {
+    const pattern = style(sheet.cellData?.[row]?.[column]?.s)?.n?.pattern
+      ?? style(sheet.rowData?.[row]?.s)?.n?.pattern ?? style(sheet.columnData?.[column]?.s)?.n?.pattern;
+    return pattern && numfmt.getFormatInfo(pattern).isDate
+      ? { date: value, label: numfmt.format(pattern, value, { dateSystem, throws: false }) } : value;
+  };
+  const axis = (fields: number[], items: AxisItems, down: boolean): PivotLookupAxis => {
+    let previous: number[] = [];
+    const hasMeasures = fields.includes(-2);
+    const entries = items.entries.map((entry, offset) => {
+      const measure = hasMeasures ? entry.measure : undefined;
+      if (entry.kind === 'grand') return { values: [], measure };
+      if (!Number.isSafeInteger(entry.repeat) || entry.repeat < 0 || entry.repeat > previous.length) return null;
+      const refs = [...previous.slice(0, entry.repeat), ...entry.items];
+      previous = refs;
+      if (entry.kind !== 'data' && entry.kind !== 'default' || fields.length && refs.length > fields.length) return null;
+      const values: PivotLookupValue[] = [];
+      for (const [position, field] of fields.slice(0, refs.length).entries()) {
+        if (field === -2) continue;
+        const cached = layout.fields[field]?.items[refs[position]];
+        const value = cached && source.fields[field]?.[cached.cacheIndex];
+        if (value === undefined || cached.customCaption) return null;
+        const level = values.length;
+        const row = range.startRow + (down ? dataRow + offset : Math.max(0, dataRow - fields.length + position));
+        const column = range.startColumn + (down ? Math.min(level, Math.max(0, dataColumn - 1)) : dataColumn + offset);
+        values.push(typeof value === 'number' && source.dateFields.has(field) ? displayDate(value, row, column) : value);
+      }
+      return { values, measure };
+    });
+    return { fields: fields.filter(field => field !== -2).map(field => source.names[field]), entries };
+  };
+  const lookup = { dataRow, dataColumn,
+    measures: layout.data.map(({ field, name }) => ({ caption: name ?? source.names[field], source: source.names[field] })),
+    rows: axis(layout.rows, layout.rowItems, true), columns: axis(layout.columns, layout.colItems, false),
+    filters: layout.pages.flatMap(({ field, selected }) => {
+      if (selected === undefined || layout.fields[field]?.multiple) return [];
+      const cached = layout.fields[field]?.items[selected];
+      const value = cached && source.fields[field]?.[cached.cacheIndex];
+      return value === undefined || cached.customCaption ? [] : [{ field: source.names[field], value }];
+    }),
+  };
+  return isPivotLookup(lookup, range) ? lookup : undefined;
 }
 
 export async function readExcelPivots(zip: JSZip, book: IWorkbookData, tables: WorkbookTable[]): Promise<{ pivots: PivotSpec[]; omitted: number }> {
@@ -443,10 +501,13 @@ export async function readExcelPivots(zip: JSZip, book: IWorkbookData, tables: W
         supported(value !== undefined && !item?.customCaption);
         return { ...mapped, baseItem: { value } };
       });
+      const pages = filterRange(layout, outputRange);
       const pivot: PivotSpec = {
         id: uid(), title: layout.name, sheetId: source.sheetId, range: source.range,
-        destination: layout.pages.length && !filterRange(layout, outputRange) ? undefined
-          : { sheetId: sheet.sheetId, range: outputRange, filterRange: filterRange(layout, outputRange) },
+        destination: layout.pages.length && !pages ? undefined : {
+          sheetId: sheet.sheetId, range: outputRange, filterRange: pages,
+          lookup: nativePivotLookup(layout, source, book, sheet.sheetId, outputRange),
+        },
         rowField: rows.length ? axisField(rows[0]) : null, additionalRowFields: rows.length > 1 ? rows.slice(1).map(axisField) : undefined,
         columnField: columns.length ? axisField(columns[0]) : null, additionalColumnFields: columns.length > 1 ? columns.slice(1).map(axisField) : undefined,
         valueField: measures[0].field, aggregate: measures[0].aggregate, valueName: measures[0].name,

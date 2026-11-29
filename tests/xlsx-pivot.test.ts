@@ -5,6 +5,7 @@ import { expect, it, vi } from 'vitest';
 import { exportXlsx, importXlsx } from '../src/exchange';
 import { blankWorkbook, parseDocument } from '../src/model';
 import { buildPivot, summarizePivot, type PivotSpec } from '../src/pivot';
+import { pivotLookupPosition } from '../src/pivot-lookup';
 import { markPivotReport, pivotReportDestination, preparePivotReports } from '../src/pivot-report';
 import { pivotDateFieldFormats, selectedPivotDate, type PivotDateOperator, type PivotDatePeriod } from '../src/pivot-dates';
 import { selectedPivotLabel, type PivotLabelOperator } from '../src/pivot-labels';
@@ -54,6 +55,33 @@ it('plans only the requested worksheet report and uses the restored anchor bound
   sheet.cellData![range.startRow][range.startColumn] = { ...anchor, custom: undefined };
   expect(() => preparePivotReports(first, [stale, second], { pivotId: pivot.id })).toThrow('anchor was cleared');
   expect(preparePivotReports(first, [stale]).book.sheetOrder).toHaveLength(3);
+});
+
+it('indexes visible native PivotTable cells by their measure and complete item path', async () => {
+  const { book, pivot } = fixture();
+  const nested: PivotSpec = { ...pivot, columnField: null, aggregate: 'sum', additionalRowFields: [1],
+    rowSubtotals: [{ field: 0, position: 'before' }] };
+  const filtered: PivotSpec = { ...pivot, id: 'filtered', title: 'Filtered sales', columnField: null, aggregate: 'sum',
+    reportFilters: [{ field: 1, selection: { mode: 'one', value: 'Q1' } }] };
+  const result = await importXlsx(await exportXlsx(book, undefined, [nested, filtered]), 'lookup.xlsx');
+  if (!result.ok) throw new Error(result.error);
+  const { sheetId, range, lookup } = result.value.pivots![0].destination!;
+  const cellData = result.value.workbook.sheets[sheetId].cellData;
+  const value = (caption: string, ...pairs: [string, string][]) => {
+    const position = pivotLookupPosition(lookup!, range, caption, pairs);
+    return position && cellData?.[position.startRow]?.[position.startColumn]?.v;
+  };
+  expect(value('Net', ['Period', 'Q2'], ['Group', 'Hardware'])).toBe(30);
+  expect(value('Sum of Net', ['Group', 'Services'], ['Period', 'Q1'])).toBe(100);
+  expect(value('Net', ['Group', 'Hardware'])).toBe(60);
+  expect(value('Net')).toBe(180);
+  expect(value('Net', ['Period', 'Q1'])).toBeUndefined();
+  expect(value('Net', ['Group', 'Skip'], ['Period', 'Q1'])).toBeUndefined();
+  const { sheetId: filterSheet, range: filterRange, lookup: filterLookup } = result.value.pivots![1].destination!;
+  const position = pivotLookupPosition(filterLookup!, filterRange, 'Net', [['Group', 'Hardware'], ['Period', 'Q1']]);
+  expect(result.value.workbook.sheets[filterSheet].cellData?.[position!.startRow]?.[position!.startColumn]?.v).toBe(30);
+  expect(pivotLookupPosition(filterLookup!, filterRange, 'Net', [['Group', 'Hardware'], ['Period', 'Q2']])).toBeUndefined();
+  expect(parseDocument(JSON.stringify(result.value))).toMatchObject({ ok: true });
 });
 
 it('groups native PivotTables into calendar periods without changing the raw dates or calculated measures', async () => {

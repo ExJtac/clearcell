@@ -4,6 +4,7 @@ import { compilePivotCalculations, maxPivotFormulaLength, type PivotCalculatedFi
 import { groupedPivotRows, isPivotDateGroup, preparePivotDateGroups, type PivotDateGroup } from './pivot-date-groups';
 import { isPivotDateSerial, pivotCalendarFormat, pivotTimestampFormat, selectedPivotDate, validPivotDateCondition, type PivotDateFilter } from './pivot-dates';
 import { isPivotLabelOperator, isPivotLabelRange, selectedPivotLabel, type PivotLabelFilter } from './pivot-labels';
+import type { PivotLookup } from './pivot-lookup';
 import { comparePivotBaseValue, hasPivotDisplayBaseField, isPivotComparisonDisplay, isPivotParentDisplay, isPivotSeriesDisplay, isPivotRank, isPivotRankLimit, isPivotResultError, isPivotValueDisplay, isPivotValueOperand, isPivotValueOperator, isPivotValueRange, pivotDisplayNumberFormat, pivotPercentFormat, selectedPivotValue, selectionThreshold, showPivotBaseValues, type PivotBaseItem, type PivotMeasureSort, type PivotPercentFormat, type PivotValueDisplay, type PivotValueFilter } from './pivot-values';
 
 export const aggregates = {
@@ -74,7 +75,7 @@ export type PivotSpec = PivotLayout & {
   title: string;
   sheetId: string;
   range: IRange;
-  destination?: { sheetId: string; range: IRange; filterRange?: IRange; linked?: true };
+  destination?: { sheetId: string; range: IRange; filterRange?: IRange; linked?: true; lookup?: PivotLookup };
 };
 
 export type PivotSourceErrors = ReadonlyMap<Scalar[], ReadonlyMap<number, string>>;
