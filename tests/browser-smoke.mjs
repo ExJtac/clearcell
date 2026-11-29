@@ -151,6 +151,14 @@ async function testPivotFilter(page) {
   await page.locator('#pivot-save').click();
   await preview.getByRole('row', { name: /2024-02-29 18:00:00.000 Count Numbers\s+1/ }).waitFor();
   await preview.getByRole('row', { name: /2024-02-29 18:00:00.000 Average\s+12/ }).waitFor();
+
+  await page.locator('#pivot-edit').click();
+  const innerSubtotal = page.locator('#pivot-row-subtotals [data-subtotal-controls="0"]');
+  await innerSubtotal.locator('summary').click();
+  await innerSubtotal.locator('[value="countNums"]').check();
+  await page.locator('#pivot-save').click();
+  await preview.getByRole('row', { name: 'East Count Numbers 1', exact: true }).waitFor();
+  await preview.getByRole('row', { name: 'Northeast Count Numbers 1', exact: true }).waitFor();
 }
 
 async function openSpreadsheet(browser, url) {

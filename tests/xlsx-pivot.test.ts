@@ -192,6 +192,48 @@ it('round-trips multiple custom subtotals on outer row and column fields without
   expect(buildPivot(source, restored.value.pivots![1])).toEqual(columnSummary.output);
 });
 
+it('places innermost custom subtotals after all groups and combines identical items across parents', async () => {
+  const book = blankWorkbook('Inner subtotals');
+  const [sheetId] = book.sheetOrder;
+  const source = [
+    ['Region', 'City', 'Amount'], ['East', 'Metro', 10], ['East', 'River', 20],
+    ['West', 'Metro', 5], ['West', 'Coast', 30], ['West', 'Metro', 7],
+  ];
+  for (const [r, values] of source.entries()) for (const [c, v] of values.entries()) {
+    (book.sheets[sheetId].cellData![r] ??= {})[c] = { v };
+  }
+  const rows: PivotSpec = {
+    id: 'inner-rows', title: 'City rows', sheetId, rowField: 0, additionalRowFields: [1], columnField: null,
+    valueField: 2, aggregate: 'sum', totals: true,
+    rowSubtotals: [{ field: 0, position: 'after' }, { field: 1, position: 'after', functions: ['count', 'average'] }],
+    range: { startRow: 0, endRow: source.length - 1, startColumn: 0, endColumn: 2 },
+  };
+  const columns: PivotSpec = {
+    ...rows, id: 'inner-columns', title: 'City columns', rowField: null, additionalRowFields: undefined, rowSubtotals: undefined,
+    columnField: 0, additionalColumnFields: [1], columnSubtotals: [{ field: 1, position: 'after', functions: ['count'] }],
+  };
+  const rowSummary = buildPivot(source, rows);
+  expect(rowSummary.slice(-8)).toEqual([
+    ['West Total', null, 42], [null, 'Metro Count', 3], [null, 'Metro Average', 22 / 3],
+    [null, 'River Count', 1], [null, 'River Average', 20], [null, 'Coast Count', 1], [null, 'Coast Average', 30], ['Grand total', null, 72],
+  ]);
+  const columnSummary = buildPivot(source, columns);
+  expect(columnSummary[0].slice(-4)).toEqual(['Metro Count', 'River Count', 'Coast Count', 'Grand total']);
+  expect(columnSummary[1].slice(-4)).toEqual([3, 1, 1, 72]);
+
+  const bytes = await exportXlsx(book, undefined, [rows, columns]);
+  const zip = await JSZip.loadAsync(bytes);
+  const rowXml = await zip.file('xl/pivotTables/pivotTable1.xml')!.async('string');
+  const columnXml = await zip.file('xl/pivotTables/pivotTable2.xml')!.async('string');
+  expect(rowXml).toContain('<i t="countA"><x v="1048832"/><x v="0"/></i>');
+  expect(columnXml).toContain('<i t="countA"><x v="1048832"/><x v="0"/></i>');
+  const restored = await importXlsx(bytes, 'inner.xlsx');
+  if (!restored.ok) throw new Error(restored.error);
+  expect(restored.value.pivots).toMatchObject([{ rowSubtotals: rows.rowSubtotals }, { columnSubtotals: columns.columnSubtotals }]);
+  expect(buildPivot(source, restored.value.pivots![0])).toEqual(rowSummary);
+  expect(buildPivot(source, restored.value.pivots![1])).toEqual(columnSummary);
+});
+
 it('applies case-insensitive label conditions, ranges, and Excel wildcard escapes', () => {
   const tests: [PivotLabelOperator, string, string, boolean, string?][] = [
     ['captionEqual', 'R*i?', 'rIVeR', false],

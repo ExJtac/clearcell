@@ -949,10 +949,12 @@ function editPivot(pivot: PivotSpec) {
     const add = $<HTMLButtonElement>(`#pivot-add-${axis}`);
     const subtotalControls = $(`#pivot-${axis}-subtotals`);
     const settings = new Map(subtotals.map(subtotal => [subtotal.field, subtotal]));
-    const subtotalFields = () => [...new Set(chosenAxis(primary, fields).slice(0, -1))];
+    const subtotalFields = () => [...new Set(chosenAxis(primary, fields))];
     const renderSubtotals = () => {
-      subtotalControls.innerHTML = subtotalFields().map(index => `<div data-subtotal-controls="${index}">
-        <label>${escape(labels[index])} subtotal
+      const fields = subtotalFields();
+      const inner = fields.at(-1);
+      subtotalControls.innerHTML = fields.map(index => `<div data-subtotal-controls="${index}">
+        <label${index === inner ? ' hidden' : ''}>${escape(labels[index])} subtotal
           <select data-subtotal-field="${index}"><option value="">None</option>
             <option value="before">Before details</option><option value="after">After details</option>
           </select>
@@ -968,13 +970,14 @@ function editPivot(pivot: PivotSpec) {
         const choices = [...controls.querySelectorAll<HTMLInputElement>('input')];
         const current = settings.get(index);
         select.value = current?.position ?? '';
+        before.disabled = Boolean(current?.functions?.length);
         for (const choice of choices) choice.checked = current?.functions?.includes(choice.value as Aggregate) ?? false;
         const update = () => {
           const functions = choices.filter(choice => choice.checked).map(choice => choice.value as Aggregate);
           before.disabled = functions.length > 0;
           if (functions.length) select.value = 'after';
           const position = select.value;
-          if (position === 'before' || position === 'after') {
+          if ((position === 'before' || position === 'after') && (functions.length || index !== inner)) {
             settings.set(index, { field: index, position, functions: functions.length ? functions : undefined });
           } else settings.delete(index);
         };
@@ -983,7 +986,6 @@ function editPivot(pivot: PivotSpec) {
           update();
         });
         for (const choice of choices) choice.addEventListener('change', update);
-        update();
       });
     };
     const render = () => {
@@ -1026,7 +1028,11 @@ function editPivot(pivot: PivotSpec) {
       [...extra.querySelectorAll<HTMLSelectElement>('select')].at(-1)?.focus();
     });
     return () => {
-      const selected = subtotalFields().flatMap(field => settings.get(field) ?? []);
+      const fields = subtotalFields();
+      const selected = fields.flatMap(field => {
+        const subtotal = settings.get(field);
+        return subtotal && (subtotal.functions || field !== fields.at(-1)) ? [subtotal] : [];
+      });
       return selected.length ? selected : undefined;
     };
   };

@@ -950,9 +950,17 @@ async function testPivotAxes(window) {
       const next = document.querySelector('#pivot-preview table');
       return next !== march && next;
     });
+    const inner = await editFields('#pivot-row-subtotals [data-subtotal-controls="5"] details');
+    inner.querySelector('summary').click();
+    inner.querySelector('input[value="sum"]').click();
+    document.querySelector('#pivot-save').click();
+    const withInner = await wait(() => {
+      const next = document.querySelector('#pivot-preview table');
+      return next !== withCustom && next;
+    });
     return { header, last, vertical: [...vertical.rows].map(text), subtotals: [...subtotals.rows].map(text),
       filtered: [...filtered.rows].map(text), rule: saved.value, ranked: [...ranked.rows].map(text), dated: [...dated.rows].map(text),
-      march: [...march.rows].map(text), custom: [...withCustom.rows].map(text) };
+      march: [...march.rows].map(text), custom: [...withCustom.rows].map(text), inner: [...withInner.rows].map(text) };
   })()`, true);
   const expected = ['Region', 'City', ...['Retail / Q1', 'Retail / Q2', 'Trade / Q1', 'Grand total'].flatMap(group =>
     [`${group} / Count nonempty of Amount`, `${group} / Total amount`])].join(',');
@@ -995,6 +1003,9 @@ async function testPivotAxes(window) {
   if (!values.custom.some(row => row.startsWith('East Sum,') && row.endsWith(',12'))
     || !values.custom.some(row => row.startsWith('East Count,') && row.endsWith(',1'))) {
     throw new Error(`Unexpected custom PivotTable subtotal: ${JSON.stringify(values.custom)}`);
+  }
+  if (!values.inner.some(row => row.includes(',2024-03-01 Sum,') && row.endsWith(',12'))) {
+    throw new Error(`Unexpected innermost PivotTable subtotal: ${JSON.stringify(values.inner)}`);
   }
 }
 

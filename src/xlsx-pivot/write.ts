@@ -36,6 +36,7 @@ const xmlBool = (value: boolean) => value ? '1' : '0';
 const xmlNamespace = `xmlns="${spreadsheetNamespace}" xmlns:r="${officeRelationshipNamespace}"`;
 const contentTypePrefix = 'application/vnd.openxmlformats-officedocument.spreadsheetml.';
 const cachedParts = ['pivotTable', 'pivotCacheDefinition', 'pivotCacheRecords'] as const;
+const absentAxisItem = 1048832; // OOXML indexes a position with no pivot item using this value.
 
 function nameForSheet(name: string, taken: Set<string>) {
   const cleaned = name.replace(/[:\\/?*\[\]\x00-\x1f]/g, ' ').trim().replace(/^'+|'+$/g, '').trim() || 'Pivot';
@@ -426,8 +427,9 @@ function definitionXml(plan: PivotPlan, cacheId: number, items: Map<Scalar, numb
     const layout = insertAxisItem(fields, measurePosition, -2);
     if (!layout.length) return `<${prefix}Items count="1"><i/></${prefix}Items>`;
     const identifier = (index: number | undefined) => index ? ` i="${index}"` : '';
-    const nodes = entries.map(({ path, measure, subtotal, subtotalAggregate }) => {
-      const references = path.map((value, level) => fieldItems[fields[level]].get(value)!);
+    const nodes = entries.map(({ path, measure, subtotal, subtotalAggregate, innerSubtotal }) => {
+      const references = path.map((value, level) => innerSubtotal && level < path.length - 1
+        ? absentAxisItem : fieldItems[fields[level]].get(value)!);
       const entryPosition = measurePosition !== undefined && measurePosition <= path.length ? measurePosition : undefined;
       const coordinates = insertAxisItem(references, entryPosition, measure ?? 0);
       const subtotalType = subtotalAggregate ? excelPivotSubtotals[subtotalAggregate].item : 'default';
