@@ -44,7 +44,7 @@ import { queryNumberFormatKey, queryOutputMetadata, refreshQueryOutput, type Que
 import { bindPivotDateFilters, bindPivotFilters, bindPivotLabelFilters, bindPivotValueFilters } from './pivot-filters-ui';
 import { isPivotDateSerial } from './pivot-dates';
 import { aggregates, buildPivot, maxPivotMeasures, pivotMeasureNames, pivotSubtotalFunctions, summarizePivot, type Aggregate, type PivotMeasure, type PivotSpec, type PivotSubtotal } from './pivot';
-import { isPivotValueDisplay, pivotDisplayNumberFormat, pivotValueDisplays } from './pivot-values';
+import { hasPivotDisplayBaseField, isPivotValueDisplay, pivotDisplayNumberFormat, pivotValueDisplays } from './pivot-values';
 import { maxQueryFileBytes } from './queries/files';
 import { isProcedureName, parseVba } from './vba/parser';
 import type { EmbeddedModule } from './vba/project';
@@ -852,7 +852,7 @@ function editPivot(pivot: PivotSpec) {
     <label>Values<select id="pivot-values">${fieldOptions}</select></label>
     <label>Summarize by<select id="pivot-aggregate">${aggregateOptions}</select></label>
     <label>Show values as<select id="pivot-display">${displayOptions}</select></label>
-    <label hidden>Running total base field<select id="pivot-base-field">${baseFieldOptions}</select></label>
+    <label hidden>Base field<select id="pivot-base-field">${baseFieldOptions}</select></label>
     <label>Value label (optional)<input id="pivot-value-label" maxlength="255" value="${escape(pivot.valueName ?? '')}"></label>
     <div id="pivot-extra-values"></div>
     <button id="pivot-add-value" class="quiet">Add value field</button>
@@ -898,12 +898,12 @@ function editPivot(pivot: PivotSpec) {
   const primaryAggregate = field('#pivot-aggregate');
   const primaryDisplay = field('#pivot-display');
   const displayChoice = (select: HTMLSelectElement) => isPivotValueDisplay(select.value) ? select.value : undefined;
-  const baseChoice = (display: HTMLSelectElement, base: HTMLSelectElement) => display.value === 'runTotal' && base.value !== ''
+  const baseChoice = (display: HTMLSelectElement, base: HTMLSelectElement) => hasPivotDisplayBaseField(display.value) && base.value !== ''
     ? Number(base.value) : undefined;
   const syncBaseField = (display: HTMLSelectElement, base: HTMLSelectElement) => {
-    const running = display.value === 'runTotal';
-    base.parentElement!.hidden = !running;
-    if (running && base.value === '') base.value = String(axisFields()[0] ?? '');
+    const needsBase = hasPivotDisplayBaseField(display.value);
+    base.parentElement!.hidden = !needsBase;
+    if (needsBase && base.value === '') base.value = String(axisFields()[0] ?? '');
   };
   const primaryBase = field('#pivot-base-field');
   primaryBase.value = String(pivot.valueBaseField ?? '');
@@ -1065,7 +1065,7 @@ function editPivot(pivot: PivotSpec) {
       </div>
       <label>Summarize field ${index + 2} by<select data-value-aggregate>${aggregateOptions}</select></label>
       <label>Show field ${index + 2} values as<select data-value-display>${displayOptions}</select></label>
-      <label hidden>Running total base field for value ${index + 2}<select data-value-base>${baseFieldOptions}</select></label>
+      <label hidden>Base field for value ${index + 2}<select data-value-base>${baseFieldOptions}</select></label>
       <label>Value label ${index + 2} (optional)<input maxlength="255" value="${escape(measure.name ?? '')}"></label>
     </section>`).join('');
     extraValues.querySelectorAll('section').forEach((section, index) => {
@@ -1118,8 +1118,8 @@ function editPivot(pivot: PivotSpec) {
       const occupied = [...rowAxes(), ...columnAxes()];
       if (new Set(occupied).size !== occupied.length) throw new Error('Choose distinct row and column fields.');
       const primary = primaryMeasure();
-      if ([primary, ...measures].some(measure => measure.display === 'runTotal' && measure.baseField === undefined)) {
-        throw new Error('Choose a base field for each running total.');
+      if ([primary, ...measures].some(measure => hasPivotDisplayBaseField(measure.display) && measure.baseField === undefined)) {
+        throw new Error('Choose a base field for each running total or rank.');
       }
       const updated: PivotSpec = {
         ...pivot,

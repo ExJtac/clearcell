@@ -7,13 +7,13 @@ import { isPivotDateSerial, pivotTimestampFormat } from '../pivot-dates';
 import { writePivotFilters } from './advanced-filters';
 import { excelPivotSubtotals } from './subtotals';
 import { excelTextCellType } from '../formulas/xlsx-errors';
-import { isPivotResultError, pivotDisplayNumberFormat, pivotIndexFormat } from '../pivot-values';
+import { isExtendedPivotValueDisplay, isPivotResultError, pivotDisplayNumberFormat, pivotIndexFormat } from '../pivot-values';
 import { addRootChildren, contentTypesPart, officeRelationshipNamespace, readPart, scanXml, workbookPart, xmlText, xstring } from '../xlsx-package';
 import {
   addRelationship, cellCount, isPartTag, maxColumns, maxRows, reference, relationType, spreadsheetNamespace, target,
   workbookStructure, xmlDeclaration,
 } from '../xlsx-package';
-import { maxPivotCells } from './package';
+import { maxPivotCells, pivotDataFieldExtension } from './package';
 
 type Worksheet = IWorkbookData['sheets'][string];
 
@@ -457,10 +457,14 @@ function definitionXml(plan: PivotPlan, cacheId: number, items: Map<Scalar, numb
   const measures = summary.measures.map(({ field, aggregate, display, baseField, percentFormat }, index) => {
     const format = percentFormat ?? pivotDisplayNumberFormat(display);
     const numFmtId = format === pivotIndexFormat ? 4 : format === '0%' ? 9 : 10;
-    return `<dataField name="${xstring(summary.measureNames[index])}" fld="${field}" subtotal="${aggregate}"`
-      + (display ? ` showDataAs="${display}"` : '')
+    const extended = isExtendedPivotValueDisplay(display);
+    const attributes = `name="${xstring(summary.measureNames[index])}" fld="${field}" subtotal="${aggregate}"`
+      + (display && !extended ? ` showDataAs="${display}"` : '')
       + (format ? ` numFmtId="${numFmtId}"` : '')
-      + ` baseField="${baseField ?? 0}" baseItem="0"/>`;
+      + ` baseField="${baseField ?? 0}" baseItem="0"`;
+    if (!extended) return `<dataField ${attributes}/>`;
+    const { uri, namespace } = pivotDataFieldExtension;
+    return `<dataField ${attributes}><extLst><ext uri="${uri}"><x14:dataField xmlns:x14="${namespace}" pivotShowAs="${display}"/></ext></extLst></dataField>`;
   }).join('');
   const advancedFilters = writePivotFilters(pivot);
   const manualFilters = new Set([...hiddenRows.keys(), ...hiddenColumns.keys()]);

@@ -4,12 +4,12 @@ import type { PivotDateFilter } from '../pivot-dates';
 import type JSZip from 'jszip';
 import type { Scalar } from '../analytics';
 import type { PivotLabelFilter } from '../pivot-labels';
-import { isPivotValueDisplay, pivotDisplayNumberFormat, pivotPercentFormat, type PivotMeasureSort, type PivotValueFilter } from '../pivot-values';
+import { hasPivotDisplayBaseField, isExtendedPivotValueDisplay, isPivotValueDisplay, pivotDisplayNumberFormat, pivotPercentFormat, type PivotMeasureSort, type PivotValueFilter } from '../pivot-values';
 import { uid } from '../model';
 import { aggregates, isPivotLayout, maxPivotMeasures, pivotCategory, pivotSubtotalFunctions, type Aggregate, type PivotMeasure, type PivotReportFilter, type PivotSpec, type PivotSubtotal } from '../pivot';
 import { readPart, scanXml, workbookPart, type XmlTag } from '../xlsx-package';
 import { cellCount, isPartTag, parseRange, relationshipId, relationships, relationType, target, workbookStructure } from '../xlsx-package';
-import { maxPivotCells } from './package';
+import { maxPivotCells, pivotDataFieldExtension } from './package';
 import { readPivotFilters } from './advanced-filters';
 import { excelPivotSubtotals } from './subtotals';
 
@@ -17,6 +17,8 @@ type Source = { sheetId: string; range: IRange; fields: Scalar[][] };
 type PivotItem = { cacheIndex: number; hidden: boolean; customCaption: boolean };
 type PivotField = { items: PivotItem[]; multiple: boolean; outline?: boolean; subtotalTop: boolean; defaultSubtotal?: boolean; subtotals: Aggregate[] };
 type PageField = { field: number; selected?: number };
+type DataField = { field: number; name?: string; aggregate: string; baseField: number; numFmtId: number;
+  calculation?: string; extendedCalculation?: string };
 type AxisItems = { count: number; grand: boolean; subtotalDepths: Set<number> };
 type LayoutPart = {
   name: string; cacheId: string; ref?: string; rowTotals: boolean; columnTotals: boolean; outline: boolean;
@@ -46,10 +48,15 @@ function pivotLayout(xml: string): LayoutPart {
   let hasFilters = false;
   let sortDirection: PivotMeasureSort['direction'] | undefined;
   let sortScope: { refs: number; measures: number[]; supported: boolean } | undefined;
+  let dataField: DataField | undefined;
+  let dataFieldExtension = false;
   scanXml(xml, entry => {
-    if (!isPartTag(entry)) return;
     const { tag, depth } = entry;
     const attr = (name: string) => tag.attributes[name]?.value;
+    if (dataField && dataFieldExtension && depth === 5 && tag.uri === pivotDataFieldExtension.namespace && tag.local === 'dataField') {
+      dataField.extendedCalculation = attr('pivotShowAs');
+    }
+    if (!isPartTag(entry)) return;
     const index = (name: string) => Number(attr(name) ?? NaN);
     if (depth === 0 && tag.local === 'pivotTableDefinition') {
       result.name = attr('name') ?? '';
@@ -112,18 +119,28 @@ function pivotLayout(xml: string): LayoutPart {
     }
     if (depth === 2 && lastSection === 'calculatedItems') result.supported = false;
     if (depth === 2 && lastSection === 'dataFields' && tag.local === 'dataField') {
-      const aggregate = attr('subtotal') ?? 'sum';
-      const calculation = attr('showDataAs');
-      const display = isPivotValueDisplay(calculation) ? calculation : undefined;
-      const numFmtId = index('numFmtId');
+      dataField = { field: index('fld'), aggregate: attr('subtotal') ?? 'sum', name: attr('name'),
+        calculation: attr('showDataAs'), baseField: index('baseField'), numFmtId: index('numFmtId') };
+    }
+    if (dataField && depth === 4 && tag.local === 'ext') dataFieldExtension = attr('uri')?.toUpperCase() === pivotDataFieldExtension.uri;
+  }, entry => {
+    if (!isPartTag(entry)) return;
+    const { depth, tag } = entry;
+    if (dataField && depth === 4 && tag.local === 'ext') dataFieldExtension = false;
+    if (dataField && depth === 2 && tag.local === 'dataField') {
+      const { field, name, aggregate, calculation, extendedCalculation, baseField, numFmtId } = dataField;
+      const display = extendedCalculation !== undefined
+        ? isExtendedPivotValueDisplay(extendedCalculation) ? extendedCalculation : undefined
+        : isPivotValueDisplay(calculation) && !isExtendedPivotValueDisplay(calculation) ? calculation : undefined;
+      if (!Object.hasOwn(aggregates, aggregate) || extendedCalculation !== undefined && calculation !== undefined
+        || (extendedCalculation ?? calculation ?? 'normal') !== 'normal' && !display) result.supported = false;
       const percentFormat = numFmtId === 9 ? '0%' : numFmtId === 10 && pivotDisplayNumberFormat(display) !== pivotPercentFormat
         ? pivotPercentFormat : undefined;
-      if (!Object.hasOwn(aggregates, aggregate) || calculation && calculation !== 'normal' && !display) result.supported = false;
-      result.data.push({ field: index('fld'), aggregate: aggregate as Aggregate, name: attr('name'),
-        ...(display ? { display } : {}), ...(display === 'runTotal' ? { baseField: index('baseField') } : {}),
+      result.data.push({ field, aggregate: aggregate as Aggregate, name,
+        ...(display ? { display } : {}), ...(hasPivotDisplayBaseField(display) ? { baseField } : {}),
         ...(percentFormat ? { percentFormat } : {}) });
+      dataField = undefined;
     }
-  }, ({ depth, tag }) => {
     if (depth === 3 && tag.local === 'autoSortScope' && sortScope && lastSection === 'pivotFields') {
       if (sortDirection && sortScope.supported && sortScope.refs === 1 && sortScope.measures.length === 1) {
         result.measureSorts.push({ field: result.fields.length - 1, measure: sortScope.measures[0], direction: sortDirection });

@@ -715,6 +715,46 @@ it('keeps running totals separate by parent, opposite axis member, and measure',
   expect(buildPivot(rows, { ...layout, valueBaseField: 3 })[1].slice(-3)).toEqual(['#N/A', '#N/A', '#N/A']);
 });
 
+it('preserves Excel’s running percentages and both rank directions with their base fields', async () => {
+  const { book, pivot, grid } = fixture();
+  pivot.aggregate = 'sum';
+  pivot.rowTotals = true;
+  pivot.valueDisplay = 'percentOfRunningTotal';
+  pivot.valueBaseField = 0;
+  pivot.additionalMeasures = [
+    { field: 2, aggregate: 'sum', display: 'rankAscending', baseField: 0 },
+    { field: 2, aggregate: 'sum', display: 'rankDescending', baseField: 0 },
+  ];
+  const output = buildPivot(grid, pivot);
+  expect(output.slice(1)).toEqual([
+    ['Hardware', 3 / 13, 1, 2, 0.6, 2, 1, 1 / 3, 1, 2],
+    ['Services', 1, 2, 1, 1, 1, 2, 1, 2, 1],
+    ['Grand total', ...Array(9).fill(null)],
+  ]);
+  const bytes = await exportXlsx(book, undefined, [pivot]);
+  const xml = await (await JSZip.loadAsync(bytes)).file('xl/pivotTables/pivotTable1.xml')!.async('string');
+  for (const display of ['percentOfRunningTotal', 'rankAscending', 'rankDescending']) {
+    expect(xml).toContain(`pivotShowAs="${display}"`);
+  }
+  expect(xml).not.toContain('showDataAs');
+  const excel = new ExcelJS.Workbook();
+  await excel.xlsx.load(bytes);
+  expect(excel.getWorksheet(pivot.title)!.getCell('B4').numFmt).toBe('0.00%');
+  const copy = await importXlsx(bytes, 'extended-display.xlsx');
+  if (!copy.ok) throw new Error(copy.error);
+  const imported = copy.value.pivots![0];
+  expect(imported).toMatchObject({
+    valueDisplay: pivot.valueDisplay, valueBaseField: pivot.valueBaseField, additionalMeasures: pivot.additionalMeasures,
+  });
+  expect(buildPivot(grid, imported)).toEqual(output);
+
+  const ties = [['Group', 'Period', 'Net'], ['A', 'Q1', 10], ['B', 'Q1', 10], ['C', 'Q1', 20], ['D', 'Q2', 30]];
+  const ranked = buildPivot(ties, { ...pivot, valueDisplay: 'rankAscending', additionalMeasures: undefined });
+  expect(ranked.slice(1, 5).map(row => row[1])).toEqual([1, 1, 2, null]);
+  const zeroTotal = buildPivot([['Group', 'Period', 'Net'], ['A', 'Q1', -5], ['B', 'Q1', 5]], { ...pivot, additionalMeasures: undefined });
+  expect(zeroTotal.slice(1, 3).map(row => row[1])).toEqual(['#DIV/0!', '#DIV/0!']);
+});
+
 it('moves a growing pivot to a new export sheet without overwriting adjacent workbook data', async () => {
   const { book, pivot } = fixture();
   const result = await importXlsx(await exportXlsx(book, undefined, [pivot]), 'existing.xlsx');

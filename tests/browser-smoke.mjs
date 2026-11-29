@@ -121,11 +121,21 @@ async function testPivotFilter(page) {
   const base = page.locator('#pivot-base-field');
   await base.selectOption('0');
   await page.locator('#pivot-save').click();
-  await preview.getByRole('row', { name: 'Northeast 12' }).waitFor();
+  await preview.getByRole('row', { name: 'Northeast 12', exact: true }).waitFor();
   await preview.getByRole('row', { name: 'Grand total', exact: true }).waitFor();
 
   await page.locator('#pivot-edit').click();
   assert.equal(await base.inputValue(), '0');
+  await page.locator('#pivot-display').selectOption('rankDescending');
+  assert.equal(await base.inputValue(), '0');
+  await page.locator('#pivot-save').click();
+  await preview.getByRole('row', { name: 'Northeast 1', exact: true }).waitFor();
+  await page.locator('#pivot-edit').click();
+  await page.locator('#pivot-display').selectOption('percentOfRunningTotal');
+  await page.locator('#pivot-save').click();
+  await preview.getByRole('row', { name: 'Northeast 100.00%', exact: true }).waitFor();
+
+  await page.locator('#pivot-edit').click();
   await page.locator('#pivot-rows').selectOption('2');
   await page.locator('#pivot-display').selectOption('');
   await page.locator('#pivot-date-filters summary').click();

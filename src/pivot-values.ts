@@ -1,3 +1,5 @@
+import type { Scalar } from './analytics';
+
 export const pivotValueOperators = {
   valueEqual: 'Equals',
   valueNotEqual: 'Does not equal',
@@ -14,25 +16,65 @@ export const pivotValueOperators = {
 export type PivotValueOperator = keyof typeof pivotValueOperators;
 export type PivotValueFilter = { field: number; measure: number; operator: PivotValueOperator; value: number; end?: number; bottom?: boolean };
 export type PivotMeasureSort = { field: number; measure: number; direction: 'ascending' | 'descending' };
+const extendedPivotValueDisplays = {
+  percentOfRunningTotal: '% Running total',
+  rankAscending: 'Rank smallest to largest',
+  rankDescending: 'Rank largest to smallest',
+} as const;
 export const pivotValueDisplays = {
   percentOfTotal: '% of Grand total',
   percentOfRow: '% of Row total',
   percentOfCol: '% of Column total',
   index: 'Index',
   runTotal: 'Running total',
+  ...extendedPivotValueDisplays,
 } as const;
 export type PivotValueDisplay = keyof typeof pivotValueDisplays;
+export type PivotBaseDisplay = 'runTotal' | keyof typeof extendedPivotValueDisplays;
 export const isPivotValueDisplay = (display: unknown): display is PivotValueDisplay =>
   typeof display === 'string' && Object.hasOwn(pivotValueDisplays, display);
+export const isExtendedPivotValueDisplay = (display: unknown): display is keyof typeof extendedPivotValueDisplays =>
+  typeof display === 'string' && Object.hasOwn(extendedPivotValueDisplays, display);
+export const hasPivotDisplayBaseField = (display: unknown): display is PivotBaseDisplay =>
+  display === 'runTotal' || isExtendedPivotValueDisplay(display);
 export const pivotPercentFormat = '0.00%';
 export type PivotPercentFormat = '0%' | typeof pivotPercentFormat;
 export const pivotIndexFormat = '#,##0.00';
 export function pivotDisplayNumberFormat(display?: PivotValueDisplay) {
-  if (!display || display === 'runTotal') return undefined;
+  if (!display || display === 'runTotal' || display === 'rankAscending' || display === 'rankDescending') return undefined;
   return display === 'index' ? pivotIndexFormat : pivotPercentFormat;
 }
 export const isPivotResultError = (value: unknown): value is '#DIV/0!' | '#NUM!' | '#N/A' =>
   value === '#DIV/0!' || value === '#NUM!' || value === '#N/A';
+
+export function showPivotBaseValues(values: Scalar[], display: PivotBaseDisplay): Scalar[] {
+  if (display === 'rankAscending' || display === 'rankDescending') {
+    const direction = display === 'rankAscending' ? 1 : -1;
+    const scores = values.filter(isPivotValueOperand).sort((left, right) => direction * (left - right));
+    const ranks = new Map<number, number>();
+    for (const score of scores) {
+      if (!ranks.has(score)) ranks.set(score, ranks.size + 1);
+    }
+    return values.map(value => typeof value === 'number' ? ranks.get(value) ?? '#NUM!' : value);
+  }
+  let total: Scalar = null;
+  const running = values.map(value => {
+    if (typeof total !== 'string') {
+      total = typeof total === 'number' && typeof value === 'number' ? total + value : value ?? total;
+      if (typeof total === 'number' && !Number.isFinite(total)) total = '#NUM!';
+    }
+    return total;
+  });
+  if (display === 'runTotal') return running;
+  const denominator = running.at(-1);
+  return running.map(value => {
+    if (typeof value !== 'number') return value;
+    if (typeof denominator === 'string') return denominator;
+    if (typeof denominator !== 'number' || denominator === 0) return '#DIV/0!';
+    const percent = value / denominator;
+    return Number.isFinite(percent) ? percent : '#NUM!';
+  });
+}
 export const isPivotValueOperator = (operator: unknown): operator is PivotValueOperator =>
   typeof operator === 'string' && Object.hasOwn(pivotValueOperators, operator);
 export const isPivotValueRange = (operator: PivotValueOperator) => operator === 'valueBetween' || operator === 'valueNotBetween';
