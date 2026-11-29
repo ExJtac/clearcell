@@ -755,6 +755,62 @@ it('preserves Excel’s running percentages and both rank directions with their 
   expect(zeroTotal.slice(1, 3).map(row => row[1])).toEqual(['#DIV/0!', '#DIV/0!']);
 });
 
+it('compares PivotTable items by fixed, previous, and next references in display order', async () => {
+  const { book, pivot, grid } = fixture();
+  pivot.aggregate = 'sum';
+  pivot.rowTotals = true;
+  pivot.valueDisplay = 'difference';
+  pivot.valueBaseField = 1;
+  pivot.valueBaseItem = { value: 'Q1' };
+  pivot.axisItemOrder = [{ field: 1, items: ['Q2', 'Q1'] }];
+  pivot.additionalMeasures = [
+    { field: 2, aggregate: 'sum', display: 'percentDiff', baseField: 1, baseItem: 'previous' },
+    { field: 2, aggregate: 'sum', display: 'difference', baseField: 1, baseItem: 'next' },
+    { field: 2, aggregate: 'sum', display: 'percent', baseField: 1, baseItem: { value: 'Q2' } },
+  ];
+  const output = buildPivot(grid, pivot);
+  expect(output.slice(1)).toEqual([
+    ['Hardware', 0, null, 0, 1, null, 0, null, 1, null, null, null, null],
+    ['Services', -80, null, -80, 1, null, 4, null, 5, null, null, null, null],
+    ['Grand total', -80, null, -80, 1, null, 1.6, null, 2.6, null, null, null, null],
+  ]);
+  const bytes = await exportXlsx(book, undefined, [pivot]);
+  const xml = await (await JSZip.loadAsync(bytes)).file('xl/pivotTables/pivotTable1.xml')!.async('string');
+  expect(xml).toContain('showDataAs="difference" baseField="1" baseItem="1"');
+  expect(xml).toContain('showDataAs="percentDiff" numFmtId="10" baseField="1" baseItem="1048828"');
+  expect(xml).toContain('showDataAs="difference" baseField="1" baseItem="1048829"');
+  const copy = await importXlsx(bytes, 'item-comparisons.xlsx');
+  if (!copy.ok) throw new Error(copy.error);
+  const imported = copy.value.pivots![0];
+  expect(imported).toMatchObject({ valueBaseItem: pivot.valueBaseItem, additionalMeasures: pivot.additionalMeasures });
+  expect(buildPivot(grid, imported)).toEqual(output);
+});
+
+it('distinguishes a missing previous baseline from a missing current value in percentage comparisons', async () => {
+  const { pivot } = fixture();
+  const rows = [['Group', 'Period', 'Net'], ['A', 'Q1', 5], ['A', 'Q3', 10], ['B', 'Q2', 20]];
+  const layout = { ...pivot, valueDisplay: 'percentDiff' as const, valueBaseField: 1, valueBaseItem: 'previous' as const,
+    axisItemOrder: [{ field: 1, items: ['Q1', 'Q2', 'Q3'] }] };
+  expect(buildPivot(rows, layout).slice(1, 3)).toEqual([['A', null, '#NULL!', null], ['B', null, null, '#NULL!']]);
+  expect(buildPivot(rows, { ...layout, errorCaption: '' }).slice(1, 3)).toEqual([['A', null, null, null], ['B', null, null, null]]);
+
+  const { book, pivot: xlsx } = fixture();
+  xlsx.valueDisplay = 'difference';
+  xlsx.valueBaseField = 0;
+  xlsx.valueBaseItem = { value: 'Removed from source' };
+  const raw = new ExcelJS.Workbook();
+  await raw.xlsx.load(await exportXlsx(book, undefined, [xlsx]));
+  expect(raw.getWorksheet(xlsx.title)!.getCell('B3').value).toEqual({ error: '#N/A' });
+  xlsx.errorCaption = '#N/A';
+  const bytes = await exportXlsx(book, undefined, [xlsx]);
+  const replaced = new ExcelJS.Workbook();
+  await replaced.xlsx.load(bytes);
+  expect(replaced.getWorksheet(xlsx.title)!.getCell('B3').value).toBe('#N/A');
+  const copy = await importXlsx(bytes, 'pivot-error-caption.xlsx');
+  if (!copy.ok) throw new Error(copy.error);
+  expect(copy.value.pivots![0]).toMatchObject({ errorCaption: '#N/A', valueBaseItem: { value: 'Removed from source' } });
+});
+
 it('moves a growing pivot to a new export sheet without overwriting adjacent workbook data', async () => {
   const { book, pivot } = fixture();
   const result = await importXlsx(await exportXlsx(book, undefined, [pivot]), 'existing.xlsx');

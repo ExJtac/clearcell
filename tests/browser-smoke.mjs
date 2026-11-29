@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import ExcelJS from 'exceljs';
 import JSZip from 'jszip';
-import { DateSystem } from '@univerjs/core';
+import { CellValueType, DateSystem } from '@univerjs/core';
 import { chromium, firefox, webkit } from 'playwright';
 import { preview } from 'vite';
 import { vbaFixture } from './fixtures/vba-project.ts';
@@ -39,8 +39,8 @@ async function arrayWorkbook() {
   return Buffer.from(await workbook.xlsx.writeBuffer());
 }
 
-async function waitForCell(page, row, column, value, name, anySheet = false, format) {
-  await page.waitForFunction(async ({ row, column, value, name, anySheet, format }) => {
+async function waitForCell(page, row, column, value, name, anySheet = false, format, type) {
+  await page.waitForFunction(async ({ row, column, value, name, anySheet, format, type }) => {
     const database = await new Promise((resolve, reject) => {
       const request = indexedDB.open('clearcell');
       request.onsuccess = () => resolve(request.result);
@@ -57,13 +57,14 @@ async function waitForCell(page, row, column, value, name, anySheet = false, for
         return (!name || workbook.name === name) && sheetIds.some(id => {
           const cell = workbook.sheets[id].cellData?.[row]?.[column];
           const style = typeof cell?.s === 'string' ? workbook.styles[cell.s] : cell?.s;
-          return cell?.v === value && (format === undefined || (style?.n?.pattern ?? null) === format);
+          return cell?.v === value && (format === undefined || (style?.n?.pattern ?? null) === format)
+            && (type === undefined || cell?.t === type);
         });
       });
     } finally {
       database.close();
     }
-  }, { row, column, value, name, anySheet, format });
+  }, { row, column, value, name, anySheet, format, type });
 }
 
 async function testPivotFilter(page) {
@@ -136,6 +137,27 @@ async function testPivotFilter(page) {
   await preview.getByRole('row', { name: 'Northeast 100.00%', exact: true }).waitFor();
 
   await page.locator('#pivot-edit').click();
+  await page.locator('#pivot-display').selectOption('percent');
+  const baseItem = page.locator('#pivot-base-item');
+  await baseItem.selectOption({ label: 'Northeast' });
+  await page.locator('#pivot-save').click();
+  await preview.getByRole('row', { name: 'Northeast 100.00%', exact: true }).waitFor();
+  await page.locator('#pivot-edit').click();
+  assert.equal(await baseItem.locator('option:checked').textContent(), 'Northeast');
+  await baseItem.selectOption({ label: 'East' });
+  await page.locator('#pivot-save').click();
+  await preview.getByRole('row', { name: 'Northeast #N/A', exact: true }).waitFor();
+  await page.locator('#pivot-copy').click();
+  await waitForCell(page, 1, 1, '#N/A', 'Pivot labels', true, undefined, CellValueType.STRING);
+  await page.locator('#pivot-edit').click();
+  await page.locator('#pivot-show-error-caption').check();
+  await page.locator('#pivot-error-caption').fill('#N/A');
+  await page.locator('#pivot-save').click();
+  await page.locator('#pivot-copy').click();
+  await waitForCell(page, 1, 1, '#N/A', 'Pivot labels', true, undefined, CellValueType.FORCE_STRING);
+
+  await page.locator('#pivot-edit').click();
+  await page.locator('#pivot-show-error-caption').uncheck();
   await page.locator('#pivot-rows').selectOption('2');
   await page.locator('#pivot-display').selectOption('');
   await page.locator('#pivot-date-filters summary').click();

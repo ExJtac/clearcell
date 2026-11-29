@@ -13,7 +13,7 @@ import {
   addRelationship, cellCount, isPartTag, maxColumns, maxRows, reference, relationType, spreadsheetNamespace, target,
   workbookStructure, xmlDeclaration,
 } from '../xlsx-package';
-import { maxPivotCells, pivotDataFieldExtension } from './package';
+import { maxPivotCells, pivotDataFieldExtension, pivotRelativeBaseItems } from './package';
 
 type Worksheet = IWorkbookData['sheets'][string];
 
@@ -116,7 +116,7 @@ function fits(sheet: Worksheet | undefined, previous: IRange[], blocks: GridBloc
   });
 }
 
-function place(sheet: Worksheet, blocks: GridBlock[], styles: IWorkbookData['styles'], previous: IRange[] = []): Worksheet {
+function place(sheet: Worksheet, blocks: GridBlock[], styles: IWorkbookData['styles'], preserveErrors: boolean, previous: IRange[] = []): Worksheet {
   const cellData = { ...sheet.cellData };
   const editedRows = new Set<number>();
   function editRow(row: number) {
@@ -152,7 +152,7 @@ function place(sheet: Worksheet, blocks: GridBlock[], styles: IWorkbookData['sty
       v: value,
       t: value === null ? undefined : typeof value === 'boolean' ? CellValueType.BOOLEAN
         : typeof value === 'number' ? CellValueType.NUMBER
-          : pattern && isPivotResultError(value) ? CellValueType.STRING : excelTextCellType(value),
+          : preserveErrors && pattern && isPivotResultError(value) ? CellValueType.STRING : excelTextCellType(value),
       s: applyFormat ? { ...styleData, n: { pattern } }
         : style ?? (r === 0 ? { bl: 1 } : undefined),
     };
@@ -274,7 +274,7 @@ export function prepareExcelPivots(book: IWorkbookData, pivots: PivotSpec[]) {
     let outputName: string;
     if (prior && existing && fits(result.sheets[prior.sheetId], priorAreas, existing, protectedAreas)) {
       blocks = existing;
-      result.sheets[prior.sheetId] = place(result.sheets[prior.sheetId], blocks, result.styles, priorAreas);
+      result.sheets[prior.sheetId] = place(result.sheets[prior.sheetId], blocks, result.styles, pivot.errorCaption === undefined, priorAreas);
       outputName = result.sheets[prior.sheetId].name ?? 'Sheet';
       placed.set(prior.sheetId, [...(placed.get(prior.sheetId) ?? []), ...blocks.map(block => block.range)]);
     } else {
@@ -285,7 +285,7 @@ export function prepareExcelPivots(book: IWorkbookData, pivots: PivotSpec[]) {
       if (blocks.some(block => block.range.endRow >= maxRows || block.range.endColumn >= maxColumns)) {
         throw new Error(`"${pivot.title}" exceeds Excel worksheet dimensions.`);
       }
-      result.sheets[id] = place({ ...newGrid, id, name, cellData: {} }, blocks, result.styles);
+      result.sheets[id] = place({ ...newGrid, id, name, cellData: {} }, blocks, result.styles, pivot.errorCaption === undefined);
       result.sheetOrder.push(id);
       outputName = name;
     }
@@ -336,6 +336,12 @@ function cacheXml(plan: PivotPlan, recordsId: string, formats: number[]) {
   }
   for (const { field, items: values } of plan.pivot.hiddenSourceItems ?? []) {
     for (const value of values) if (!items[field].has(value)) items[field].set(value, items[field].size);
+  }
+  for (const measure of plan.summary.measures) {
+    if (measure.baseField === undefined || typeof measure.baseItem !== 'object') continue;
+    const field = items[measure.baseField];
+    const value = measure.baseItem.value;
+    if (!field.has(value)) field.set(value, field.size);
   }
   const names = plan.headers.map((header, index) => {
     const values = [...items[index].keys()];
@@ -389,6 +395,8 @@ function definitionXml(plan: PivotPlan, cacheId: number, items: Map<Scalar, numb
   const subtotals = new Map([...(pivot.rowSubtotals ?? []), ...(pivot.columnSubtotals ?? [])].map(subtotal => [subtotal.field, subtotal]));
   const pages = new Map((pivot.reportFilters ?? []).map(page => [page.field, page]));
   const measureFields = new Set(summary.measures.map(measure => measure.field));
+  const namedBaseFields = new Set(summary.measures.flatMap(({ baseField, baseItem }) =>
+    baseField !== undefined && typeof baseItem === 'object' ? [baseField] : []));
   const axes = plan.headers.map((_heading, index) => {
     const measure = measureFields.has(index) ? ' dataField="1"' : '';
     const format = formats[index] ? ` numFmtId="${formats[index]}"` : '';
@@ -396,8 +404,9 @@ function definitionXml(plan: PivotPlan, cacheId: number, items: Map<Scalar, numb
     const axis = rowFields.includes(index) ? 'axisRow' : columnFields.includes(index) ? 'axisCol' : page ? 'axisPage' : null;
     if (!axis) {
       const hidden = hiddenSource.get(index);
-      if (!hidden?.size) return `<pivotField${measure} showAll="0"/>`;
-      const nodes = [...items[index]].map(([value, x]) => `<item${hidden.has(value) ? ' h="1"' : ''} x="${x}"/>`);
+      if (!hidden?.size && !namedBaseFields.has(index)) return `<pivotField${measure} showAll="0"/>`;
+      const nodes = [...fieldItems[index].keys()].map(value =>
+        `<item${hidden?.has(value) ? ' h="1"' : ''} x="${items[index].get(value)}"/>`);
       return `<pivotField${measure}${format} showAll="0"><items count="${nodes.length + 1}">${nodes.join('')}<item t="default"/></items></pivotField>`;
     }
     const multi = page?.selection?.mode === 'many';
@@ -454,14 +463,15 @@ function definitionXml(plan: PivotPlan, cacheId: number, items: Map<Scalar, numb
     return `<pageField fld="${page.field}" hier="-1"${selected}/>`;
   }).join('')}</pageFields>` : '';
   const pageCounts = pages.size ? ` rowPageCount="${pages.size}" colPageCount="1"` : '';
-  const measures = summary.measures.map(({ field, aggregate, display, baseField, percentFormat }, index) => {
+  const measures = summary.measures.map(({ field, aggregate, display, baseField, baseItem, percentFormat }, index) => {
     const format = percentFormat ?? pivotDisplayNumberFormat(display);
     const numFmtId = format === pivotIndexFormat ? 4 : format === '0%' ? 9 : 10;
     const extended = isExtendedPivotValueDisplay(display);
+    const baseItemIndex = typeof baseItem === 'object' ? fieldItems[baseField!].get(baseItem.value) : baseItem ? pivotRelativeBaseItems[baseItem] : 0;
     const attributes = `name="${xstring(summary.measureNames[index])}" fld="${field}" subtotal="${aggregate}"`
       + (display && !extended ? ` showDataAs="${display}"` : '')
       + (format ? ` numFmtId="${numFmtId}"` : '')
-      + ` baseField="${baseField ?? 0}" baseItem="0"`;
+      + ` baseField="${baseField ?? 0}" baseItem="${baseItemIndex}"`;
     if (!extended) return `<dataField ${attributes}/>`;
     const { uri, namespace } = pivotDataFieldExtension;
     return `<dataField ${attributes}><extLst><ext uri="${uri}"><x14:dataField xmlns:x14="${namespace}" pivotShowAs="${display}"/></ext></extLst></dataField>`;
@@ -472,7 +482,8 @@ function definitionXml(plan: PivotPlan, cacheId: number, items: Map<Scalar, numb
       .some(rule => manualFilters.has(rule.field) || measureFilters.has(rule.field))
     || pivot.valueFilters?.some(rule => manualFilters.has(rule.field)) ? ' multipleFieldFilters="1"' : '';
   const valuesOnRows = summary.rowMeasurePosition === undefined ? '' : ` dataOnRows="1" dataPosition="${summary.rowMeasurePosition}"`;
-  return xmlDeclaration + `<pivotTableDefinition ${xmlNamespace} name="${xstring(plan.name)}" cacheId="${cacheId}" dataCaption="Values"${valuesOnRows} createdVersion="6" updatedVersion="6" minRefreshableVersion="3" useAutoFormatting="1" compact="0" compactData="0" rowGrandTotals="${xmlBool(pivot.columnTotals ?? pivot.totals)}" colGrandTotals="${xmlBool(pivot.rowTotals ?? pivot.totals)}"${multipleFilters}>`
+  const errorDisplay = pivot.errorCaption === undefined ? '' : ` showError="1" errorCaption="${xstring(pivot.errorCaption)}"`;
+  return xmlDeclaration + `<pivotTableDefinition ${xmlNamespace} name="${xstring(plan.name)}" cacheId="${cacheId}" dataCaption="Values"${valuesOnRows} createdVersion="6" updatedVersion="6" minRefreshableVersion="3" useAutoFormatting="1" compact="0" compactData="0" rowGrandTotals="${xmlBool(pivot.columnTotals ?? pivot.totals)}" colGrandTotals="${xmlBool(pivot.rowTotals ?? pivot.totals)}"${multipleFilters}${errorDisplay}>`
     + `<location ref="${reference(plan.destination)}" firstHeaderRow="1" firstDataRow="${summary.headerRows}" firstDataCol="${summary.rowHeadings.length}"${pageCounts}/>`
     + `<pivotFields count="${plan.headers.length}">${axes}</pivotFields>${row}${column}${filterPart}`
     + `<dataFields count="${summary.measures.length}">${measures}</dataFields>`

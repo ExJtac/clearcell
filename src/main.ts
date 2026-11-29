@@ -43,8 +43,9 @@ import { isTransform, parseAutomation, runQuery, transforms, type PowerQuery, ty
 import { queryNumberFormatKey, queryOutputMetadata, refreshQueryOutput, type QueryOutput } from './queries/load';
 import { bindPivotDateFilters, bindPivotFilters, bindPivotLabelFilters, bindPivotValueFilters } from './pivot-filters-ui';
 import { isPivotDateSerial } from './pivot-dates';
-import { aggregates, buildPivot, maxPivotMeasures, pivotMeasureNames, pivotSubtotalFunctions, summarizePivot, type Aggregate, type PivotMeasure, type PivotSpec, type PivotSubtotal } from './pivot';
-import { hasPivotDisplayBaseField, isPivotValueDisplay, pivotDisplayNumberFormat, pivotValueDisplays } from './pivot-values';
+import { excelTextCellType } from './formulas/xlsx-errors';
+import { aggregates, buildPivot, maxPivotMeasures, pivotItems, pivotMeasureNames, pivotSubtotalFunctions, summarizePivot, type Aggregate, type PivotMeasure, type PivotSpec, type PivotSubtotal } from './pivot';
+import { hasPivotDisplayBaseField, isPivotComparisonDisplay, isPivotResultError, isPivotValueDisplay, pivotDisplayNumberFormat, pivotValueDisplays, type PivotBaseItem } from './pivot-values';
 import { maxQueryFileBytes } from './queries/files';
 import { isProcedureName, parseVba } from './vba/parser';
 import type { EmbeddedModule } from './vba/project';
@@ -285,8 +286,9 @@ function selected() {
   return { range, values: rangeValues(sheetId, range.getRange()), sheetId };
 }
 
-type OutputOptions = { hasHeader?: boolean; linkedQueryId?: string; numberFormat?: QueryOutput['numberFormat'] };
-function addOutput(name: string, rows: Scalar[][], { hasHeader = true, linkedQueryId, numberFormat }: OutputOptions = {}) {
+type OutputOptions = { hasHeader?: boolean; linkedQueryId?: string; numberFormat?: QueryOutput['numberFormat'];
+  textType?: (value: string, row: number, column: number) => CellValueType };
+function addOutput(name: string, rows: Scalar[][], { hasHeader = true, linkedQueryId, numberFormat, textType }: OutputOptions = {}) {
   if (!rows.length || !rows[0].length) throw new Error('No output rows.');
   const book = workbook();
   const names = new Set(book.getSheets().map(sheet => sheet.getSheetName().toLowerCase()));
@@ -301,7 +303,7 @@ function addOutput(name: string, rows: Scalar[][], { hasHeader = true, linkedQue
     row.forEach((value, c) => {
       if (value === null) return;
       const t = typeof value === 'number' ? CellValueType.NUMBER
-        : typeof value === 'boolean' ? CellValueType.BOOLEAN : CellValueType.STRING;
+        : typeof value === 'boolean' ? CellValueType.BOOLEAN : textType?.(value, r, c) ?? CellValueType.STRING;
       const format = typeof value === 'number' ? numberFormat?.(r, c) : undefined;
       const style = hasHeader && r === 0 ? { bl: 1 as const } : format ? { n: { pattern: format } } : undefined;
       cells[c] = {
@@ -792,8 +794,12 @@ function showPivots(activeId?: string) {
       <button id="pivot-copy" class="quiet full">Copy to new sheet</button>
     `;
     action('#pivot-copy', () => {
-      const { output, numberFormat } = summarizePivot(typedRangeValues(active.sheetId, active.range), active, dateSystem);
-      addOutput('Pivot', output, { numberFormat });
+      const { output, numberFormat, measureAt } = summarizePivot(typedRangeValues(active.sheetId, active.range), active, dateSystem);
+      addOutput('Pivot', output, {
+        numberFormat,
+        textType: (value, row, column) => active.errorCaption === undefined && measureAt(row, column) && isPivotResultError(value)
+          ? CellValueType.STRING : excelTextCellType(value),
+      });
       toast('Pivot results copied to a new worksheet.');
     });
   } catch (reason) {
@@ -853,12 +859,15 @@ function editPivot(pivot: PivotSpec) {
     <label>Summarize by<select id="pivot-aggregate">${aggregateOptions}</select></label>
     <label>Show values as<select id="pivot-display">${displayOptions}</select></label>
     <label hidden>Base field<select id="pivot-base-field">${baseFieldOptions}</select></label>
+    <label hidden>Base item<select id="pivot-base-item"></select></label>
     <label>Value label (optional)<input id="pivot-value-label" maxlength="255" value="${escape(pivot.valueName ?? '')}"></label>
     <div id="pivot-extra-values"></div>
     <button id="pivot-add-value" class="quiet">Add value field</button>
     <label id="pivot-value-layout" hidden>Values position<select id="pivot-value-position"></select></label>
     <label class="checkbox-label"><input type="checkbox" id="pivot-row-totals"> Show the grand total column</label>
     <label class="checkbox-label"><input type="checkbox" id="pivot-column-totals"> Show the grand total row</label>
+    <label class="checkbox-label"><input type="checkbox" id="pivot-show-error-caption"> Replace error values</label>
+    <label hidden>Text to show for errors<input id="pivot-error-caption" maxlength="255"></label>
     ${(pivot.hiddenRows?.length || pivot.hiddenRowItems?.length || pivot.hiddenColumns?.length || pivot.hiddenColumnItems?.length || pivot.hiddenSourceItems?.length) ? '<label class="checkbox-label"><input type="checkbox" id="pivot-clear-filters"> Clear imported item filters</label>' : ''}
     <details id="pivot-label-filters"${pivot.labelFilters?.length ? ' open' : ''}>
       <summary>Label filters</summary>
@@ -900,15 +909,51 @@ function editPivot(pivot: PivotSpec) {
   const displayChoice = (select: HTMLSelectElement) => isPivotValueDisplay(select.value) ? select.value : undefined;
   const baseChoice = (display: HTMLSelectElement, base: HTMLSelectElement) => hasPivotDisplayBaseField(display.value) && base.value !== ''
     ? Number(base.value) : undefined;
-  const syncBaseField = (display: HTMLSelectElement, base: HTMLSelectElement) => {
-    const needsBase = hasPivotDisplayBaseField(display.value);
-    base.parentElement!.hidden = !needsBase;
-    if (needsBase && base.value === '') base.value = String(axisFields()[0] ?? '');
+  const baseItemsByField = new Map<number, Scalar[]>();
+  const bindBaseFields = (display: HTMLSelectElement, base: HTMLSelectElement, item: HTMLSelectElement,
+    initial: { baseField?: number; baseItem?: PivotBaseItem }, onChange?: (settings: { baseField?: number; baseItem?: PivotBaseItem }) => void) => {
+    let values: Scalar[] = [];
+    const getItem = (): PivotBaseItem | undefined => {
+      if (item.value === 'previous' || item.value === 'next') return item.value;
+      const selected = item.value ? values[Number(item.value)] : undefined;
+      return selected === undefined ? undefined : { value: selected };
+    };
+    const read = () => ({ baseField: baseChoice(display, base), baseItem: isPivotComparisonDisplay(display.value) ? getItem() : undefined });
+    const render = (selection?: PivotBaseItem) => {
+      const needsBase = hasPivotDisplayBaseField(display.value);
+      const needsItem = isPivotComparisonDisplay(display.value);
+      base.parentElement!.hidden = !needsBase;
+      item.parentElement!.hidden = !needsItem;
+      if (needsBase && base.value === '') base.value = String(axisFields()[0] ?? '');
+      if (!needsItem) return;
+      const index = baseChoice(display, base);
+      if (index !== undefined && !baseItemsByField.has(index)) baseItemsByField.set(index, pivotItems(data, index));
+      values = baseItemsByField.get(index ?? -1) ?? [];
+      if (typeof selection === 'object' && !values.includes(selection.value)) values = [...values, selection.value];
+      item.innerHTML = '<option value="previous">Previous item</option><option value="next">Next item</option>'
+        + values.map((value, index) => `<option value="${index}">${escape(value ?? '(blank)')}</option>`).join('');
+      item.value = typeof selection === 'object' ? String(values.indexOf(selection.value)) : selection ?? 'previous';
+    };
+    base.value = String(initial.baseField ?? '');
+    render(initial.baseItem);
+    display.addEventListener('change', () => { render(getItem()); onChange?.(read()); });
+    base.addEventListener('change', () => {
+      const selection = getItem();
+      render(typeof selection === 'string' ? selection : undefined);
+      onChange?.(read());
+    });
+    item.addEventListener('change', () => onChange?.(read()));
+    return read;
   };
-  const primaryBase = field('#pivot-base-field');
-  primaryBase.value = String(pivot.valueBaseField ?? '');
-  syncBaseField(primaryDisplay, primaryBase);
-  primaryDisplay.addEventListener('change', () => syncBaseField(primaryDisplay, primaryBase));
+  const primaryBase = bindBaseFields(primaryDisplay, field('#pivot-base-field'), field('#pivot-base-item'),
+    { baseField: pivot.valueBaseField, baseItem: pivot.valueBaseItem });
+  const showErrorCaption = $<HTMLInputElement>('#pivot-show-error-caption');
+  const errorCaption = $<HTMLInputElement>('#pivot-error-caption');
+  const renderErrorCaption = () => { errorCaption.parentElement!.hidden = !showErrorCaption.checked; };
+  showErrorCaption.checked = pivot.errorCaption !== undefined;
+  errorCaption.value = pivot.errorCaption ?? '';
+  showErrorCaption.addEventListener('change', renderErrorCaption);
+  renderErrorCaption();
   const primaryPercentFormat = () => pivotDisplayNumberFormat(displayChoice(primaryDisplay)) === pivotDisplayNumberFormat(pivot.valueDisplay)
     ? pivot.valuePercentFormat : undefined;
   const valueLabel = $<HTMLInputElement>('#pivot-value-label');
@@ -916,7 +961,7 @@ function editPivot(pivot: PivotSpec) {
   const primaryMeasure = (): PivotMeasure => ({
     field: Number(valueField.value), aggregate: primaryAggregate.value as Aggregate, name: valueLabel.value.trim() || undefined,
     display: displayChoice(primaryDisplay),
-    baseField: baseChoice(primaryDisplay, primaryBase),
+    ...primaryBase(),
     percentFormat: primaryPercentFormat(),
   });
   const valuePosition = field('#pivot-value-position');
@@ -1066,6 +1111,7 @@ function editPivot(pivot: PivotSpec) {
       <label>Summarize field ${index + 2} by<select data-value-aggregate>${aggregateOptions}</select></label>
       <label>Show field ${index + 2} values as<select data-value-display>${displayOptions}</select></label>
       <label hidden>Base field for value ${index + 2}<select data-value-base>${baseFieldOptions}</select></label>
+      <label hidden>Base item for value ${index + 2}<select data-value-base-item></select></label>
       <label>Value label ${index + 2} (optional)<input maxlength="255" value="${escape(measure.name ?? '')}"></label>
     </section>`).join('');
     extraValues.querySelectorAll('section').forEach((section, index) => {
@@ -1074,22 +1120,19 @@ function editPivot(pivot: PivotSpec) {
       const aggregate = section.querySelector<HTMLSelectElement>('[data-value-aggregate]')!;
       const display = section.querySelector<HTMLSelectElement>('[data-value-display]')!;
       const base = section.querySelector<HTMLSelectElement>('[data-value-base]')!;
+      const item = section.querySelector<HTMLSelectElement>('[data-value-base-item]')!;
       const label = section.querySelector('input')!;
       source.value = String(measure.field);
       aggregate.value = measure.aggregate;
       display.value = measure.display ?? '';
-      base.value = String(measure.baseField ?? '');
-      syncBaseField(display, base);
+      bindBaseFields(display, base, item, measure, settings => Object.assign(measure, settings));
       source.addEventListener('change', () => { measure.field = Number(source.value); valueFilters.render(); });
       aggregate.addEventListener('change', () => { measure.aggregate = aggregate.value as Aggregate; valueFilters.render(); });
       display.addEventListener('change', () => {
         const choice = displayChoice(display);
         if (pivotDisplayNumberFormat(choice) !== pivotDisplayNumberFormat(measure.display)) measure.percentFormat = undefined;
         measure.display = choice;
-        syncBaseField(display, base);
-        measure.baseField = baseChoice(display, base);
       });
-      base.addEventListener('change', () => { measure.baseField = baseChoice(display, base); });
       label.addEventListener('input', () => { measure.name = label.value.trim() || undefined; valueFilters.render(); });
       section.querySelector('button')!.addEventListener('click', () => {
         measures.splice(index, 1);
@@ -1119,7 +1162,7 @@ function editPivot(pivot: PivotSpec) {
       if (new Set(occupied).size !== occupied.length) throw new Error('Choose distinct row and column fields.');
       const primary = primaryMeasure();
       if ([primary, ...measures].some(measure => hasPivotDisplayBaseField(measure.display) && measure.baseField === undefined)) {
-        throw new Error('Choose a base field for each running total or rank.');
+        throw new Error('Choose a base field for each item comparison, running total, or rank.');
       }
       const updated: PivotSpec = {
         ...pivot,
@@ -1133,6 +1176,7 @@ function editPivot(pivot: PivotSpec) {
         valueName: primary.name,
         valueDisplay: primary.display,
         valueBaseField: primary.baseField,
+        valueBaseItem: primary.baseItem,
         valuePercentFormat: primary.percentFormat,
         additionalMeasures: measures.length ? measures : undefined,
         rowMeasurePosition: measures.length && valuePosition.value !== '' ? Number(valuePosition.value) : undefined,
@@ -1140,6 +1184,7 @@ function editPivot(pivot: PivotSpec) {
         columnSubtotals: readColumnSubtotals(),
         rowTotals: $<HTMLInputElement>('#pivot-row-totals').checked,
         columnTotals: $<HTMLInputElement>('#pivot-column-totals').checked,
+        errorCaption: showErrorCaption.checked ? errorCaption.value : undefined,
         reportFilters: reportFilters.read(),
         labelFilters: labelFilters.read(),
         dateFilters: dateFilters.read(),
