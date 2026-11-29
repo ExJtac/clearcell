@@ -392,6 +392,21 @@ async function testLinkedPivotReport(page) {
   ]);
   await waitForCell(page, 2, 3, 18, 'Native pivot lookup');
   await waitForCell(page, 3, 3, 18, 'Native pivot lookup');
+
+  await write([
+    { sheet: 'Source data', range: 'F2:F4', action: 'set', values: [['East'], ['=NA()'], ['West']] },
+    { sheet: 'Source data', range: 'H2', action: 'set', values: [["=GETPIVOTDATA(\"Amount\",'Sales report'!B3,\"Area\",F2:F4)"]] },
+    { sheet: 'Source data', range: 'J2', action: 'set', values: [["=IFERROR(GETPIVOTDATA(\"Amount\",'Sales report'!B3,\"Area\",{\"West\",\"East\";\"Missing\",\"West\"}),0)"]] },
+    { sheet: 'Source data', range: 'M2:Q2', action: 'set', values: [[
+      '=SUM(J2#)', '=INDEX(H2#,2)', '=INDEX(H2#,3)', '=INDEX(J2#,1,2)', '=INDEX(J2#,2,1)',
+    ]] },
+  ]);
+  await waitForCell(page, 1, 7, 18, 'Native pivot lookup');
+  await waitForCell(page, 1, 12, 36, 'Native pivot lookup');
+  await waitForCell(page, 1, 13, '#N/A', 'Native pivot lookup');
+  await waitForCell(page, 1, 14, 9, 'Native pivot lookup');
+  await waitForCell(page, 1, 15, 18, 'Native pivot lookup');
+  await waitForCell(page, 1, 16, 0, 'Native pivot lookup');
 }
 
 async function openSpreadsheet(browser, url) {
