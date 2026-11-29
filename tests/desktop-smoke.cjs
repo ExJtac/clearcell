@@ -551,7 +551,7 @@ async function testPowerQuery(window) {
     const create = await wait(() => document.querySelector('#m-query-new'));
     create.click();
     const source = await wait(() => document.querySelector('#m-query-source'));
-    source.value = '#table({"Item","Amount"},{{"Pear",45}})';
+    source.value = 'Table.Group(#table({"Item","Amount"},{{"Pear",10},{"Pear",35}}), "Item", {"Total", each List.Sum([Amount])})';
     document.querySelector('#query-save').click();
     const run = await wait(() => document.querySelector('#query-run'));
     run.click();

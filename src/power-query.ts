@@ -14,6 +14,29 @@ const maxCells = 250_000;
 const maxEvaluations = 2_000_000;
 const isScalar = (value: Value): value is Scalar => value === null || ['number', 'string', 'boolean'].includes(typeof value);
 
+function scalarKey(value: Value): Scalar {
+  if (!isScalar(value) || typeof value === 'number' && !Number.isFinite(value)) {
+    throw new Error('Table keys and sort values must be scalar.');
+  }
+  return value;
+}
+
+function compareScalars(a: Value, b: Value) {
+  const left = scalarKey(a);
+  const right = scalarKey(b);
+  if (left === right) return 0;
+  if (left === null) return -1;
+  if (right === null) return 1;
+  if (typeof left === 'number' && typeof right === 'number') return left < right ? -1 : 1;
+  if (typeof left === 'string' && typeof right === 'string') return left < right ? -1 : 1;
+  if (typeof left === 'boolean' && typeof right === 'boolean') return left ? 1 : -1;
+  throw new Error('Sort values in the same column must have matching types.');
+}
+
+function checkTableSize(width: number, height: number) {
+  if (width > maxCells || width * height > maxCells) throw new Error('This query exceeds the 250,000-cell table limit.');
+}
+
 function list(value: Value): Value[] {
   if (!Array.isArray(value)) throw new Error('Expected a list.');
   return value;
@@ -43,9 +66,7 @@ function table(value: Value): MTable {
 
 function makeTable(columns: string[], rows: Value[][]): MTable {
   if (new Set(columns).size !== columns.length) throw new Error('Table column names must be unique.');
-  if (columns.length > maxCells || rows.length * columns.length > maxCells) {
-    throw new Error('This query exceeds the 250,000-cell table limit.');
-  }
+  checkTableSize(columns.length, rows.length);
   if (rows.some(row => row.length !== columns.length)) throw new Error('Table rows must match the column count.');
   return { kind: 'table', columns, rows };
 }
@@ -341,10 +362,14 @@ export async function evaluatePowerQuery(source: string, rows: Scalar[][], hasHe
   env.set('Source', () => fromGrid(rows, hasHeader));
   env.set('Int64.Type', () => ({ kind: 'type', name: 'Int64.Type' }));
 
-  const bind = (name: string, allowedArgs: number, fn: MFunction) => {
+  const bind = (name: string, allowedArgs: number | [number, number], fn: MFunction) => {
+    const [min, max] = typeof allowedArgs === 'number' ? [allowedArgs, allowedArgs] : allowedArgs;
     env.set(name, () => (args: Value[]) => {
       tick();
-      if (args.length !== allowedArgs) throw new Error(`${name} requires ${allowedArgs} argument(s) in Clearcell.`);
+      if (args.length < min || args.length > max) {
+        const count = min === max ? String(min) : `${min} to ${max}`;
+        throw new Error(`${name} requires ${count} argument(s) in Clearcell.`);
+      }
       return fn(args);
     });
   };
@@ -424,7 +449,7 @@ export async function evaluatePowerQuery(source: string, rows: Scalar[][], hasHe
     const evaluateColumn = callable(compute);
     const columns = [...source.columns, text(name)];
     tick(columns.length * source.rows.length);
-    if (columns.length * source.rows.length > maxCells) throw new Error('This query exceeds the 250,000-cell table limit.');
+    checkTableSize(columns.length, source.rows.length);
     return makeTable(columns, source.rows.map(row => [...row, evaluateColumn([rowRecord(source, row)])]));
   });
   bind('Table.RowCount', 1, ([input]) => table(input).rows.length);
@@ -434,6 +459,150 @@ export async function evaluatePowerQuery(source: string, rows: Scalar[][], hasHe
     if (!Number.isSafeInteger(n) || n < 0) throw new Error('Row count must be a nonnegative integer.');
     return makeTable(source.columns, source.rows.slice(0, n));
   });
+  for (const [name, value] of Object.entries({ 'Order.Ascending': 0, 'Order.Descending': 1, 'GroupKind.Local': 0, 'GroupKind.Global': 1,
+    'JoinKind.Inner': 0, 'JoinKind.LeftOuter': 1, 'JoinKind.LeftAnti': 4, 'JoinKind.LeftSemi': 6 })) {
+    env.set(name, () => value);
+  }
+
+  const columnNames = (value: Value) => typeof value === 'string' ? [value] : list(value).map(text);
+  const keyOf = (row: Value[], indexes: number[]) => JSON.stringify(indexes.map(index => scalarKey(row[index])));
+  bind('Table.Combine', [1, 2], ([input, requested]) => {
+    const sources = list(input).map(table);
+    const columns = requested === undefined ? [...new Set(sources.flatMap(source => source.columns))] : columnNames(requested);
+    const rowCount = sources.reduce((count, source) => count + source.rows.length, 0);
+    checkTableSize(columns.length, rowCount);
+    tick(columns.length * rowCount);
+    const combined = sources.flatMap(source => {
+      const indexes = columns.map(column => source.columns.indexOf(column));
+      return source.rows.map(row => indexes.map(index => row[index] ?? null));
+    });
+    return makeTable(columns, combined);
+  });
+  bind('Table.Distinct', [1, 2], ([input, criteria]) => {
+    const source = table(input);
+    const indexes = (criteria === undefined ? source.columns : columnNames(criteria)).map(column => indexOf(source, column));
+    tick(source.rows.length * Math.max(1, indexes.length));
+    const keys = new Set<string>();
+    return makeTable(source.columns, source.rows.filter(row => {
+      const key = keyOf(row, indexes);
+      if (keys.has(key)) return false;
+      keys.add(key);
+      return true;
+    }));
+  });
+  bind('Table.Sort', 2, ([input, criteria]) => {
+    const source = table(input);
+    const listValue = typeof criteria === 'string' ? [criteria] : list(criteria);
+    const descriptors = typeof listValue[0] === 'string' && typeof listValue[1] === 'number' ? [listValue] : listValue;
+    const ordering = descriptors.map(descriptor => {
+      const [column, order = 0] = typeof descriptor === 'string' ? [descriptor] : list(descriptor);
+      if (order !== 0 && order !== 1) throw new Error('Choose Order.Ascending or Order.Descending.');
+      return { index: indexOf(source, text(column)), direction: order === 0 ? 1 : -1 };
+    });
+    const sorted = [...source.rows].sort((a, b) => {
+      tick(ordering.length);
+      for (const { index, direction } of ordering) {
+        const relation = compareScalars(a[index], b[index]);
+        if (relation !== 0) return direction * relation;
+      }
+      return 0;
+    });
+    return makeTable(source.columns, sorted);
+  });
+  bind('Table.Group', [3, 4], ([input, grouping, aggregations, kind]) => {
+    const source = table(input);
+    const keys = columnNames(grouping);
+    const indexes = keys.map(column => indexOf(source, column));
+    const items = list(aggregations);
+    const specs = (typeof items[0] === 'string' ? [items] : items.map(list)).map(spec => {
+      if (spec.length < 2 || spec.length > 3) throw new Error('Each group aggregate needs a name and a function.');
+      return { name: text(spec[0]), fn: callable(spec[1]), type: spec.length === 3 ? typeName(spec[2]) : 'any' };
+    });
+    const mode = kind ?? 1;
+    if (mode !== 0 && mode !== 1) throw new Error('Choose GroupKind.Local or GroupKind.Global.');
+    const local = mode === 0;
+    const output: Value[][][] = [];
+    const groups = new Map<string, Value[][]>();
+    let previous: string | undefined;
+    for (const row of source.rows) {
+      tick(Math.max(1, indexes.length));
+      const key = keyOf(row, indexes);
+      let group = local && previous !== key ? undefined : groups.get(key);
+      if (!group) {
+        group = [];
+        groups.set(key, group);
+        output.push(group);
+      }
+      group.push(row);
+      previous = key;
+    }
+    const columns = [...keys, ...specs.map(spec => spec.name)];
+    checkTableSize(columns.length, output.length);
+    return makeTable(columns, output.map(rows => {
+      const sourceGroup = makeTable(source.columns, rows);
+      tick(specs.length);
+      return [...indexes.map(index => rows[0][index]), ...specs.map(({ fn, type }) => convert(fn([sourceGroup]), type))];
+    }));
+  });
+  bind('Table.NestedJoin', [5, 6], ([left, leftKey, right, rightKey, column, kind]) => {
+    const lhs = table(left);
+    const rhs = table(right);
+    const leftIndexes = columnNames(leftKey).map(name => indexOf(lhs, name));
+    const rightIndexes = columnNames(rightKey).map(name => indexOf(rhs, name));
+    if (!leftIndexes.length || leftIndexes.length !== rightIndexes.length) throw new Error('Join keys must have matching columns.');
+    const mode = kind ?? 1;
+    if (![0, 1, 4, 6].includes(number(mode))) throw new Error('Supported joins are Inner, LeftOuter, LeftAnti, and LeftSemi.');
+    const matches = new Map<string, Value[][]>();
+    tick((lhs.rows.length + rhs.rows.length) * leftIndexes.length);
+    for (const row of rhs.rows) {
+      const key = keyOf(row, rightIndexes);
+      const rows = matches.get(key) ?? [];
+      rows.push(row);
+      matches.set(key, rows);
+    }
+    const rightTables = new Map([...matches].map(([key, rows]) => [key, makeTable(rhs.columns, rows)]));
+    const emptyRight = makeTable(rhs.columns, []);
+    const columns = [...lhs.columns, text(column)];
+    const joined: Value[][] = [];
+    for (const row of lhs.rows) {
+      const match = rightTables.get(keyOf(row, leftIndexes));
+      if (mode === 4 ? match : mode !== 1 && !match) continue;
+      checkTableSize(columns.length, joined.length + 1);
+      joined.push([...row, match ?? emptyRight]);
+    }
+    return makeTable(columns, joined);
+  });
+  bind('Table.ExpandTableColumn', [3, 4], ([input, nestedColumn, selected, renamed]) => {
+    const source = table(input);
+    const index = indexOf(source, text(nestedColumn));
+    const columns = columnNames(selected);
+    const aliases = renamed === undefined ? columns : columnNames(renamed);
+    if (columns.length !== aliases.length) throw new Error('Every expanded column must have one output name.');
+    const expanded = [...source.columns.slice(0, index), ...aliases, ...source.columns.slice(index + 1)];
+    const rows: Value[][] = [];
+    for (const row of source.rows) {
+      const nested = table(row[index]);
+      const indexes = columns.map(name => indexOf(nested, name));
+      const before = row.slice(0, index);
+      const after = row.slice(index + 1);
+      const rowCount = Math.max(1, nested.rows.length);
+      checkTableSize(expanded.length, rows.length + rowCount);
+      tick(rowCount * expanded.length);
+      for (const entry of nested.rows.length ? nested.rows : [null]) rows.push([...before, ...indexes.map(column => entry?.[column] ?? null), ...after]);
+    }
+    return makeTable(expanded, rows);
+  });
+
+  bind('List.Count', 1, ([input]) => list(input).length);
+  bind('List.NonNullCount', 1, ([input]) => list(input).filter(value => value !== null).length);
+  for (const name of ['List.Sum', 'List.Average'] as const) bind(name, 1, ([input]) => {
+    const values = list(input).filter(value => value !== null);
+    tick(values.length);
+    if (!values.length) return null;
+    const total = values.reduce<number>((sum, value) => sum + number(value), 0);
+    return name === 'List.Sum' ? total : total / values.length;
+  });
+
   bind('Text.Trim', 1, ([value]) => value === null ? null : text(value).trim());
   bind('Text.Upper', 1, ([value]) => value === null ? null : text(value).toUpperCase());
   bind('Text.Lower', 1, ([value]) => value === null ? null : text(value).toLowerCase());
