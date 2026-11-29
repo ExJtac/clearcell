@@ -42,9 +42,9 @@ import { watchDataTables } from './what-if/live';
 import { isTransform, parseAutomation, runQuery, transforms, type PowerQuery, type QuerySpec, type Scalar, type StepQuery } from './analytics';
 import { queryNumberFormatKey, queryOutputMetadata, refreshQueryOutput, type QueryOutput } from './queries/load';
 import { bindPivotDateFilters, bindPivotFilters, bindPivotLabelFilters, bindPivotValueFilters } from './pivot-filters-ui';
-import { isPivotDateSerial } from './pivot-dates';
+import { pivotDateFieldFormats } from './pivot-dates';
 import { excelTextCellType } from './formulas/xlsx-errors';
-import { aggregates, buildPivot, maxPivotMeasures, pivotItems, pivotMeasureNames, pivotSubtotalFunctions, summarizePivot, type Aggregate, type PivotMeasure, type PivotSpec, type PivotSubtotal } from './pivot';
+import { aggregates, buildPivot, maxPivotMeasures, pivotColumnFields, pivotItems, pivotMeasureNames, pivotRowFields, pivotSubtotalFunctions, summarizePivot, type Aggregate, type PivotMeasure, type PivotSpec, type PivotSubtotal } from './pivot';
 import { hasPivotDisplayBaseField, isPivotComparisonDisplay, isPivotResultError, isPivotValueDisplay, pivotDisplayNumberFormat, pivotValueDisplays, type PivotBaseItem } from './pivot-values';
 import { maxQueryFileBytes } from './queries/files';
 import { isProcedureName, parseVba } from './vba/parser';
@@ -271,12 +271,23 @@ function sourceRange(sheetId: string, range: IRange) {
 function rangeValues(sheetId: string, range: IRange): Scalar[][] {
   return sourceRange(sheetId, range).getValues().map(row => row.map(value => value ?? null));
 }
-function typedRangeValues(sheetId: string, range: IRange): Scalar[][] {
-  const source = sourceRange(sheetId, range);
+function typedValues(source: ReturnType<typeof sourceRange>): Scalar[][] {
   const cells = source.getCellDatas();
   return source.getValues().map((row, r) => row.map((value, c) =>
     cells[r][c]?.t === CellValueType.BOOLEAN && value !== null ? value === true || value === 1 : value ?? null
   ));
+}
+
+function typedRangeValues(sheetId: string, range: IRange): Scalar[][] {
+  return typedValues(sourceRange(sheetId, range));
+}
+
+function pivotSourceData(pivot: PivotSpec, fields?: number[]) {
+  const range = sourceRange(pivot.sheetId, pivot.range);
+  const rows = typedValues(range);
+  if (fields?.length === 0) return { rows, displayed: new Map<number, string>(), dateFields: new Set<number>() };
+  const numberFormats = range.getNumberFormats();
+  return { rows, ...pivotDateFieldFormats(rows, (row, column) => numberFormats[row]?.[column], fields) };
 }
 
 function selected() {
@@ -776,9 +787,10 @@ function showPivots(activeId?: string) {
   saved.addEventListener('change', () => showPivots(saved.value));
   const preview = $('#pivot-preview');
   try {
-    const source = typedRangeValues(active.sheetId, active.range);
+    const formatFields = [...pivotRowFields(active), ...pivotColumnFields(active)];
+    const { rows: source, displayed } = pivotSourceData(active, formatFields);
     const dateSystem = workbook().getWorkbook().getDateSystem();
-    const { output: rows, numberFormat } = summarizePivot(source, active, dateSystem);
+    const { output: rows, numberFormat } = summarizePivot(source, active, dateSystem, undefined, displayed);
     const cell = (tag: 'th' | 'td', value: Scalar) => `<${tag}>${escape(value ?? '')}</${tag}>`;
     const display = (value: Scalar, row: number, column: number) => {
       const format = numberFormat(row, column);
@@ -794,7 +806,8 @@ function showPivots(activeId?: string) {
       <button id="pivot-copy" class="quiet full">Copy to new sheet</button>
     `;
     action('#pivot-copy', () => {
-      const { output, numberFormat, measureAt } = summarizePivot(typedRangeValues(active.sheetId, active.range), active, dateSystem);
+      const { rows, displayed } = pivotSourceData(active, formatFields);
+      const { output, numberFormat, measureAt } = summarizePivot(rows, active, dateSystem, undefined, displayed);
       addOutput('Pivot', output, {
         numberFormat,
         textType: (value, row, column) => active.errorCaption === undefined && measureAt(row, column) && isPivotResultError(value)
@@ -824,21 +837,9 @@ function showPivots(activeId?: string) {
 }
 
 function editPivot(pivot: PivotSpec) {
-  const data = typedRangeValues(pivot.sheetId, pivot.range);
+  const { rows: data, displayed: sourceDateFormats, dateFields } = pivotSourceData(pivot);
   const dateSystem = workbook().getWorkbook().getDateSystem();
-  const dateFields = new Set(pivot.dateFilters?.map(rule => rule.field));
-  const numberFormats = sourceRange(pivot.sheetId, pivot.range).getNumberFormats();
-  const calendarFormats = new Map<string, boolean>();
-  for (let row = 1; row < data.length; row++) for (let column = 0; column < data[row].length; column++) {
-    if (dateFields.has(column) || !isPivotDateSerial(data[row][column])) continue;
-    const pattern = numberFormats[row]?.[column];
-    if (!pattern) continue;
-    if (!calendarFormats.has(pattern)) {
-      const parts = numfmt.getFormatDateInfo(pattern);
-      calendarFormats.set(pattern, !!(parts.year || parts.month || parts.day));
-    }
-    if (calendarFormats.get(pattern)) dateFields.add(column);
-  }
+  for (const rule of pivot.dateFilters ?? []) dateFields.add(rule.field);
   const labels = data[0].map((name, index) => name === null || name === '' ? `Column ${index + 1}` : String(name));
   const fieldOptions = labels.map((name, index) => `<option value="${index}">${escape(name)}</option>`).join('');
   const aggregateOptions = Object.entries(aggregates).map(([key, title]) => `<option value="${key}">${title}</option>`).join('');
@@ -930,8 +931,10 @@ function editPivot(pivot: PivotSpec) {
       if (index !== undefined && !baseItemsByField.has(index)) baseItemsByField.set(index, pivotItems(data, index));
       values = baseItemsByField.get(index ?? -1) ?? [];
       if (typeof selection === 'object' && !values.includes(selection.value)) values = [...values, selection.value];
+      const format = sourceDateFormats.get(index ?? -1);
+      const caption = (value: Scalar) => typeof value === 'number' && format ? numfmt.format(format, value, { dateSystem, throws: false }) : value;
       item.innerHTML = '<option value="previous">Previous item</option><option value="next">Next item</option>'
-        + values.map((value, index) => `<option value="${index}">${escape(value ?? '(blank)')}</option>`).join('');
+        + values.map((value, index) => `<option value="${index}">${escape(caption(value) ?? '(blank)')}</option>`).join('');
       item.value = typeof selection === 'object' ? String(values.indexOf(selection.value)) : selection ?? 'previous';
     };
     base.value = String(initial.baseField ?? '');

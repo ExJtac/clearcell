@@ -3,7 +3,7 @@ import { CellValueType, DateSystem, numfmt, type ICellData, type IRange, type IW
 import type { Scalar } from '../analytics';
 import { cellText } from '../model';
 import { hiddenPivotItems, insertAxisItem, pivotCategory, pivotColumnFields, pivotRowFields, pivotSubtotalCaption, pivotSubtotalFunctions, selectedPivotItems, summarizePivot, type PivotSpec } from '../pivot';
-import { isPivotDateSerial, pivotTimestampFormat } from '../pivot-dates';
+import { isPivotDateSerial, pivotDateFieldFormats, pivotTimestampFormat } from '../pivot-dates';
 import { writePivotFilters } from './advanced-filters';
 import { excelPivotSubtotals } from './subtotals';
 import { excelTextCellType } from '../formulas/xlsx-errors';
@@ -170,17 +170,21 @@ function previousAreas(destination: PivotSpec['destination']): IRange[] {
   return destination.filterRange ? [destination.range, destination.filterRange] : [destination.range];
 }
 
-function filterNumberFormat(book: IWorkbookData, pivot: PivotSpec, sheetValues: Scalar[][], field: number, value: Scalar) {
-  if (typeof value !== 'number') return undefined;
-  const row = sheetValues.findIndex((row, index) => index > 0 && row[field] === value);
-  if (row < 1) return undefined;
+function sourceNumberFormat(book: IWorkbookData, pivot: PivotSpec, row: number, field: number) {
   const sheet = book.sheets[pivot.sheetId];
   const column = pivot.range.startColumn + field;
   const rowIndex = pivot.range.startRow + row;
   const resolve = (style: Worksheet['defaultStyle']) => typeof style === 'string' ? book.styles[style] : style;
   return resolve(sheet.cellData?.[rowIndex]?.[column]?.s)?.n?.pattern
     ?? resolve(sheet.rowData?.[rowIndex]?.s)?.n?.pattern
-    ?? resolve(sheet.columnData?.[column]?.s)?.n?.pattern;
+    ?? resolve(sheet.columnData?.[column]?.s)?.n?.pattern
+    ?? resolve(sheet.defaultStyle)?.n?.pattern;
+}
+
+function filterNumberFormat(book: IWorkbookData, pivot: PivotSpec, sheetValues: Scalar[][], field: number, value: Scalar) {
+  if (typeof value !== 'number') return undefined;
+  const row = sheetValues.findIndex((row, index) => index > 0 && row[field] === value);
+  return row < 1 ? undefined : sourceNumberFormat(book, pivot, row, field);
 }
 
 export function prepareExcelPivots(book: IWorkbookData, pivots: PivotSpec[]) {
@@ -201,7 +205,9 @@ export function prepareExcelPivots(book: IWorkbookData, pivots: PivotSpec[]) {
     if (headers.some(name => !name || name.length > 255) || new Set(headers.map(header => header.toLowerCase())).size !== headers.length) {
       throw new Error(`"${pivot.title}" needs unique, nonempty source headers of at most 255 characters for Excel export.`);
     }
-    const summary = summarizePivot(source, pivot, dateSystem, today);
+    const dateFields = [...rowFields, ...columnFields, ...(pivot.reportFilters ?? []).map(filter => filter.field)];
+    const { displayed } = pivotDateFieldFormats(source, (row, field) => sourceNumberFormat(book, pivot, row, field), dateFields);
+    const summary = summarizePivot(source, pivot, dateSystem, today, displayed);
     const rows = summary.output.map(row => [...row]);
     const columnMeasurePosition = summary.columnMeasurePosition;
     const columnLevels = insertAxisItem(columnFields, columnMeasurePosition, -2);

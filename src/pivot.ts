@@ -512,7 +512,8 @@ function axisMeasureItems<T extends AxisGroup>(groups: T[], position: number | u
     members.map(group => ({ group, measure }))).flat());
 }
 
-export function summarizePivot(rows: readonly Scalar[][], layout: PivotLayout, dateSystem = DateSystem.Date1900, today = new Date()) {
+export function summarizePivot(rows: readonly Scalar[][], layout: PivotLayout, dateSystem = DateSystem.Date1900, today = new Date(),
+  sourceDateFormats?: ReadonlyMap<number, string>) {
   const header = rows[0];
   if (!header || !isPivotLayout(layout, header.length)) throw new Error('Choose valid pivot fields.');
   const measures = pivotMeasures(layout);
@@ -544,7 +545,8 @@ export function summarizePivot(rows: readonly Scalar[][], layout: PivotLayout, d
   const pages = (layout.reportFilters ?? []).map(filter => ({ field: filter.field, includes: selectedPivotItems(filter) }));
   const labels = (layout.labelFilters ?? []).map(filter => ({ field: filter.field, includes: selectedPivotLabel(filter) }));
   const dates = (layout.dateFilters ?? []).map(filter => ({ field: filter.field, includes: selectedPivotDate(filter, dateSystem, today) }));
-  const dateFormats = new Map<number, string>(dates.map(({ field }) => [field, pivotCalendarFormat]));
+  const dateFormats = new Map(sourceDateFormats);
+  for (const { field } of dates) dateFormats.set(field, pivotCalendarFormat);
   const visible = (row: Scalar[]) => !row.every(value => value === null || value === '')
     && !labels.some(rule => !rule.includes(row[rule.field]))
     && !dates.some(rule => !rule.includes(row[rule.field]))

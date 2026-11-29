@@ -230,6 +230,11 @@ async function testPivotFilter(page) {
   assert.deepEqual(headers.slice(1, 5), ['Revenue / East', 'Revenue / Northeast', 'Records / East', 'Records / Northeast']);
   await page.locator('#pivot-edit').click();
   assert.equal(await position.inputValue(), 'column:0');
+  await page.locator('#pivot-rows').selectOption('0');
+  await page.locator('#pivot-columns').selectOption('2');
+  await page.locator('[data-date-field="2"] select').selectOption('');
+  await page.locator('#pivot-save').click();
+  await preview.getByRole('columnheader', { name: 'Revenue / 2024-02-29 18:00:00', exact: true }).waitFor();
 }
 
 async function openSpreadsheet(browser, url) {

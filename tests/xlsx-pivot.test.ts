@@ -5,7 +5,7 @@ import { expect, it, vi } from 'vitest';
 import { exportXlsx, importXlsx } from '../src/exchange';
 import { blankWorkbook, parseDocument } from '../src/model';
 import { buildPivot, summarizePivot, type PivotSpec } from '../src/pivot';
-import { selectedPivotDate, type PivotDateOperator, type PivotDatePeriod } from '../src/pivot-dates';
+import { pivotDateFieldFormats, selectedPivotDate, type PivotDateOperator, type PivotDatePeriod } from '../src/pivot-dates';
 import { selectedPivotLabel, type PivotLabelOperator } from '../src/pivot-labels';
 
 function fixture() {
@@ -882,6 +882,42 @@ it('places monthly measures before their column field in the preview and native 
   if (!outlineCopy.ok) throw new Error(outlineCopy.error);
   expect(outlineCopy.value.pivots![0].rowSubtotals).toEqual(outline.rowSubtotals);
   expect(buildPivot(grid, outlineCopy.value.pivots![0])).toEqual(buildPivot(grid, outline));
+});
+
+it('retains the source date format for unfiltered row and column categories', async () => {
+  const { book, pivot } = fixture();
+  book.dateSystem = DateSystem.Date1904;
+  const pattern = 'yyyy-mm-dd hh:mm:ss';
+  const grid = [['Ordered', 'Category', 'Sales'], [43889.75, 'East', 10], [43890, 'West', 20]];
+  book.styles['source-date'] = { n: { pattern } };
+  const sheet = book.sheets[pivot.sheetId];
+  grid.forEach((row, r) => row.forEach((v, c) => {
+    (sheet.cellData![r] ??= {})[c] = { v, ...(r > 0 && c === 0 ? { s: 'source-date' } : {}) };
+  }));
+  const range = { startRow: 0, endRow: 2, startColumn: 0, endColumn: 2 };
+  const dates = { ...pivot, range, title: 'Dates down', columnField: null };
+  const across = { ...dates, id: 'dates-across', title: 'Dates across', rowField: 1, columnField: 0 };
+  const bytes = await exportXlsx(book, undefined, [dates, across]);
+  const zip = await JSZip.loadAsync(bytes);
+  for (const index of [1, 2]) {
+    const cache = await zip.file(`xl/pivotCache/pivotCacheDefinition${index}.xml`)!.async('string');
+    expect(cache).toContain('<d v="2024-02-29T18:00:00"/>');
+  }
+  const excel = new ExcelJS.Workbook();
+  await excel.xlsx.load(bytes);
+  const vertical = excel.getWorksheet(dates.title)!.getCell('A2');
+  const horizontal = excel.getWorksheet(across.title)!.getCell('B2');
+  for (const cell of [vertical, horizontal]) {
+    expect(cell.value).toEqual(new Date('2024-02-29T18:00:00Z'));
+    expect(cell.numFmt).toBe(pattern);
+  }
+  const reopened = await importXlsx(bytes, 'unfiltered-dates.xlsx');
+  if (!reopened.ok) throw new Error(reopened.error);
+  expect(reopened.value.pivots).toHaveLength(2);
+  expect(reopened.value.workbook.dateSystem).toBe(DateSystem.Date1904);
+  const mixed = pivotDateFieldFormats([...grid, [42, 'Central', 5]], (row, column) => row < 3 && column === 0 ? pattern : undefined);
+  expect(mixed.dateFields.has(0)).toBe(true);
+  expect(mixed.displayed.has(0)).toBe(false);
 });
 
 it('moves a growing pivot to a new export sheet without overwriting adjacent workbook data', async () => {

@@ -1,4 +1,4 @@
-import { DateSystem, excelDateSerial, excelSerialToDateTimeParts } from '@univerjs/core';
+import { DateSystem, excelDateSerial, excelSerialToDateTimeParts, numfmt } from '@univerjs/core';
 import type { Scalar } from './analytics';
 
 export const pivotDateOperators = {
@@ -58,6 +58,38 @@ export type AbsolutePivotDateFilter = {
   excludeStart?: true;
 };
 export type PivotDateFilter = AbsolutePivotDateFilter | { field: number; operator: PivotDatePeriod };
+
+export function pivotDateFieldFormats(
+  rows: readonly Scalar[][], formatAt: (row: number, column: number) => string | undefined, fields: Iterable<number> = rows[0]?.keys() ?? [],
+) {
+  const displayed = new Map<number, string>();
+  const dateFields = new Set<number>();
+  const calendarPatterns = new Map<string, boolean>();
+  const isCalendar = (pattern: string) => {
+    if (!calendarPatterns.has(pattern)) {
+      const { year, month, day } = numfmt.getFormatDateInfo(pattern);
+      calendarPatterns.set(pattern, Boolean(year || month || day));
+    }
+    return calendarPatterns.get(pattern);
+  };
+  for (const field of fields) {
+    let firstPattern: string | undefined;
+    let mixed = false;
+    for (let row = 1; row < rows.length; row++) {
+      const value = rows[row][field];
+      if (typeof value !== 'number') continue;
+      const pattern = formatAt(row, field);
+      if (isPivotDateSerial(value) && pattern && isCalendar(pattern)) firstPattern ??= pattern;
+      else mixed = true;
+      if (mixed && firstPattern) break;
+    }
+    if (firstPattern) {
+      dateFields.add(field);
+      if (!mixed) displayed.set(field, firstPattern);
+    }
+  }
+  return { displayed, dateFields };
+}
 
 export const pivotCalendarFormat = 'yyyy-mm-dd';
 export const pivotTimestampFormat = `${pivotCalendarFormat} hh:mm:ss.000`;
