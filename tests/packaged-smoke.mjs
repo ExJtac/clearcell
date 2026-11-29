@@ -89,18 +89,26 @@ async function testWorkbookExchange(page) {
   sheet.getCell('A1').value = 'Units';
   sheet.getCell('A2').value = 19;
   sheet.getCell('B2').value = { formula: 'SUM(A2,10)', result: 0 };
+  const trimFormula = 'ROWS(_xlfn.TRIMRANGE(A2:A10))';
+  const lambdaFormula = '_xlfn.LAMBDA(_xlpm.x,_xlpm.y,IF(_xlfn.ISOMITTED(_xlpm.y),"missing",_xlpm.x+_xlpm.y))(1,)';
+  sheet.getCell('C2').value = { formula: trimFormula, result: 0 };
+  sheet.getCell('D2').value = { formula: lambdaFormula, result: 'stale cache' };
   const attach = (name, bytes) => page.locator('#file').setInputFiles({
     name, mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', buffer: Buffer.from(bytes),
   });
   await attach('Packaged inventory.xlsx', await workbook.xlsx.writeBuffer());
   await page.getByText('Opened Packaged inventory.xlsx with compatibility limits.', { exact: true }).waitFor();
   await waitForSavedCell(page, 1, 1, 29, 'Packaged inventory', 'Stock');
+  await waitForSavedCell(page, 1, 2, 1, 'Packaged inventory', 'Stock');
+  await waitForSavedCell(page, 1, 3, 'missing', 'Packaged inventory', 'Stock');
 
   const exported = new ExcelJS.Workbook();
   await exported.xlsx.load(await downloadWorkbook(page, 'Packaged inventory.xlsx'));
   assert.deepEqual(exported.worksheets.map(sheet => sheet.name), ['Stock']);
-  const formula = exported.getWorksheet('Stock').getCell('B2').value;
-  assert.deepEqual(formula, { formula: 'SUM(A2,10)', result: 29 });
+  const exportedSheet = exported.getWorksheet('Stock');
+  assert.deepEqual(exportedSheet.getCell('B2').value, { formula: 'SUM(A2,10)', result: 29 });
+  assert.deepEqual(exportedSheet.getCell('C2').value, { formula: trimFormula, result: 1 });
+  assert.deepEqual(exportedSheet.getCell('D2').value, { formula: lambdaFormula, result: 'missing' });
 
   const password = 'Synthetic packaged workbook test';
   const encrypted = await downloadWorkbook(page, 'Packaged inventory.xlsx', password);

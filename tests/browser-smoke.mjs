@@ -36,6 +36,9 @@ async function arrayWorkbook() {
   sheet.getCell('E2').value = '#DIV/0!';
   sheet.getCell('F1').value = { formula: 'ISERROR(E1)', result: 0 };
   sheet.getCell('F2').value = { formula: 'ISTEXT(E2)', result: 0 };
+  sheet.getCell('H1').value = { formula: 'ROWS(_xlfn.TRIMRANGE(B1:B10))', result: 0 };
+  sheet.getCell('H2').value = { formula: 'ROWS(_xlfn._TRO_TRAILING(B1:B10))', result: 0 };
+  sheet.getCell('H3').value = { formula: '_xlfn.LAMBDA(_xlpm.x,_xlpm.y,IF(_xlfn.ISOMITTED(_xlpm.y),"missing",_xlpm.x+_xlpm.y))(1,)', result: 'stale cache' };
   return Buffer.from(await workbook.xlsx.writeBuffer());
 }
 
@@ -638,6 +641,9 @@ async function testBrowser(browser, url, endpoint, source, arraySource, projectB
   await waitForCell(formulaPage, 0, 3, 90, 'Dynamic arrays');
   await waitForCell(formulaPage, 0, 5, 1, 'Dynamic arrays');
   await waitForCell(formulaPage, 1, 5, 1, 'Dynamic arrays');
+  await waitForCell(formulaPage, 0, 7, 3, 'Dynamic arrays');
+  await waitForCell(formulaPage, 1, 7, 3, 'Dynamic arrays');
+  await waitForCell(formulaPage, 2, 7, 'missing', 'Dynamic arrays');
   await formulaPage.waitForFunction(() => document.querySelector('#document-name').value === 'Dynamic arrays');
   await testDownloadDuringOpen(formulaPage);
   await formulaPage.close();

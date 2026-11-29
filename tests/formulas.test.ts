@@ -1,7 +1,7 @@
 import ExcelJS from 'exceljs';
 import JSZip from 'jszip';
 import { afterEach, expect, it, vi } from 'vitest';
-import { LocaleType, Univer } from '@univerjs/core';
+import { CellValueType, LocaleType, Univer } from '@univerjs/core';
 import { FUniver } from '@univerjs/core/facade';
 import { UniverDocsPlugin } from '@univerjs/docs';
 import { FormulaDataModel, UniverFormulaEnginePlugin } from '@univerjs/engine-formula';
@@ -27,6 +27,7 @@ import { applyWorksheetWrites } from '../src/worksheet-writes';
 import { queryOutputMetadata, refreshQueryOutput } from '../src/queries/load';
 import { ClearcellTablesPlugin, WorkbookTableService } from '../src/workbook-tables';
 import { ClearcellSpillPlugin } from '../src/formulas/spill';
+import { ClearcellWorksheetFunctionsPlugin } from '../src/formulas/worksheet-functions';
 import { decodeExcelFormula, encodeExcelFormula } from '../src/formulas/excel-syntax';
 import { excelArrayMarker } from '../src/xlsx-arrays';
 
@@ -48,6 +49,7 @@ function startEngine() {
   univer.registerPlugin(UniverSheetsNumfmtPlugin);
   univer.registerPlugin(ClearcellTablesPlugin);
   univer.registerPlugin(ClearcellSpillPlugin);
+  univer.registerPlugin(ClearcellWorksheetFunctionsPlugin);
   return FUniver.newAPI(univer);
 }
 
@@ -56,6 +58,51 @@ it('normalizes Excel function prefixes and spill references without rewriting qu
   const decoded = `=IF(A1="_xlfn.SEQUENCE(2)",SORT(ANCHORARRAY('Sales Q1'!$B$2)),Table1[Unique(x)])`;
   expect(decodeExcelFormula(formula)).toBe(decoded);
   expect(encodeExcelFormula(decoded)).toBe(`=IF(A1="_xlfn.SEQUENCE(2)",_xlfn._xlws.SORT(_xlfn.ANCHORARRAY('Sales Q1'!$B$2)),Table1[Unique(x)])`);
+});
+
+it('normalizes trim references for Excel exchange and preserves similarly spelled text', () => {
+  const source = `=IF(A1="A1.:.B5",_xlfn.TRIMRANGE('O''Brien Q1'!$B$2.:.$C$9),SUM($D:.$D,$2.:$9,Table1[A1:.B5]))`;
+  const decoded = `=IF(A1="A1.:.B5",TRIMRANGE(_TRO_ALL('O''Brien Q1'!$B$2:$C$9)),SUM(_TRO_TRAILING($D:$D),_TRO_LEADING($2:$9),Table1[A1:.B5]))`;
+  expect(decodeExcelFormula(source)).toBe(decoded);
+  expect(encodeExcelFormula(decoded)).toBe(`=IF(A1="A1.:.B5",_xlfn.TRIMRANGE(_xlfn._TRO_ALL('O''Brien Q1'!$B$2:$C$9)),SUM(_xlfn._TRO_TRAILING($D:$D),_xlfn._TRO_LEADING($2:$9),Table1[A1:.B5]))`);
+  expect(decodeExcelFormula('=_xlfn.ISOMITTED(argument)+_xlfn._TRO_TRAILING(B:B)')).toBe('=ISOMITTED(argument)+_TRO_TRAILING(B:B)');
+});
+
+it('trims worksheet edges and distinguishes omitted LAMBDA arguments from supplied values', async () => {
+  const api = startEngine();
+  const workbook = api.createWorkbook(blankWorkbook());
+  const sheet = workbook.getActiveSheet();
+  sheet.getRange('B2').setValue('North');
+  sheet.getRange('B4').setValue('South');
+  sheet.getRange('D4').setValue(9);
+  sheet.getRange('D5').setFormula('=""');
+  const cases: [string, string | number][] = [
+    ['=ROWS(TRIMRANGE(A:D))', 4],
+    ['=COLUMNS(TRIMRANGE(A1:D9))', 3],
+    ['=ROWS(B1:.B9)', 4],
+    ['=ROWS(B1.:B9)', 8],
+    ['=ROWS(B1.:.B9)', 3],
+    ['=ISREF(TRIMRANGE(A1:D9))', 1],
+    ['=ROWS(TRIMRANGE(A1:D9,0,3))', 9],
+    ['=ROWS(TRIMRANGE({0;FALSE;""}))', 3],
+    ['=TRIMRANGE(H1:H9)', '#REF!'],
+    ['=TRIMRANGE(B2:B4,4)', '#VALUE!'],
+    ['=LAMBDA(x,y,IF(ISOMITTED(y),"missing",x+y))(1,)', 'missing'],
+    ['=LAMBDA(x,y,IF(ISOMITTED(y),"missing",x+y))(1,0)', 1],
+    ['=LAMBDA(x,y,ISOMITTED(y))(1,H1)', 0],
+    ['=LAMBDA(x,y,ISOMITTED(y))(1,"")', 0],
+  ];
+  sheet.getRange(0, 4, cases.length, 1).setValues(cases.map(([formula]) => [formula]));
+  api.getFormula().executeCalculation();
+  await expect.poll(() => sheet.getRange('E1').getValue()).toBe(4);
+  expect(sheet.getRange(0, 4, cases.length, 1).getValues().map(row => row[0])).toEqual(cases.map(([, expected]) => expected));
+  for (const row of [5, 12, 13]) expect(workbook.save().sheets[sheet.getSheetId()].cellData?.[row]?.[4]?.t).toBe(CellValueType.BOOLEAN);
+  sheet.getRange('J1').setFormula('=TRIMRANGE(B1:B6)');
+  sheet.getRange('K1').setFormula('=COUNTBLANK(TRIMRANGE(B1:B6))');
+  await expect.poll(() => sheet.getRange('J1:J3').getValues()).toEqual([['North'], [0], ['South']]);
+  expect(sheet.getRange('K1').getValue()).toBe(1);
+  sheet.getRange('B7').setValue('East');
+  await expect.poll(() => sheet.getRange('E5').getValue()).toBe(6);
 });
 
 it('tracks live spill ranges and preserves dynamic array formulas and results through Excel exchange', async () => {

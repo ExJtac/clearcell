@@ -34,7 +34,7 @@ export class ClearcellSpillPlugin extends Plugin {
         Record<number, Record<number, ICellData | null> | undefined> | undefined;
       for (const row of Object.values(values ?? {})) {
         for (const cell of Object.values(row ?? {})) {
-          if (cell?.f && /#|_xlfn\./i.test(cell.f)) cell.f = decodeExcelFormula(cell.f);
+          if (cell?.f && /#|_xlfn\.|\.:|:\./i.test(cell.f)) cell.f = decodeExcelFormula(cell.f);
         }
       }
     }));

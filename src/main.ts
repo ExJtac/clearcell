@@ -38,6 +38,7 @@ import { runExcelEncryption } from './excel-encryption-client';
 import type { WorkbookQuerySource } from './power-query';
 import { exportSnapshot } from './export-snapshot';
 import { ClearcellSpillPlugin } from './formulas/spill';
+import { ClearcellWorksheetFunctionsPlugin } from './formulas/worksheet-functions';
 import { ClearcellGetPivotDataPlugin } from './formulas/getpivotdata';
 import { watchDataTables } from './what-if/live';
 import { isTransform, parseAutomation, runQuery, transforms, type PowerQuery, type QuerySpec, type Scalar, type StepQuery } from './analytics';
@@ -134,7 +135,7 @@ function pivotFormulaReport(unitId: string, sheetId: string, anchor: IRange) {
 const { univer, univerAPI } = createUniver({
   locale: LocaleType.EN_US,
   locales: { [LocaleType.EN_US]: mergeLocales(CoreEn, FilterEn, SortEn, ValidationEn, ConditionalEn, FindEn, LinkEn, DrawingEn, { clearcellValidation: { time: 'Time', timeCriterion: 'Enter a time, fractional day, or formula.' } }) },
-  plugins: [ClearcellValidationPlugin, ClearcellTablesPlugin, ClearcellSpillPlugin, [ClearcellGetPivotDataPlugin, pivotFormulaReport]],
+  plugins: [ClearcellValidationPlugin, ClearcellTablesPlugin, ClearcellSpillPlugin, ClearcellWorksheetFunctionsPlugin, [ClearcellGetPivotDataPlugin, pivotFormulaReport]],
   presets: [UniverSheetsCorePreset({ container: 'editor', formula: { initialFormulaComputing: CalculationMode.FORCED } }), UniverSheetsFilterPreset(), UniverSheetsSortPreset(), UniverSheetsDataValidationPreset(), UniverSheetsConditionalFormattingPreset(), UniverSheetsFindReplacePreset(), UniverSheetsHyperLinkPreset(), UniverSheetsDrawingPreset()],
 });
 const workbook = () => {
