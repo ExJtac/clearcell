@@ -13,6 +13,8 @@ const timeout = setTimeout(() => {
 }, 120_000);
 
 app.once('browser-window-created', (_event, window) => {
+  // Keep workstation input out of the renderer while the test sends keyboard events through CDP.
+  window.hide();
   window.webContents.backgroundThrottling = false;
   window.webContents.once('did-finish-load', async () => {
     try {
@@ -227,6 +229,12 @@ app.once('browser-window-created', (_event, window) => {
   });
 });
 
+async function focusRendererForInput(view) {
+  view.debugger.attach('1.3');
+  await view.debugger.sendCommand('Emulation.setFocusEmulationEnabled', { enabled: true });
+  view.focus();
+}
+
 async function testValidation(window) {
   const view = window.webContents;
   const evaluate = source => view.executeJavaScript(source, true);
@@ -285,9 +293,7 @@ async function testValidation(window) {
   })()`);
   await wait("() => document.querySelector('#toast')?.textContent === 'Opened validation-smoke.clearcell.'", 'The validation workbook did not open.');
 
-  window.focus();
-  view.focus();
-  view.debugger.attach('1.3');
+  await focusRendererForInput(view);
   const key = async (key, windowsVirtualKeyCode) => {
     await view.debugger.sendCommand('Input.dispatchKeyEvent', { type: 'rawKeyDown', key, code: key, windowsVirtualKeyCode });
     await view.debugger.sendCommand('Input.dispatchKeyEvent', { type: 'keyUp', key, code: key, windowsVirtualKeyCode });
@@ -336,19 +342,26 @@ async function testValidation(window) {
       open.onerror = () => reject(open.error);
     });
     try {
+      let savedCells;
       for (let attempt = 0; attempt < 160; attempt++) {
         const documents = await new Promise((resolve, reject) => {
           const request = database.transaction('workbooks').objectStore('workbooks').getAll();
           request.onsuccess = () => resolve(request.result);
           request.onerror = () => reject(request.error);
         });
-        const cells = documents.find(item => item.workbook.name === 'Validation smoke')?.workbook.sheets.orders.cellData[1];
+        savedCells = documents.find(item => item.workbook.name === 'Validation smoke')?.workbook.sheets.orders.cellData;
+        const cells = savedCells?.[1];
         if (typeof cells?.[1]?.v === 'number' && (!${includePlan} || cells?.[2]?.v === 'Premium')) {
           return { quantity: cells[0]?.v ?? null, time: cells[1].v, plan: cells[2]?.v };
         }
         await new Promise(resolve => setTimeout(resolve, 50));
       }
-      throw new Error(${JSON.stringify(includePlan ? 'The value picked from the cross-sheet list did not save.' : 'The accepted time did not save.')});
+      const state = {
+        cells: [savedCells?.[1], savedCells?.[2]],
+        selected: document.querySelector('[data-u-comp=defined-name] input')?.value,
+        status: document.querySelector('#save-state')?.textContent,
+      };
+      throw new Error(${JSON.stringify(includePlan ? 'The value picked from the cross-sheet list did not save.' : 'The accepted time did not save.')} + ' ' + JSON.stringify(state));
     } finally { database.close(); }
   })()`);
   await readValidationValues(false);
@@ -813,9 +826,7 @@ async function testPivotAxes(window) {
     }
     throw new Error(document.querySelector('#toast')?.textContent || 'The pivot source did not open.');
   })()`, true);
-  window.focus();
-  view.focus();
-  view.debugger.attach('1.3');
+  await focusRendererForInput(view);
   try {
     await view.executeJavaScript(`(() => {
       const field = document.querySelector('[data-u-comp=defined-name] input');
