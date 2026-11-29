@@ -54,8 +54,18 @@ switch (task) {
   case 'desktop':
     run('node_modules/electron/cli.js', ['.', ...args]);
     break;
-  case 'test:desktop':
-    run('node_modules/electron/cli.js', ['tests/desktop-smoke.cjs', ...args]);
+  case 'test:desktop': {
+    const profile = mkdtempSync(path.join(scratch, 'desktop-test-'));
+    try {
+      env.CLEARCELL_SMOKE_PROFILE = profile;
+      run('node_modules/electron/cli.js', ['tests/desktop-smoke.cjs', ...args]);
+    } finally {
+      rmSync(profile, { recursive: true, force: true, maxRetries: 4, retryDelay: 200 });
+    }
+    break;
+  }
+  case 'test:package':
+    run('tests/packaged-smoke.mjs', args);
     break;
   case 'install:browsers':
     run('node_modules/playwright/cli.js', ['install', '--only-shell', ...args]);

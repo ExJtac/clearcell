@@ -3,7 +3,7 @@ const { mkdtempSync, readFileSync } = require('node:fs');
 const { tmpdir } = require('node:os');
 const path = require('node:path');
 
-const profile = mkdtempSync(path.join(tmpdir(), 'clearcell-desktop-'));
+const profile = process.env.CLEARCELL_SMOKE_PROFILE ?? mkdtempSync(path.join(tmpdir(), 'clearcell-desktop-'));
 app.setPath('userData', profile);
 let stage = 'startup and autosave';
 const timeout = setTimeout(() => {

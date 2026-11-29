@@ -1,5 +1,13 @@
 name: Verify browser and desktop
-on: [push, pull_request, workflow_dispatch]
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      installers:
+        description: Build downloadable desktop installers
+        type: boolean
+        default: false
 jobs:
   verify:
     strategy:
@@ -7,6 +15,8 @@ jobs:
       matrix:
         os: [macos-latest, windows-latest, ubuntu-latest]
     runs-on: ${{ matrix.os }}
+    env:
+      CSC_IDENTITY_AUTO_DISCOVERY: 'false'
     steps:
       - uses: actions/checkout@v4
       - name: Set the build location
@@ -18,9 +28,16 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm test -- --maxWorkers 1 --testTimeout 30000
-      - run: npm run package:desktop
-        env:
-          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+      - run: npm run build
+      - name: Assemble the unpacked desktop app
+        if: ${{ !inputs.installers }}
+        run: node scripts/task.mjs package --dir --publish never
+      - name: Build universal macOS installers
+        if: inputs.installers && runner.os == 'macOS'
+        run: node scripts/task.mjs package --universal --publish never
+      - name: Build Windows and Linux installers
+        if: inputs.installers && runner.os != 'macOS'
+        run: node scripts/task.mjs package --publish never
       - name: Test desktop renderer
         if: runner.os != 'Linux'
         run: npm run test:desktop
@@ -31,6 +48,19 @@ jobs:
           sudo chown root:root "$electron_dir/chrome-sandbox"
           sudo chmod 4755 "$electron_dir/chrome-sandbox"
           xvfb-run --auto-servernum npm run test:desktop
+      - name: Start the assembled Windows or macOS app
+        if: runner.os != 'Linux' && !(inputs.installers && runner.os == 'macOS')
+        run: npm run test:package
+      - name: Start the universal macOS app
+        if: inputs.installers && runner.os == 'macOS'
+        run: npm run test:package -- universal
+      - name: Start the assembled Linux app
+        if: runner.os == 'Linux'
+        run: |
+          helper="$CLEARCELL_TEMP_DIR/release/linux-unpacked/chrome-sandbox"
+          sudo chown root:root "$helper"
+          sudo chmod 4755 "$helper"
+          xvfb-run --auto-servernum npm run test:package
       - name: Install browser engines
         if: runner.os == 'Linux'
         run: npm run install:browsers -- --with-deps
@@ -38,6 +68,14 @@ jobs:
         if: runner.os == 'Linux'
         run: npm run test:browser
       - uses: actions/upload-artifact@v4
+        if: inputs.installers
         with:
-          name: clearcell-${{ matrix.os }}
-          path: ${{ env.CLEARCELL_TEMP_DIR }}/release/
+          name: clearcell-installers-${{ matrix.os }}
+          if-no-files-found: error
+          retention-days: 7
+          path: |
+            ${{ env.CLEARCELL_TEMP_DIR }}/release/*.dmg
+            ${{ env.CLEARCELL_TEMP_DIR }}/release/*.zip
+            ${{ env.CLEARCELL_TEMP_DIR }}/release/*.exe
+            ${{ env.CLEARCELL_TEMP_DIR }}/release/*.AppImage
+            ${{ env.CLEARCELL_TEMP_DIR }}/release/*.deb

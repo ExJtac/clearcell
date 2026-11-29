@@ -1,6 +1,12 @@
 const { app, BrowserWindow, Menu, shell } = require('electron');
 const path = require('node:path');
 
+const profileDirectory = app.commandLine.getSwitchValue('user-data-dir');
+if (profileDirectory && path.isAbsolute(profileDirectory)) {
+  app.setPath('userData', profileDirectory);
+  app.setPath('sessionData', profileDirectory);
+}
+
 let window;
 function createWindow() {
   const renderer = app.isPackaged ? path.join(process.resourcesPath, 'renderer') : process.env.CLEARCELL_BUILD_DIR;

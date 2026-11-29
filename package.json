@@ -15,6 +15,7 @@
     "package:desktop": "npm run build && node scripts/task.mjs package --dir",
     "dist:desktop": "npm run build && node scripts/task.mjs package",
     "test:desktop": "node scripts/task.mjs test:desktop",
+    "test:package": "node scripts/task.mjs test:package",
     "install:browsers": "node scripts/task.mjs install:browsers",
     "test:browser": "node scripts/task.mjs test:browser"
   },

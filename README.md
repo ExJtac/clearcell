@@ -20,6 +20,8 @@ npm run desktop
 
 `npm run package:desktop` creates an unpacked application for the current host. `npm run dist:desktop` creates platform installers (macOS DMG/ZIP, Windows NSIS, Linux AppImage/DEB). Build installers on their corresponding operating systems. Release signing/notarization requires the publisher's certificates and configuration; unsigned development builds are not signed releases.
 
+Run `npm run test:package` after assembling the app to verify startup, formula calculation, and autosave with an isolated profile. The **Verify browser and desktop** workflow can also create downloadable installer artifacts on demand.
+
 Builds, developer caches, and desktop packages go in a per-checkout folder under the system temporary directory. Build and package commands print their output paths. Set `CLEARCELL_TEMP_DIR` to use a specific folder outside the checkout.
 
 ## Use
