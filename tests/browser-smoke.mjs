@@ -205,13 +205,17 @@ async function testQueryDates(page) {
 async function testQueryReshape(page) {
   await (await openNewQuery(page)).fill(`let
     Wide = #table({"Location", "January", "February"}, {{"North", 17, null}, {"North", 49, 29}}),
-    Long = Table.UnpivotOtherColumns(Wide, {"Location"}, "Month", "Units")
-  in Table.Pivot(Long, List.Distinct(Long[Month]), "Month", "Units", List.Sum)`);
+    Long = Table.UnpivotOtherColumns(Wide, {"Location"}, "Month", "Units"),
+    Pivoted = Table.Pivot(Long, List.Distinct(Long[Month]), "Month", "Units", List.Sum),
+    Plan = #table({"Location", "Budget"}, {{"North", 70}, {"South", 43}})
+  in Table.Join(Pivoted, "Location", Plan, "Location", JoinKind.FullOuter)`);
   await page.locator('#query-save').click();
   await page.getByRole('button', { name: 'Load to worksheet' }).click();
   await waitForCell(page, 1, 0, 'North', undefined, true);
   await waitForCell(page, 1, 1, 66, undefined, true);
   await waitForCell(page, 1, 2, 29, undefined, true);
+  await waitForCell(page, 2, 0, 'South', undefined, true);
+  await waitForCell(page, 2, 3, 43, undefined, true);
 }
 
 async function testEncryptedDownload(page) {

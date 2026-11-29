@@ -6,6 +6,39 @@ import { evaluatePowerQuery as evaluateOutput } from '../src/power-query';
 
 const evaluatePowerQuery = async (...args: Parameters<typeof evaluateOutput>) => (await evaluateOutput(...args)).rows;
 
+const joinFixture = `let
+  Locations = #table({"Id", "Location"}, {{1,"North"}, {2,"East"}, {3,"West"}, {null,"Open"}}),
+  Costs = #table({"Id", "Cost"}, {{2,20}, {2,25}, {3,30}, {4,40}, {null,50}})
+in`;
+
+it.each([
+  { kind: 'Inner', rows: [['Id','Location','Cost'], [2,'East',20], [2,'East',25], [3,'West',30], [null,'Open',50]] },
+  { kind: 'LeftOuter', rows: [['Id','Location','Cost'], [1,'North',null], [2,'East',20], [2,'East',25], [3,'West',30], [null,'Open',50]] },
+  { kind: 'RightOuter', rows: [['Id','Location','Cost'], [2,'East',20], [2,'East',25], [3,'West',30], [4,null,40], [null,'Open',50]] },
+  { kind: 'FullOuter', rows: [['Id','Location','Cost'], [1,'North',null], [2,'East',20], [2,'East',25], [3,'West',30], [null,'Open',50], [4,null,40]] },
+  { kind: 'LeftAnti', rows: [['Id','Location'], [1,'North']] },
+  { kind: 'RightAnti', rows: [['Id','Cost'], [4,40]] },
+  { kind: 'LeftSemi', rows: [['Id','Location'], [2,'East'], [3,'West'], [null,'Open']] },
+  { kind: 'RightSemi', rows: [['Id','Cost'], [2,20], [2,25], [3,30], [null,50]] },
+])('uses the $kind join shape and key values', async ({ kind, rows }) => {
+  await expect(evaluatePowerQuery(`${joinFixture} Table.Join(Locations, "Id", Costs, "Id", JoinKind.${kind})`, [], false))
+    .resolves.toEqual(rows);
+});
+
+it('joins on composite date keys and supports prefixes for competing column names', async () => {
+  const source = `let
+    Inventory = #table({"Id","Date","Count"}, {{1,#date(2024,2,29),17}, {1,#date(2024,3,1),19}}),
+    Orders = #table({"Id","Date","Count"}, {{1,#date(2024,3,1),3}}),
+    Output = Table.Join(Inventory, {"Id","Date"}, Table.PrefixColumns(Orders,"Order"), {"Order.Id","Order.Date"})
+  in Output`;
+  const output = await evaluateOutput(source, [], false);
+  expect(output.rows).toEqual([['Id','Date','Count','Order.Id','Order.Date','Order.Count'], [1,45352,19,1,45352,3]]);
+  expect(output.numberFormat?.(1, 1)).toBe('yyyy-mm-dd');
+  expect(output.numberFormat?.(1, 4)).toBe('yyyy-mm-dd');
+  await expect(evaluatePowerQuery(`${source.replace('in Output', 'in Table.Join(Inventory, "Id", Orders, "Id")')}`, [], false))
+    .rejects.toThrow('Rename or prefix duplicate join columns');
+});
+
 it('un-pivots a wide worksheet and pivots dynamic attribute columns with an aggregation', async () => {
   const source = `let
     Wide = #table({"Region", "January", "February"}, {{"West", 10, null}, {"East", 12, 4}, {"West", 8, 3}}),

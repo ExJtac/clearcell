@@ -940,12 +940,35 @@ function evaluateParsedQuery(
     return makeTable(source.columns, source.rows.slice(0, n));
   });
   for (const [name, value] of Object.entries({ 'Order.Ascending': 0, 'Order.Descending': 1, 'GroupKind.Local': 0, 'GroupKind.Global': 1,
-    'JoinKind.Inner': 0, 'JoinKind.LeftOuter': 1, 'JoinKind.LeftAnti': 4, 'JoinKind.LeftSemi': 6 })) {
+    'JoinKind.Inner': 0, 'JoinKind.LeftOuter': 1, 'JoinKind.RightOuter': 2, 'JoinKind.FullOuter': 3,
+    'JoinKind.LeftAnti': 4, 'JoinKind.RightAnti': 5, 'JoinKind.LeftSemi': 6, 'JoinKind.RightSemi': 7, 'JoinAlgorithm.Dynamic': 0 })) {
     env.set(name, () => value);
   }
 
   const columnNames = (value: Value) => typeof value === 'string' ? [value] : list(value).map(text);
   const keyOf = (row: Value[], indexes: number[]) => JSON.stringify(indexes.map(index => scalarKey(row[index])));
+  const joinIndexes = (left: MTable, leftKey: Value, right: MTable, rightKey: Value) => {
+    const lhs = columnNames(leftKey).map(name => indexOf(left, name));
+    const rhs = columnNames(rightKey).map(name => indexOf(right, name));
+    if (!lhs.length || lhs.length !== rhs.length) throw new Error('Join keys must have matching columns.');
+    return { lhs, rhs };
+  };
+  function rowsByKey(source: MTable, indexes: number[]) {
+    const matches = new Map<string, Value[][]>();
+    tick(source.rows.length * indexes.length);
+    for (const row of source.rows) {
+      const key = keyOf(row, indexes);
+      const previous = matches.get(key);
+      if (previous) previous.push(row);
+      else matches.set(key, [row]);
+    }
+    return matches;
+  }
+  bind('Table.PrefixColumns', 2, ([input, prefix]) => {
+    const source = table(input);
+    const name = text(prefix);
+    return makeTable(source.columns.map(column => `${name}.${column}`), source.rows);
+  });
   for (const [name, invert] of [['Table.Unpivot', false], ['Table.UnpivotOtherColumns', true]] as const) {
     bind(name, 4, ([input, selected, attribute, value]) => {
       const source = table(input);
@@ -1088,22 +1111,73 @@ function evaluateParsedQuery(
       return [...indexes.map(index => rows[0][index]), ...specs.map(({ fn, type }) => convert(fn([sourceGroup]), type))];
     }));
   });
+  bind('Table.Join', [4, 7], ([left, leftKey, right, rightKey, kind, algorithm, comparers]) => {
+    const lhs = table(left);
+    const rhs = table(right);
+    const keys = joinIndexes(lhs, leftKey, rhs, rightKey);
+    const mode = kind == null ? 0 : number(kind);
+    if (!Number.isInteger(mode) || mode < 0 || mode > 7) throw new Error('Choose a valid join kind.');
+    if (algorithm != null && algorithm !== 0 || comparers != null) {
+      throw new Error('Table.Join supports the default join algorithm and key comparison.');
+    }
+    const fromRight = mode === 2 || mode === 5 || mode === 7;
+    const source = fromRight ? rhs : lhs;
+    const sourceKeys = fromRight ? keys.rhs : keys.lhs;
+    const indexedKeys = fromRight ? keys.lhs : keys.rhs;
+    const indexed = rowsByKey(fromRight ? lhs : rhs, indexedKeys);
+    tick(source.rows.length * sourceKeys.length);
+    if (mode >= 4) {
+      const keepMatches = mode === 6 || mode === 7;
+      return makeTable(source.columns, source.rows.filter(row => indexed.has(keyOf(row, sourceKeys)) === keepMatches));
+    }
+
+    const shared = new Map<number, number>();
+    for (const [position, column] of keys.lhs.entries()) {
+      const other = keys.rhs[position];
+      if (lhs.columns[column] === rhs.columns[other]) shared.set(column, other);
+    }
+    const sharedRight = new Set(shared.values());
+    const additional = rhs.columns.flatMap((_, column) => sharedRight.has(column) ? [] : [column]);
+    const columns = [...lhs.columns, ...additional.map(column => rhs.columns[column])];
+    if (new Set(columns).size !== columns.length) throw new Error('Rename or prefix duplicate join columns before joining.');
+    const output: Value[][] = [];
+    const append = (leftRow?: Value[], rightRow?: Value[]) => {
+      checkTableSize(columns.length, output.length + 1);
+      tick(columns.length);
+      const leftValues = leftRow ?? lhs.columns.map((_, column) => {
+        const sharedIndex = shared.get(column);
+        return sharedIndex === undefined ? null : rightRow?.[sharedIndex] ?? null;
+      });
+      output.push([...leftValues, ...additional.map(column => rightRow?.[column] ?? null)]);
+    };
+
+    const unmatchedRight = mode === 3 ? new Set(indexed.keys()) : undefined;
+    for (const row of source.rows) {
+      const key = keyOf(row, sourceKeys);
+      const matches = indexed.get(key);
+      if (matches) {
+        unmatchedRight?.delete(key);
+        for (const match of matches) {
+          if (fromRight) append(match, row);
+          else append(row, match);
+        }
+      } else if (fromRight) append(undefined, row);
+      else if (mode !== 0) append(row);
+    }
+    if (unmatchedRight) {
+      tick(rhs.rows.length * keys.rhs.length);
+      for (const row of rhs.rows) if (unmatchedRight.has(keyOf(row, keys.rhs))) append(undefined, row);
+    }
+    return makeTable(columns, output);
+  });
   bind('Table.NestedJoin', [5, 6], ([left, leftKey, right, rightKey, column, kind]) => {
     const lhs = table(left);
     const rhs = table(right);
-    const leftIndexes = columnNames(leftKey).map(name => indexOf(lhs, name));
-    const rightIndexes = columnNames(rightKey).map(name => indexOf(rhs, name));
-    if (!leftIndexes.length || leftIndexes.length !== rightIndexes.length) throw new Error('Join keys must have matching columns.');
+    const { lhs: leftIndexes, rhs: rightIndexes } = joinIndexes(lhs, leftKey, rhs, rightKey);
     const mode = kind ?? 1;
-    if (![0, 1, 4, 6].includes(number(mode))) throw new Error('Supported joins are Inner, LeftOuter, LeftAnti, and LeftSemi.');
-    const matches = new Map<string, Value[][]>();
-    tick((lhs.rows.length + rhs.rows.length) * leftIndexes.length);
-    for (const row of rhs.rows) {
-      const key = keyOf(row, rightIndexes);
-      const rows = matches.get(key) ?? [];
-      rows.push(row);
-      matches.set(key, rows);
-    }
+    if (![0, 1, 4, 6].includes(number(mode))) throw new Error('Supported nested joins are Inner, LeftOuter, LeftAnti, and LeftSemi.');
+    const matches = rowsByKey(rhs, rightIndexes);
+    tick(lhs.rows.length * leftIndexes.length);
     const rightTables = new Map([...matches].map(([key, rows]) => [key, makeTable(rhs.columns, rows)]));
     const emptyRight = makeTable(rhs.columns, []);
     const columns = [...lhs.columns, text(column)];
