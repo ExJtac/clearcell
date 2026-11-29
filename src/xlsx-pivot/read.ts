@@ -17,7 +17,7 @@ import { excelPivotSubtotals } from './subtotals';
 
 type Source = { sheetId: string; range: IRange; fields: Scalar[][]; calculatedFields?: PivotCalculatedField[];
   dateGroups?: PivotDateGroup[]; axisFields: Map<number, number>; valueFields: Map<number, number> };
-type CacheDateGroup = { base: number; parent?: number; unit?: string; start?: string; end?: string;
+type CacheDateGroup = { base: number; parent?: number; unit?: string; interval?: number; start?: string; end?: string;
   fixedStart?: true; fixedEnd?: true; labels: (string | null)[] };
 type PivotItem = { cacheIndex: number; hidden: boolean; customCaption: boolean };
 type PivotField = { items: PivotItem[]; multiple: boolean; outline?: boolean; subtotalTop: boolean; defaultSubtotal?: boolean; subtotals: Aggregate[] };
@@ -285,8 +285,11 @@ async function cacheSource(
     if (depth === 4 && group) {
       groupSection = tag.local;
       if (tag.local === 'rangePr') {
-        if (group.unit !== undefined || Number(attr('groupInterval') ?? 1) !== 1) unsupported = true;
+        if (group.unit !== undefined) unsupported = true;
         group.unit = attr('groupBy') ?? '';
+        const interval = Number(attr('groupInterval') ?? 1);
+        if (group.unit === 'days') group.interval = interval;
+        else if (interval !== 1) unsupported = true;
         group.start = attr('startDate');
         group.end = attr('endDate');
         group.fixedStart = disabled(attr('autoStart')) || undefined;
@@ -311,7 +314,7 @@ async function cacheSource(
   const groups: PivotDateGroup[] = [];
   const taken = new Set([...sourceNames, ...calculatedFields.map(field => field.name)].map(name => name.toLowerCase()));
   for (const [index, saved] of dateFields) {
-    const { base, parent, unit, start, end, fixedStart, fixedEnd, labels } = saved;
+    const { base, parent, unit, interval, start, end, fixedStart, fixedEnd, labels } = saved;
     if (unit === undefined && !derived.has(index) && Number.isNaN(base) && !labels.length) {
       supported(parent !== undefined && dateFields.get(parent)?.base === index);
       continue;
@@ -322,7 +325,7 @@ async function cacheSource(
     const label = derived.has(index) ? fieldNames[index] : `${pivotDateGroupUnits[unit]} (${sourceNames[base]})`;
     const name = pivotDateGroupName(label, taken);
     taken.add(name.toLowerCase());
-    const group = { field: base, name, unit, range: { start: cacheDateSerial(start, epoch), end: cacheDateSerial(end, epoch),
+    const group = { field: base, name, unit, ...(interval === undefined ? {} : { interval }), range: { start: cacheDateSerial(start, epoch), end: cacheDateSerial(end, epoch),
       fixedStart, fixedEnd, labels: labels.filter(label => label !== null) } };
     supported(isPivotDateGroup(group, sourceNames.length));
     axisFields.set(index, sourceNames.length + groups.length);

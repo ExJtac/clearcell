@@ -88,6 +88,50 @@ it('groups native PivotTables into calendar periods without changing the raw dat
   expect(parseDocument(JSON.stringify(imported.value))).toMatchObject({ ok: true });
 });
 
+it('round-trips fixed-day intervals and hour-of-day groups as editable Excel PivotTables', async () => {
+  const book = blankWorkbook('Visits');
+  const [sheetId] = book.sheetOrder;
+  const sheet = book.sheets[sheetId];
+  const start = excelDateSerial(new Date(Date.UTC(2025, 2, 10)), DateSystem.Date1900);
+  const grid: [string | number, string | number][] = [['Timestamp', 'Visits'], [start + 8 + 9 / 24, 3],
+    [start + 10 / 24, 5], [start + 7 + 10 / 24, 7], [start + 2 + 9 / 24, 11]];
+  grid.forEach((row, r) => row.forEach((v, c) => {
+    (sheet.cellData![r] ??= {})[c] = { v, ...(r && c === 0 ? { s: { n: { pattern: 'yyyy-mm-dd hh:mm' } } } : {}) };
+  }));
+
+  const days: PivotSpec = { id: 'weekly', title: 'Weekly visits', sheetId,
+    range: { startRow: 0, endRow: grid.length - 1, startColumn: 0, endColumn: 1 },
+    rowField: 2, columnField: null, valueField: 1, aggregate: 'sum', totals: true,
+    dateGroups: [{ field: 0, name: 'Weeks', unit: 'days', interval: 7, range: { start, end: start + 8, fixedStart: true, fixedEnd: true } }],
+  };
+  const hours: PivotSpec = { ...days, id: 'hourly', title: 'Hourly visits',
+    dateGroups: [{ field: 0, name: 'Hours', unit: 'hours' }],
+  };
+  const single: PivotSpec = { ...hours, id: 'single', title: 'One recorded visit', range: { ...hours.range, endRow: 1 } };
+  const expectedDays = [['Weeks', 'Sum of Visits'], ['3/10/2025 - 3/16/2025', 16], ['3/17/2025 - 3/18/2025', 10], ['Grand total', 26]];
+  const expectedHours = [['Hours', 'Sum of Visits'], ['9 AM', 14], ['10 AM', 12], ['Grand total', 26]];
+  expect(buildPivot(grid, days)).toEqual(expectedDays);
+  expect(buildPivot(grid, hours)).toEqual(expectedHours);
+
+  const bytes = await exportXlsx(book, undefined, [days, hours, single]);
+  const zip = await JSZip.loadAsync(bytes);
+  expect(await zip.file('xl/pivotCache/pivotCacheDefinition1.xml')!.async('string')).toMatch(
+    /<rangePr groupBy="days" [^>]+autoStart="0" autoEnd="0" groupInterval="7"\/>/,
+  );
+  expect(await zip.file('xl/pivotCache/pivotCacheDefinition2.xml')!.async('string')).toMatch(/<rangePr groupBy="hours" [^>]*startDate="2025-03-10T10:00:00"/);
+  expect(await zip.file('xl/pivotCache/pivotCacheDefinition3.xml')!.async('string')).toContain(
+    'startDate="2025-03-18T09:00:00" endDate="2025-03-18T09:00:00.001"',
+  );
+  const reopened = await importXlsx(bytes, 'visits-by-period.xlsx');
+  if (!reopened.ok) throw new Error(reopened.error);
+  expect(reopened.value.pivots).toHaveLength(3);
+  const [weekly, hourly] = reopened.value.pivots!;
+  expect(weekly.dateGroups).toMatchObject(days.dateGroups!);
+  expect(hourly.dateGroups).toMatchObject(hours.dateGroups!);
+  expect(buildPivot(grid, weekly)).toEqual(expectedDays);
+  expect(buildPivot(grid, hourly)).toEqual(expectedHours);
+});
+
 it('writes more than one editable PivotTable with source references, cache records, and actual worksheet values', async () => {
   const { book, pivot, second } = fixture();
   const bytes = await exportXlsx(book, undefined, [pivot, second]);

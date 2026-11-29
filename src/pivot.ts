@@ -179,6 +179,8 @@ export function isPivotLayout(value: Record<string, unknown>, width: number): bo
   const groups = value.dateGroups ?? [];
   if (!Array.isArray(groups) || groups.length > maxPivotMeasures || !groups.every(group => isPivotDateGroup(group, width))
     || new Set(groups.map(group => group.name.toLowerCase())).size !== groups.length) return false;
+  const intervalFields = new Set(groups.filter(group => group.unit === 'days').map(group => group.field));
+  for (const field of intervalFields) if (groups.filter(group => group.field === field).length > 1) return false;
   const field = (index: unknown) => typeof index === 'number' && Number.isSafeInteger(index) && index >= 0 && index < width + groups.length;
   const scalar = (item: unknown) => item === null || typeof item === 'string' || typeof item === 'boolean'
     || typeof item === 'number' && Number.isFinite(item);

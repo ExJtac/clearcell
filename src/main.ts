@@ -46,7 +46,7 @@ import { maxPivotFormulaLength } from './pivot-calculations';
 import { pivotDateFieldFormats } from './pivot-dates';
 import { excelCellError, excelTextCellType, setExcelCellError } from './formulas/xlsx-errors';
 import { aggregates, buildPivot, maxPivotMeasures, pivotColumnFields, pivotItems, pivotMeasureNames, pivotRowFields, pivotSubtotalFunctions, summarizePivot, type Aggregate, type PivotMeasure, type PivotSpec, type PivotSubtotal } from './pivot';
-import { groupedPivotRows, isPivotDateGroupUnit, pivotDateGroupName, pivotDateGroupUnits, preparePivotDateGroups, type PivotDateGroup } from './pivot-date-groups';
+import { groupedPivotRows, isPivotDateGroupUnit, isPivotDayInterval, pivotDateGroupName, pivotDateGroupUnits, preparePivotDateGroups, type PivotDateGroup } from './pivot-date-groups';
 import { hasPivotDisplayBaseField, isPivotComparisonDisplay, isPivotResultError, isPivotValueDisplay, pivotDisplayNumberFormat, pivotValueDisplays, type PivotBaseItem } from './pivot-values';
 import { maxQueryFileBytes } from './queries/files';
 import { isProcedureName, parseVba } from './vba/parser';
@@ -879,6 +879,11 @@ function editPivot(pivot: PivotSpec) {
       <summary>Group dates</summary>
       <label>Date field<select id="pivot-group-source">${groupable.map(index => `<option value="${index}">${escape(sourceLabels[index])}</option>`).join('')}</select></label>
       <label>Group by<select id="pivot-group-unit">${Object.entries(pivotDateGroupUnits).map(([unit, title]) => `<option value="${unit}">${title}</option>`).join('')}</select></label>
+      <div id="pivot-day-settings" hidden>
+        <label>Days per group<input id="pivot-day-interval" type="number" min="2" max="32767" step="1" value="7"></label>
+        <label>Starting at (optional)<input id="pivot-day-start" type="date"></label>
+        <label>Ending at (optional)<input id="pivot-day-end" type="date"></label>
+      </div>
       <button type="button" id="pivot-add-date-group" class="quiet">Add grouped field</button>
       <p id="pivot-date-group-status" role="status" hidden></p>
     </details>
@@ -1211,9 +1216,12 @@ function editPivot(pivot: PivotSpec) {
     valueFilters.render();
   };
   renderMeasures();
+  const groupUnit = field('#pivot-group-unit');
+  const dayInterval = $<HTMLInputElement>('#pivot-day-interval');
+  groupUnit.addEventListener('change', () => { $('#pivot-day-settings').hidden = groupUnit.value !== 'days'; });
   action('#pivot-add-date-group', () => {
     const source = Number(field('#pivot-group-source').value);
-    const unit = field('#pivot-group-unit').value;
+    const unit = groupUnit.value;
     if (!groupable.includes(source) || !isPivotDateGroupUnit(unit)) return;
     const feedback = $('#pivot-date-group-status');
     feedback.hidden = false;
@@ -1222,13 +1230,37 @@ function editPivot(pivot: PivotSpec) {
       feedback.textContent = `${existing.name} is already available in the field lists.`;
       return;
     }
+    if (dateGroups.some(group => group.field === source && (group.unit === 'days' || unit === 'days'))) {
+      feedback.textContent = 'Use a separate PivotTable to add day intervals for this date field.';
+      return;
+    }
     if (dateGroups.length >= maxPivotMeasures) throw new Error(`A PivotTable can have up to ${maxPivotMeasures} grouped date fields.`);
+    const interval = unit === 'days' ? dayInterval.valueAsNumber : undefined;
+    if (unit === 'days' && !isPivotDayInterval(interval)) {
+      feedback.textContent = 'Enter a day interval between 2 and 32,767.';
+      dayInterval.focus();
+      return;
+    }
     const used = new Set([...labels, ...calculations.map(group => group.name)].map(name => name.toLowerCase()));
-    const name = pivotDateGroupName(`${pivotDateGroupUnits[unit]} (${sourceLabels[source]})`, used);
-    const group: PivotDateGroup = { field: source, name, unit };
+    const title = interval === undefined ? pivotDateGroupUnits[unit] : `${interval} days`;
+    const name = pivotDateGroupName(`${title} (${sourceLabels[source]})`, used);
+    const group: PivotDateGroup = { field: source, name, unit, ...(interval === undefined ? {} : { interval }) };
+    if (unit === 'days') {
+      const first = $<HTMLInputElement>('#pivot-day-start').value;
+      const last = $<HTMLInputElement>('#pivot-day-end').value;
+      const start = first ? numfmt.parseDate(first, { dateSystem })?.v : undefined;
+      const end = last ? numfmt.parseDate(last, { dateSystem })?.v : undefined;
+      if (first && start === undefined || last && end === undefined || start !== undefined && end !== undefined && start > end) {
+        feedback.textContent = 'Enter valid grouping dates in start-to-end order.';
+        return;
+      }
+      if (start !== undefined || end !== undefined) group.range = {
+        start: start ?? end!, end: end ?? start!, fixedStart: start === undefined ? undefined : true, fixedEnd: end === undefined ? undefined : true,
+      };
+    }
     const [plan] = preparePivotDateGroups(data, [group], dateSystem);
     const { start, end } = plan;
-    dateGroups.push({ ...group, range: { start, end } });
+    dateGroups.push({ ...group, range: { ...group.range, start, end } });
     dateGroupPlans.push(plan);
     labels.push(name);
     categories = groupedPivotRows(data, dateGroups, dateGroupPlans);

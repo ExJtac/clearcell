@@ -436,13 +436,21 @@ function cacheXml(plan: PivotPlan, recordsId: string, formats: number[]) {
   }).join('');
   const calculations = (plan.pivot.calculatedFields ?? []).map(({ name, formula }) =>
     `<cacheField name="${xstring(name)}" numFmtId="0" databaseField="0" formula="${xstring(pivotFormulaText(formula))}"/>`);
-  const groupFields = groups.map(({ name, field, unit, range }, index) => {
+  const groupFields = groups.map(({ name, field, unit, range, interval }, index) => {
     const { start, end, items: entries } = plan.summary.dateGroupPlans[index];
-    const first = cacheDate(start, plan.dateSystem), last = cacheDate(end, plan.dateSystem);
+    let first = cacheDate(start, plan.dateSystem), last = cacheDate(end, plan.dateSystem);
     if (!first || !last) throw new Error(`"${name}" needs grouping boundaries that Excel can store as calendar dates.`);
+    if (first === last) {
+      // Excel requires the two native boundaries to be distinct, even for a one-timestamp source.
+      const millisecond = 1 / 86_400_000;
+      const later = cacheDate(end + millisecond, plan.dateSystem);
+      if (later) last = later;
+      else first = cacheDate(start - millisecond, plan.dateSystem) ?? first;
+    }
     const fixed = `${range?.fixedStart ? ' autoStart="0"' : ''}${range?.fixedEnd ? ' autoEnd="0"' : ''}`;
+    const size = interval === undefined ? '' : ` groupInterval="${interval}"`;
     return `<cacheField name="${xstring(name)}" numFmtId="0" databaseField="0"><fieldGroup base="${field}">`
-      + `<rangePr groupBy="${unit}" startDate="${first}" endDate="${last}"${fixed}/>`
+      + `<rangePr groupBy="${unit}" startDate="${first}" endDate="${last}"${fixed}${size}/>`
       + `<groupItems count="${entries.length}">${entries.map(sharedElement).join('')}</groupItems></fieldGroup></cacheField>`;
   });
   const groupItems = plan.summary.dateGroupPlans.map(group => new Map(group.items.map((value, index) => [value, index])));

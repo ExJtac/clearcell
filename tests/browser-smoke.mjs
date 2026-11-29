@@ -85,6 +85,7 @@ async function testPivotFilter(page) {
       rowField: 0, columnField: null, valueField: 1, aggregate: 'sum', totals: true,
     }],
   };
+  source.pivots.push({ ...source.pivots[0], id: 'weekly-pivot', title: 'Weekly sales' });
   await page.locator('#file').setInputFiles({ name: 'Pivot labels.clearcell', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify(source)) });
   await page.waitForFunction(() => document.querySelector('#document-name').value === 'Pivot labels');
   await waitForCell(page, 3, 1, 12, 'Pivot labels');
@@ -272,6 +273,29 @@ async function testPivotFilter(page) {
   await page.locator('#pivot-columns').selectOption({ label: 'Ordered' });
   await page.locator('#pivot-save').click();
   await preview.getByRole('columnheader', { name: 'Sum of Squared sales / 2024-02-29 00:00:00', exact: true }).waitFor();
+
+  await page.locator('#pivot-edit').click();
+  await page.getByText('Group dates', { exact: true }).click();
+  await page.locator('#pivot-group-unit').selectOption('hours');
+  await page.locator('#pivot-add-date-group').click();
+  await page.locator('#pivot-columns').selectOption({ label: 'Hours (Ordered)' });
+  await page.locator('#pivot-save').click();
+  await preview.getByRole('columnheader', { name: 'Sum of Squared sales / 6 PM', exact: true }).waitFor();
+
+  await page.locator('#pivot-saved').selectOption('weekly-pivot');
+  await page.locator('#pivot-edit').click();
+  await page.getByText('Group dates', { exact: true }).click();
+  await page.locator('#pivot-group-unit').selectOption('days');
+  await page.locator('#pivot-day-interval').fill('1');
+  await page.locator('#pivot-add-date-group').click();
+  await page.getByText('Enter a day interval between 2 and 32,767.', { exact: true }).waitFor();
+  await page.locator('#pivot-day-interval').fill('7');
+  await page.locator('#pivot-day-start').fill('2024-02-26');
+  await page.locator('#pivot-day-end').fill('2024-03-03');
+  await page.locator('#pivot-add-date-group').click();
+  await page.locator('#pivot-rows').selectOption({ label: '7 days (Ordered)' });
+  await page.locator('#pivot-save').click();
+  await preview.getByRole('row', { name: '2/26/2024 - 3/3/2024 36', exact: true }).waitFor();
 }
 
 async function testPivotSourceErrors(page) {
