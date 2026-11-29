@@ -191,7 +191,7 @@ app.once('browser-window-created', (_event, window) => {
       if (solver !== 'Optimal solution · Objective 24') throw new Error(`Unexpected Solver result: ${solver}`);
       await testValidation(window);
       await testPrint(window);
-      console.log(`Desktop startup, IndexedDB, Goal Seek, live data tables, scenario summaries, Solver, validation, charts, conditional formatting, structured tables, and worksheet PDF rendering passed on ${process.platform}.`);
+      console.log(`Desktop startup, IndexedDB, Goal Seek, live data tables, scenario summaries, Solver, validation, charts, embedded images, conditional formatting, structured tables, and worksheet PDF rendering passed on ${process.platform}.`);
       clearTimeout(timeout);
       app.exit(0);
     } catch (error) {
@@ -235,6 +235,14 @@ async function testValidation(window) {
         options: { id: 'options', name: 'Options', rowCount: 1000, columnCount: 52, cellData: { 0: { 0: { v: 'Basic' } }, 1: { 0: { v: 'Premium' } } } },
       },
       resources: [
+        { name: 'SHEET_DRAWING_PLUGIN', data: JSON.stringify({ orders: {
+          order: ['logo'], data: { logo: {
+            name: 'Report logo', unitId: 'validation-smoke', subUnitId: 'orders', drawingId: 'logo', drawingType: 0, anchorType: '2',
+            imageSourceType: 'BASE64', source: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAwAAAAMCAIAAADZF8uwAAAAE0lEQVR4nGN4aOhGEDGMKhqMigAvxMGBco46UwAAAABJRU5ErkJggg==',
+            transform: { left: 220, top: 110, width: 60, height: 40 },
+            axisAlignSheetTransform: { from: { column: 2, row: 4, columnOffset: 0, rowOffset: 10 }, to: { column: 2, row: 6, columnOffset: 60, rowOffset: 0 } },
+          } },
+        } }) },
         { name: 'SHEET_DATA_VALIDATION_PLUGIN', data: JSON.stringify({ orders: rules }) },
         { name: 'SHEET_CONDITIONAL_FORMATTING_PLUGIN', data: JSON.stringify({ orders: [{
           cfId: 'score-highlight', ranges: cell(3), stopIfTrue: false,
@@ -320,6 +328,14 @@ async function testValidation(window) {
   if (values.quantity !== null || Math.abs(values.time - 9.5 / 24) > 1e-10 || values.plan !== 'Premium') {
     throw new Error(`Unexpected validated cells: ${JSON.stringify(values)}`);
   }
+  await wait(`() => [...document.querySelectorAll('#editor canvas')].some(canvas => {
+    if (canvas.width < 450 || canvas.height < 180) return false;
+    const data = canvas.getContext('2d').getImageData(0, 0, Math.min(canvas.width, 650), Math.min(canvas.height, 500)).data;
+    for (let i = 0; i < data.length; i += 4) {
+      if (data[i] === 225 && data[i + 1] === 49 && data[i + 2] === 70 && data[i + 3] === 255) return true;
+    }
+    return false;
+  })`, 'The embedded worksheet image did not render.');
   await select('D2');
   await enter('16');
   await wait(`() => [...document.querySelectorAll('#editor canvas')].some(canvas => {

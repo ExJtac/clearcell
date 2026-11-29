@@ -3,7 +3,8 @@ import JSZip from 'jszip';
 import { chartSeries, chartSheetKey, type ChartAnchor, type ChartMarker, type ChartPoint, type ChartReference, type ChartSpec, type ChartVector } from '../charts';
 import { cellText } from '../model';
 import { addRelationship, addRootChildren, cellReference, contentTypesPart, isPartTag, maxColumns, maxRows, officeRelationshipNamespace, readPart, relationshipPart, scanXml, spreadsheetNamespace, workbookPart, workbookStructure, worksheetParts, xmlDeclaration, xmlText, xstring } from '../xlsx-package';
-import { artNamespace, chartNamespace, drawingNamespace } from './read';
+import { artNamespace, drawingNamespace, insertDrawing } from '../xlsx-drawing';
+import { chartNamespace } from './read';
 
 function assertReference(book: IWorkbookData, { sheetId, range }: ChartReference) {
   const { startRow, endRow, startColumn, endColumn } = range;
@@ -126,17 +127,6 @@ function drawingAnchor(spec: ChartSpec, id: number, related: string, index: numb
     <xdr:graphicFrame macro=""><xdr:nvGraphicFramePr><xdr:cNvPr id="${id}" name="${xstring(spec.title || `Chart ${id}`)}"/><xdr:cNvGraphicFramePr/></xdr:nvGraphicFramePr>
     <xdr:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/></xdr:xfrm><a:graphic><a:graphicData uri="${chartNamespace}">
     <c:chart xmlns:c="${chartNamespace}" xmlns:r="${officeRelationshipNamespace}" r:id="${related}"/></a:graphicData></a:graphic></xdr:graphicFrame><xdr:clientData/></xdr:${element}>`;
-}
-
-const afterDrawing = new Set(['legacyDrawing', 'legacyDrawingHF', 'picture', 'oleObjects', 'controls', 'webPublishItems', 'tableParts', 'extLst']);
-
-function insertDrawing(xml: string, id: string) {
-  let at: number | undefined;
-  scanXml(xml, entry => {
-    if (entry.depth === 1 && isPartTag(entry) && afterDrawing.has(entry.tag.local)) at ??= entry.start;
-  });
-  const element = `<drawing xmlns:r="${officeRelationshipNamespace}" r:id="${id}"/>`;
-  return at === undefined ? addRootChildren(xml, 'worksheet', element) : xml.slice(0, at) + element + xml.slice(at);
 }
 
 export async function writeExcelCharts(bytes: ArrayBuffer, book: IWorkbookData, charts: ChartSpec[], allowChartTabs: boolean) {

@@ -1,7 +1,7 @@
 import { officeRelationshipNamespace, scanXml, strictOfficeRelationshipNamespace } from './xlsx-package';
 
 const relationNamespaces = new Set([officeRelationshipNamespace, strictOfficeRelationshipNamespace]);
-export type XmlElement = { name: string; namespace: string; attributes: Record<string, string>; text: string; children: XmlElement[]; relationship?: string };
+export type XmlElement = { name: string; namespace: string; attributes: Record<string, string>; text: string; children: XmlElement[]; relationship?: string; embeddedRelationship?: string };
 
 export function elements(xml: string, rootChildren?: ReadonlySet<string>): XmlElement | undefined {
   let root: XmlElement | undefined;
@@ -13,7 +13,8 @@ export function elements(xml: string, rootChildren?: ReadonlySet<string>): XmlEl
     }
     const attributes = Object.fromEntries(Object.values(tag.attributes).filter(attr => !attr.uri).map(attr => [attr.local, attr.value]));
     const relationship = Object.values(tag.attributes).find(attr => attr.local === 'id' && relationNamespaces.has(attr.uri))?.value;
-    const node = { name: tag.local, namespace: tag.uri, attributes, text: '', children: [], relationship };
+    const embeddedRelationship = Object.values(tag.attributes).find(attr => attr.local === 'embed' && relationNamespaces.has(attr.uri))?.value;
+    const node = { name: tag.local, namespace: tag.uri, attributes, text: '', children: [], relationship, embeddedRelationship };
     if (!stack.length) root = node;
     else stack.at(-1)!.children.push(node);
     stack.push(node);

@@ -64,6 +64,7 @@
     "@univerjs/preset-sheets-sort": "1.6.2",
     "@univerjs/presets": "1.6.2",
     "@univerjs/sheets": "1.6.2",
+    "@univerjs/sheets-drawing": "1.6.2",
     "@univerjs/sheets-formula": "1.6.2",
     "@univerjs/sheets-numfmt": "1.6.2",
     "chart.js": "^4.5.1",

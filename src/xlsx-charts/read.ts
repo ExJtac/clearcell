@@ -3,14 +3,11 @@ import type JSZip from 'jszip';
 import { chartSheetKey, type ChartAnchor, type ChartLegend, type ChartMarker, type ChartPoint, type ChartReference, type ChartSeries, type ChartSpec, type ChartType, type ChartVector } from '../charts';
 import { decodeXstring, isPartTag, maxColumns, maxRows, parseRange, readPart, relationshipId, relationships, relationType, scanXml, target, workbookPart, workbookStructure, worksheetParts } from '../xlsx-package';
 
+import { artNamespaces, drawingNamespaces, drawingParts } from '../xlsx-drawing';
 import { children, code, descendants, elements, sub, type XmlElement } from '../xlsx-elements';
 
 export const chartNamespace = 'http://schemas.openxmlformats.org/drawingml/2006/chart';
-export const drawingNamespace = 'http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing';
-export const artNamespace = 'http://schemas.openxmlformats.org/drawingml/2006/main';
 const chartNamespaces = new Set([chartNamespace, 'http://purl.oclc.org/ooxml/drawingml/chart']);
-const drawingNamespaces = new Set([drawingNamespace, 'http://purl.oclc.org/ooxml/drawingml/spreadsheetDrawing']);
-const artNamespaces = new Set([artNamespace, 'http://purl.oclc.org/ooxml/drawingml/main']);
 function readReference(raw: string | undefined, sheetIds: Map<string, string>, fallbackId: string): ChartReference | undefined {
   if (!raw) return undefined;
   const source = raw.trim().replace(/^=/, '');
@@ -168,18 +165,7 @@ export async function readExcelCharts(zip: JSZip, book: IWorkbookData, chartTabs
   for (const { name, path } of [...await worksheetParts(zip), ...chartTabs]) {
     const sheetId = names.get(name.toUpperCase());
     if (!sheetId) continue;
-    const relations = await relationships(zip, path);
-    const drawings = relations.filter(relation => relationType(relation, 'drawing'));
-    if (!drawings.length) continue;
-    const attached = new Set<string>();
-    scanXml(await readPart(zip, path), entry => {
-      if (entry.depth === 1 && entry.tag.local === 'drawing' && isPartTag(entry)) {
-        const id = relationshipId(entry);
-        if (id) attached.add(id);
-      }
-    });
-    for (const drawing of drawings.filter(relation => attached.has(relation.id))) {
-      const part = target(path, drawing);
+    for (const part of await drawingParts(zip, path)) {
       const root = elements(await readPart(zip, part));
       if (!root || !drawingNamespaces.has(root.namespace)) continue;
       const byId = new Map((await relationships(zip, part)).filter(relation => relationType(relation, 'chart')).map(relation => [relation.id, relation]));

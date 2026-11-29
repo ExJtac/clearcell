@@ -7,6 +7,7 @@ import { workbookTables } from './workbook-tables';
 import { loadExcelTables, writeExcelTables } from './xlsx-tables';
 import { loadChartSheetTabs, readExcelCharts } from './xlsx-charts/read';
 import { writeExcelCharts } from './xlsx-charts/write';
+import { loadExcelImages, writeExcelImages } from './xlsx-images';
 import { loadExcelFilters, prepareExcelJsTableFilters, supportsExcelFilter, workbookFilters, writeExcelFilters } from './xlsx-filters';
 import { readExcelConditional, writeExcelConditional } from './xlsx-conditional';
 import { readExcelPivots } from './xlsx-pivot/read';
@@ -22,8 +23,8 @@ import { extractDefinedNames, loadDefinedNames, writeWorkbookNamesAndPrintOption
 import { blankWorkbook, cellText, documentFor, uid, type Document, type Result } from './model';
 
 const borders = ['none', 'thin', 'hair', 'dotted', 'dashed', 'dashDot', 'dashDotDot', 'double', 'medium', 'mediumDashed', 'mediumDashDot', 'mediumDashDotDot', 'slantDashDot', 'thick'] as const;
-const importNotice = 'Excel compatibility is partial: cells, formulas, basic styles, merges, dimensions, hidden sheets, frozen panes, defined names, supported what-if data tables, scenarios, data validation rules, supported conditional formats, worksheet filters, structured tables, page setup, and supported charts are imported. Macro controls, queries, external links, and other workbook metadata are not imported. The original file is retained separately on this device.';
-export const exportNotice = 'XLSX exports include cells, formulas, basic styles, merges, dimensions, frozen panes, and defined names. Supported worksheet PivotTables and live what-if data tables export with their saved results. Scenarios, standard Excel validation rules, supported conditional formats, worksheet value and comparison filters, structured tables, page setup, and supported charts are included. Clearcell data queries, the data model, multi-select and checkbox rules, filter-by-color settings, images, and other plugin data require the .clearcell format. Excel will recalculate formulas when opened.';
+const importNotice = 'Excel compatibility is partial: cells, formulas, basic styles, merges, dimensions, hidden sheets, frozen panes, defined names, supported what-if data tables, scenarios, data validation rules, supported conditional formats, worksheet filters, structured tables, page setup, embedded worksheet images, and supported charts are imported. Macro controls, queries, external links, and other workbook metadata are not imported. The original file is retained separately on this device.';
+export const exportNotice = 'XLSX exports include cells, formulas, basic styles, merges, dimensions, frozen panes, and defined names. Supported worksheet PivotTables and live what-if data tables export with their saved results. Scenarios, standard Excel validation rules, supported conditional formats, worksheet value and comparison filters, structured tables, page setup, embedded PNG, JPEG, and GIF worksheet images, and supported charts are included. Clearcell data queries, the data model, multi-select and checkbox rules, filter-by-color settings, other image types and groups, and other plugin data require the .clearcell format. Excel will recalculate formulas when opened.';
 
 function color(value: Partial<ExcelJS.Color> | undefined): string | undefined {
   return value?.argb ? `#${value.argb.slice(-6)}` : undefined;
@@ -185,6 +186,8 @@ export async function importXlsx(bytes: ArrayBuffer, name: string): Promise<Resu
     if (omittedTableFilters) warnings.push(`${omittedTableFilters} table filter setting(s) with unsupported criteria were omitted.`);
     const { pivots, omitted: omittedPivots } = await readExcelPivots(source.zip, book, tables);
     if (omittedPivots) warnings.push(`${omittedPivots} PivotTable(s) use an unsupported layout or source. Their saved results remain in the worksheet cells.`);
+    const omittedImages = await loadExcelImages(source.zip, book);
+    if (omittedImages) warnings.push(`${omittedImages} embedded image(s) use unsupported media or placement.`);
     const { charts, omitted: omittedCharts } = await readExcelCharts(source.zip, book, chartTabs);
     if (omittedCharts) warnings.push(`${omittedCharts} chart(s) with unsupported sources or layouts were omitted.`);
     return { ok: true, value: { ...documentFor(book), charts, warnings, ...(vba ? { vba } : {}), ...(pivots.length ? { pivots } : {}) } };
@@ -254,7 +257,8 @@ export async function exportXlsx(workbook: IWorkbookData, vba?: VbaProject, pivo
   const withFilters = await writeExcelFilters(withConditional, book, filters);
   const withValidation = await writeExcelValidation(withFilters, book);
   const withStructures = await writeExcelTables(withValidation, book, workbookTables(book));
-  const bytes = await writeExcelCharts(withStructures, book, charts, !vba);
+  const withCharts = await writeExcelCharts(withStructures, book, charts, !vba);
+  const bytes = await writeExcelImages(withCharts, book);
   return vba ? writeVbaProject(bytes, book, vba) : bytes;
 }
 
