@@ -291,7 +291,9 @@ export async function exportXlsx(workbook: IWorkbookData, vba?: VbaProject, pivo
     for (const range of source.mergeData ?? []) ws.mergeCells(range.startRow + 1, range.startColumn + 1, range.endRow + 1, range.endColumn + 1);
     if (source.freeze?.xSplit || source.freeze?.ySplit) ws.views = [{ state: 'frozen', xSplit: source.freeze.xSplit, ySplit: source.freeze.ySplit }];
   }
-  const withNames = await writeWorkbookNamesAndPrintOptions(await excel.xlsx.writeBuffer() as unknown as ArrayBuffer, book);
+  const generated = await excel.xlsx.writeBuffer() as ArrayBuffer | Uint8Array;
+  const initial = generated instanceof ArrayBuffer ? generated : new Uint8Array(generated).buffer;
+  const withNames = await writeWorkbookNamesAndPrintOptions(initial, book);
   const withPivots = await writeExcelPivots(withNames, plans);
   const withTables = await writeDataTables(withPivots, book);
   const withScenarios = await writeExcelScenarios(withTables, book);

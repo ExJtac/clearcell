@@ -1,5 +1,5 @@
 import type { VbaProject } from '../xlsx-vba';
-import { openCompoundFile } from './compound';
+import { openCompoundFile } from '../compound-file';
 
 const chunkSize = 4096;
 const maxProjectBytes = 32 * 1024 * 1024;

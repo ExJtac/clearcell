@@ -1,5 +1,6 @@
-// Read-only CFB streams for VBA projects (MS-CFB sections 2.2–2.7).
-import { compoundHeader } from '../xlsx-vba';
+// Read-only Compound File Binary streams (MS-CFB sections 2.2–2.7).
+export const compoundHeader = '\u00d0\u00cf\u0011\u00e0\u00a1\u00b1\u001a\u00e1';
+export const isCompoundFile = (bytes: Uint8Array) => String.fromCharCode(...bytes.subarray(0, 8)) === compoundHeader;
 
 const noStream = 0xffffffff;
 const endOfChain = 0xfffffffe;
@@ -11,7 +12,7 @@ const directoryEntrySize = 128;
 const unicode = new TextDecoder('utf-16le', { fatal: true, ignoreBOM: true });
 
 const view = (bytes: Uint8Array) => new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-const invalid = (): never => { throw new Error('The VBA compound file has an invalid sector or directory structure.'); };
+const invalid = (): never => { throw new Error('The compound file has an invalid sector or directory structure.'); };
 
 function chain(first: number, next: (id: number) => number, limit: number, expected?: number) {
   const sectors: number[] = [];
@@ -38,7 +39,7 @@ function collect(sectors: number[], read: (id: number, length: number) => Uint8A
 type Entry = { name: string; type: number; left: number; right: number; child: number; sector: number; size: number };
 
 export function openCompoundFile(bytes: Uint8Array) {
-  if (bytes.length < 512 || String.fromCharCode(...bytes.subarray(0, 8)) !== compoundHeader) invalid();
+  if (bytes.length < 512 || !isCompoundFile(bytes)) invalid();
   const h = view(bytes);
   const major = h.getUint16(26, true);
   const sectorShift = h.getUint16(30, true);
@@ -124,29 +125,33 @@ export function openCompoundFile(bytes: Uint8Array) {
   let miniStream: Uint8Array | undefined;
   let miniFat: DataView | undefined;
 
+  const read = (streams: Map<string, Entry>, name: string) => {
+    const stream = streams.get(name.toUpperCase());
+    if (!stream || stream.type !== 2) throw new Error(`Compound file stream "${name}" was not found.`);
+    if (stream.size > bytes.length) invalid();
+    if (!stream.size) return new Uint8Array();
+    if (stream.size >= miniStreamCutoff) {
+      return collect(mainChain(stream.sector, Math.ceil(stream.size / sectorSize)), sector, sectorSize, stream.size);
+    }
+    miniStream ??= collect(mainChain(root.sector, Math.ceil(root.size / sectorSize)), sector, sectorSize, root.size);
+    miniFat ??= view(collect(mainChain(h.getUint32(60, true), h.getUint32(64, true)), sector, sectorSize));
+    const limit = Math.min(miniFat.byteLength / 4, Math.ceil(miniStream.length / miniSectorSize));
+    const miniIds = chain(stream.sector, id => miniFat!.getUint32(id * 4, true), limit, Math.ceil(stream.size / miniSectorSize));
+    return collect(miniIds, (id, length) => {
+      const offset = id * miniSectorSize;
+      if (offset + length > miniStream!.length) invalid();
+      return miniStream!.subarray(offset, offset + length);
+    }, miniSectorSize, stream.size);
+  };
+
   return {
+    hasStream: (name: string) => storages.get(name.toUpperCase())?.type === 2,
+    stream: (name: string) => read(storages, name),
     storage(name: string) {
       const store = storages.get(name.toUpperCase());
-      if (!store || store.type !== 1) throw new Error(`VBA storage "${name}" was not found.`);
+      if (!store || store.type !== 1) throw new Error(`Compound file storage "${name}" was not found.`);
       const streams = children(store);
-      return (streamName: string) => {
-        const stream = streams.get(streamName.toUpperCase());
-        if (!stream || stream.type !== 2) throw new Error(`VBA stream "${streamName}" was not found.`);
-        if (stream.size > bytes.length) invalid();
-        if (!stream.size) return new Uint8Array();
-        if (stream.size >= miniStreamCutoff) {
-          return collect(mainChain(stream.sector, Math.ceil(stream.size / sectorSize)), sector, sectorSize, stream.size);
-        }
-        miniStream ??= collect(mainChain(root.sector, Math.ceil(root.size / sectorSize)), sector, sectorSize, root.size);
-        miniFat ??= view(collect(mainChain(h.getUint32(60, true), h.getUint32(64, true)), sector, sectorSize));
-        const limit = Math.min(miniFat.byteLength / 4, Math.ceil(miniStream.length / miniSectorSize));
-        const miniIds = chain(stream.sector, id => miniFat!.getUint32(id * 4, true), limit, Math.ceil(stream.size / miniSectorSize));
-        return collect(miniIds, (id, length) => {
-          const offset = id * miniSectorSize;
-          if (offset + length > miniStream!.length) invalid();
-          return miniStream!.subarray(offset, offset + length);
-        }, miniSectorSize, stream.size);
-      };
+      return (streamName: string) => read(streams, streamName);
     },
   };
 }

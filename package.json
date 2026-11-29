@@ -48,6 +48,7 @@
   },
   "devDependencies": {
     "@microsoft/powerquery-parser": "6.0.0",
+    "@noble/ciphers": "2.4.0",
     "@noble/hashes": "1.8.0",
     "@types/node": "^24.10.0",
     "@types/papaparse": "^5.3.16",

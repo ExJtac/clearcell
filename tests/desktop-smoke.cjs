@@ -1,5 +1,5 @@
 const { app, BrowserWindow } = require('electron');
-const { mkdtempSync } = require('node:fs');
+const { mkdtempSync, readFileSync } = require('node:fs');
 const { tmpdir } = require('node:os');
 const path = require('node:path');
 
@@ -211,7 +211,9 @@ app.once('browser-window-created', (_event, window) => {
       await testPowerQuery(window);
       stage = 'nested PivotTable rows, columns, and measures';
       await testPivotAxes(window);
-      console.log(`Desktop startup, IndexedDB, Goal Seek, live data tables, scenario summaries, Solver, validation, charts, embedded images, conditional formatting, structured tables, worksheet PDF rendering, workbook protection, legacy Excel import, cell notes, Power Query, and nested PivotTable rows, columns, and measures passed on ${process.platform}.`);
+      stage = 'encrypted Excel import, export, and session storage';
+      await testEncryptedWorkbook(window);
+      console.log(`Desktop startup, IndexedDB, Goal Seek, live data tables, scenario summaries, Solver, validation, charts, embedded images, conditional formatting, structured tables, worksheet PDF rendering, workbook protection, legacy Excel import, cell notes, Power Query, PivotTable hierarchies and measures, and encrypted Excel workbooks passed on ${process.platform}.`);
       clearTimeout(timeout);
       app.exit(0);
     } catch (error) {
@@ -646,5 +648,84 @@ async function testPivotAxes(window) {
     [`${group} / Count nonempty of Amount`, `${group} / Total amount`])].join(',');
   if (values.header !== expected || values.last !== 'Grand total,,1,10,1,12,1,14,3,36') {
     throw new Error(`Unexpected hierarchical PivotTable preview: ${JSON.stringify(values)}`);
+  }
+}
+
+async function testEncryptedWorkbook(window) {
+  const view = window.webContents;
+  const destination = path.join(profile, 'encrypted-smoke.xlsx');
+  const downloaded = new Promise((resolve, reject) => {
+    view.session.once('will-download', (_event, item) => {
+      item.setSavePath(destination);
+      item.once('done', (_event, state) => state === 'completed' ? resolve() : reject(new Error(`The encrypted download ${state}.`)));
+    });
+  });
+  const password = 'Synthetic workbook encryption test';
+  await view.executeJavaScript(`(async () => {
+    document.querySelector('#download').click();
+    for (let attempt = 0; attempt < 120; attempt++) {
+      const option = document.querySelector('#encrypt-download');
+      if (option) {
+        option.click();
+        document.querySelector('#export-password').value = ${JSON.stringify(password)};
+        document.querySelector('#export-password-confirm').value = ${JSON.stringify(password)};
+        document.querySelector('#save-xlsx').click();
+        return;
+      }
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
+    throw new Error('The encrypted download controls did not open.');
+  })()`, true);
+  await downloaded;
+  const bytes = readFileSync(destination);
+  if (!bytes.subarray(0, 8).equals(Buffer.from('d0cf11e0a1b11ae1', 'hex'))) throw new Error('The downloaded file was not an encrypted Office container.');
+  const storage = await view.executeJavaScript(`(async () => {
+    const wait = async predicate => {
+      for (let attempt = 0; attempt < 160; attempt++) {
+        const state = predicate();
+        if (state) return state;
+        await new Promise(resolve => setTimeout(resolve, 50));
+      }
+      throw new Error(document.querySelector('#unlock-workbook [role=status]')?.textContent || 'Encrypted workbook verification did not finish.');
+    };
+    const file = document.querySelector('#file');
+    const raw = Uint8Array.from(atob(${JSON.stringify(bytes.toString('base64'))}), value => value.charCodeAt(0));
+    const transfer = new DataTransfer();
+    transfer.items.add(new File([raw], 'encrypted-smoke.xlsx'));
+    file.files = transfer.files;
+    file.dispatchEvent(new Event('change'));
+    const form = await wait(() => document.querySelector('#unlock-workbook'));
+    form.querySelector('input').value = 'Incorrect test password';
+    form.querySelector('button').click();
+    await wait(() => form.querySelector('[role=status]').textContent === 'The Excel file password is incorrect.' && !form.querySelector('button').disabled);
+    form.querySelector('input').value = ${JSON.stringify(password)};
+    form.querySelector('button').click();
+    await wait(() => document.querySelector('#save-state').textContent === 'Encrypted workbook · Session only');
+    const name = document.querySelector('#document-name');
+    name.value = 'Encrypted private draft';
+    name.dispatchEvent(new Event('change'));
+    await wait(() => document.querySelector('#save-state').textContent === 'Unsaved · Download encrypted workbook');
+    document.querySelector('#library').click();
+    await wait(() => document.querySelector('.workbook-list'));
+    const database = await new Promise((resolve, reject) => {
+      const request = indexedDB.open('clearcell');
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(request.error);
+    });
+    const read = store => new Promise((resolve, reject) => {
+      const request = database.transaction(store).objectStore(store).getAll();
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(request.error);
+    });
+    try {
+      const workbooks = await read('workbooks');
+      const sources = await read('sources');
+      return { workbooks: workbooks.map(result => result.workbook.name), sources: sources.map(result => result.name) };
+    } finally {
+      database.close();
+    }
+  })()`, true);
+  if (storage.workbooks.some(name => name === 'encrypted-smoke' || name === 'Encrypted private draft') || storage.sources.includes('encrypted-smoke.xlsx')) {
+    throw new Error('The encrypted workbook session was unexpectedly persisted to IndexedDB.');
   }
 }

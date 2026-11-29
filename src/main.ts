@@ -33,6 +33,8 @@ import { INTERCEPTOR_POINT, SheetInterceptorService, SheetsSelectionsService } f
 import { blankWorkbook, demoWorkbook, documentFor, parseDocument, uid, type Document, type Macro } from './model';
 import { getSource, listDocuments, loadLast, saveDocument, saveSource } from './storage';
 import { exportCsv, exportNotice, exportXlsx, importCsv, importXlsx } from './exchange';
+import { isCompoundFile } from './compound-file';
+import { runExcelEncryption } from './excel-encryption-client';
 import { exportSnapshot } from './export-snapshot';
 import { watchDataTables } from './what-if/live';
 import { isTransform, parseAutomation, runQuery, transforms, type PowerQuery, type QuerySpec, type Scalar, type StepQuery } from './analytics';
@@ -79,6 +81,7 @@ dialog.addEventListener('close', () => {
   modalSession = undefined;
 });
 let current: Document;
+let encryptedSource: File | undefined;
 let dirty = false;
 let timer: ReturnType<typeof setTimeout> | undefined;
 let saveQueue: Promise<void> = Promise.resolve();
@@ -127,12 +130,18 @@ function snapshot(): Document {
 
 function markDirty() {
   if (loading) return;
-  dirty = true; version++; $('#save-state').textContent = 'Saving on this device…';
+  dirty = true;
+  version++;
+  if (encryptedSource) {
+    $('#save-state').textContent = 'Unsaved · Download encrypted workbook';
+    return;
+  }
+  $('#save-state').textContent = 'Saving on this device…';
   clearTimeout(timer); timer = setTimeout(() => { void flush().catch(error); }, 600);
 }
 async function flush() {
   clearTimeout(timer);
-  if (!current || !dirty) { await saveQueue; return; }
+  if (!current || !dirty || encryptedSource) { await saveQueue; return; }
   const data = snapshot(); const revision = version;
   const task = saveQueue.catch(() => {}).then(() => saveDocument(data));
   saveQueue = task;
@@ -141,10 +150,11 @@ async function flush() {
     if (revision === version && current.workbook.id === data.workbook.id) { dirty = false; current = data; $('#save-state').textContent = 'Saved on this device'; }
   } catch (reason) { $('#save-state').textContent = 'Not saved · Download a backup'; throw reason; }
 }
-async function openDocument(document: Document) {
+async function openDocument(document: Document, protectedSource?: File) {
   await flush();
   const old = univerAPI.getActiveWorkbook();
-  if (old?.getId() === document.workbook.id) { closePanel(); return; }
+  if (old?.getId() === document.workbook.id) { closePanel(); return true; }
+  if (encryptedSource && dirty && !window.confirm('Discard the unsaved changes to the encrypted workbook?')) return false;
   loading = true;
   const data = document.workbook;
   // Univer clears its conditional-formatting calculation cache when any workbook closes.
@@ -160,7 +170,7 @@ async function openDocument(document: Document) {
   validationSelection?.dispose();
   if (old) univerAPI.disposeUnit(old.getId());
   if (deferred) univer.__getInjector().get(IResourceManagerService).loadResources(book.getId(), [deferred]);
-  current = document; version++; dirty = false;
+  current = document; encryptedSource = protectedSource; version++; dirty = false;
   nameInput.value = document.workbook.name;
   $('#notice').hidden = !document.warnings.length;
   $('#notice').textContent = document.warnings.length ? 'Imported with compatibility limits. Open Guide to review them; your original file is retained.' : '';
@@ -186,9 +196,13 @@ async function openDocument(document: Document) {
   validationSelection = { dispose: () => promptUpdates.unsubscribe() };
   updateValidationPrompt();
   liveTables = watchDataTables(univerAPI, book, error);
-  loading = false; closePanel(); markDirty(); await flush();
+  loading = false;
+  closePanel();
+  if (encryptedSource) $('#save-state').textContent = 'Encrypted workbook · Session only';
+  else { markDirty(); await flush(); }
   const active = book.getActiveSheet()?.getSheetId();
   if (active && current.workbook.sheets[active]?.custom?.[chartSheetKey] === true) renderCharts(active);
+  return true;
 }
 function download(data: BlobPart, filename: string, mime = 'application/octet-stream') {
   const blob = new Blob([data], { type: mime }); const url = URL.createObjectURL(blob);
@@ -271,25 +285,78 @@ function addOutput(name: string, rows: Scalar[][], hasHeader = true) {
   return created;
 }
 
-action('#new', async () => { await openDocument(documentFor(blankWorkbook())); toast('New workbook created. Your previous workbook is in Workbooks.'); });
-action('#sample', async () => { await openDocument(documentFor(demoWorkbook())); toast('Sample workbook created.'); });
+action('#new', async () => {
+  const previousWasEncrypted = Boolean(encryptedSource);
+  if (await openDocument(documentFor(blankWorkbook()))) {
+    toast(previousWasEncrypted ? 'New workbook created.' : 'New workbook created. Your previous workbook is in Workbooks.');
+  }
+});
+action('#sample', async () => { if (await openDocument(documentFor(demoWorkbook()))) toast('Sample workbook created.'); });
 action('.brand', async () => { $('#library').click(); });
 action('#open', () => $<HTMLInputElement>('#file').click());
 nameInput.addEventListener('change', () => { const name = nameInput.value.trim() || 'Untitled workbook'; nameInput.value = name; workbook().setName(name); markDirty(); });
 nameInput.addEventListener('keydown', e => { if (e.key === 'Enter') nameInput.blur(); });
+async function openWorkbookFile(file: File, plaintext?: ArrayBuffer, signal?: AbortSignal) {
+  const result = /\.xlsb?$/i.test(file.name) ? await (await import('./binary-excel')).importBinaryExcel(plaintext ?? await file.arrayBuffer(), file.name)
+    : /\.xls[xm]$/i.test(file.name) ? await importXlsx(plaintext ?? await file.arrayBuffer(), file.name)
+    : /\.(csv|tsv)$/i.test(file.name) ? importCsv(await file.text(), file.name)
+    : parseDocument(await file.text());
+  signal?.throwIfAborted();
+  if (!result.ok) throw new Error(result.error);
+  const document = result.value;
+  document.workbook.id = uid();
+  if (!await openDocument(document, plaintext ? file : undefined)) return false;
+  if (!plaintext) await saveSource(document.workbook.id, file);
+  toast(`Opened ${file.name}${document.warnings.length ? ' with compatibility limits' : ''}.`);
+  return true;
+}
+
+function unlockWorkbook(file: File) {
+  const signal = modal('Open encrypted workbook', `
+    <p>${escape(file.name)}</p>
+    <p>Edits stay in this session. Download an encrypted copy to save them.</p>
+    <form id="unlock-workbook">
+      <label>Password<input type="password" maxlength="255" autocomplete="off" autofocus></label>
+      <button class="primary full" type="submit">Unlock workbook</button>
+      <p class="compatibility-note" role="status"></p>
+    </form>
+  `);
+  const form = $<HTMLFormElement>('#unlock-workbook');
+  const input = form.querySelector('input')!;
+  const submit = form.querySelector('button')!;
+  const status = form.querySelector('[role="status"]')!;
+  signal.addEventListener('abort', () => { input.value = ''; }, { once: true });
+  form.addEventListener('submit', async event => {
+    event.preventDefault();
+    if (submit.disabled) return;
+    submit.disabled = true;
+    status.textContent = 'Unlocking workbook…';
+    const password = input.value;
+    input.value = '';
+    try {
+      const plaintext = await runExcelEncryption({ kind: 'decrypt', file, password }, signal);
+      if (await openWorkbookFile(file, plaintext, signal)) dialog.close();
+      else status.textContent = '';
+    } catch (reason) {
+      if (!signal.aborted) {
+        status.textContent = reason instanceof Error ? reason.message : String(reason);
+        input.focus();
+      }
+    } finally {
+      submit.disabled = false;
+    }
+  });
+}
+
 $<HTMLInputElement>('#file').addEventListener('change', async event => {
   const input = event.target as HTMLInputElement; const file = input.files?.[0]; input.value = ''; if (!file) return;
   try {
+    if (/\.xls[xmb]$/i.test(file.name) && isCompoundFile(new Uint8Array(await file.slice(0, 8).arrayBuffer()))) {
+      unlockWorkbook(file);
+      return;
+    }
     toast(`Opening ${file.name}…`);
-    const result = /\.xlsb?$/i.test(file.name) ? await (await import('./binary-excel')).importBinaryExcel(await file.arrayBuffer(), file.name)
-      : /\.xls[xm]$/i.test(file.name) ? await importXlsx(await file.arrayBuffer(), file.name)
-      : /\.(csv|tsv)$/i.test(file.name) ? importCsv(await file.text(), file.name)
-      : parseDocument(await file.text());
-    if (!result.ok) throw new Error(result.error);
-    result.value.workbook.id = uid();
-    await saveSource(result.value.workbook.id, file);
-    await openDocument(result.value);
-    toast(`Opened ${file.name}${result.value.warnings.length ? ' with compatibility limits' : ''}.`);
+    await openWorkbookFile(file);
   } catch (reason) { error(reason); }
 });
 
@@ -330,48 +397,84 @@ action('#print', async () => {
 
 action('#download', () => {
   const vba = current.vba;
+  const protectedSession = Boolean(encryptedSource);
   const hasPivots = Boolean(current.pivots?.some(pivot => workbook().getSheetBySheetId(pivot.sheetId)));
-  modal('Download workbook', `
-    <p>A Clearcell workbook retains the editor snapshot, charts, pivot definitions, data queries, the data model, saved VBA source, scenarios, and any imported VBA project.</p>
+  const signal = modal('Download workbook', `
+    ${protectedSession ? '<p>Save the changes from this session in a password-encrypted Excel workbook.</p>'
+      : '<p>A Clearcell workbook retains the editor snapshot, charts, pivot definitions, data queries, the data model, saved VBA source, scenarios, and any imported VBA project.</p>'}
+    ${protectedSession ? '' : '<label class="checkbox-label"><input id="encrypt-download" type="checkbox"> Encrypt the Excel download with a password</label>'}
+    <section id="export-password-options" ${protectedSession ? '' : 'hidden'}>
+      <label>Excel file password<input id="export-password" type="password" maxlength="255" autocomplete="new-password"></label>
+      <label>Confirm Excel file password<input id="export-password-confirm" type="password" maxlength="255" autocomplete="new-password"></label>
+    </section>
     <div class="format-options">
-      <button id="save-native"><strong>Clearcell workbook</strong><span>.clearcell · complete app data</span></button>
+      ${protectedSession ? '' : '<button id="save-native"><strong>Clearcell workbook</strong><span>.clearcell · complete app data</span></button>'}
       <button id="save-xlsx"><strong>Excel workbook</strong><span>.xlsx · macro-free</span></button>
       ${vba ? '<button id="save-xlsm"><strong>Excel macro-enabled workbook</strong><span>.xlsm · includes the imported VBA project</span></button>' : ''}
-      <button id="save-csv"><strong>CSV data</strong><span>.csv · active sheet values only</span></button>
+      ${protectedSession ? '' : '<button id="save-csv"><strong>CSV data</strong><span>.csv · active sheet values only</span></button>'}
     </div>
     ${hasPivots ? '<label class="checkbox-label"><input id="save-pivots" type="checkbox" checked> Include editable PivotTables in Excel exports</label>' : ''}
     <p class="fineprint">${exportNotice}</p>
     <p id="save-excel-error" class="compatibility-note" role="alert" hidden></p>
   `);
-  action('#save-native', async () => {
-    await liveTables?.settle();
-    download(JSON.stringify(snapshot()), filename('clearcell'), 'application/json');
-    dialog.close();
-    toast('Workbook download started.');
-  });
+  const encryptDownload = document.querySelector<HTMLInputElement>('#encrypt-download');
+  const passwordInput = $<HTMLInputElement>('#export-password');
+  const passwordConfirm = $<HTMLInputElement>('#export-password-confirm');
+  signal.addEventListener('abort', () => { passwordInput.value = ''; passwordConfirm.value = ''; }, { once: true });
+  encryptDownload?.addEventListener('change', () => { $('#export-password-options').hidden = !encryptDownload.checked; });
+  if (!protectedSession) {
+    action('#save-native', async () => {
+      await liveTables?.settle();
+      download(JSON.stringify(snapshot()), filename('clearcell'), 'application/json');
+      dialog.close();
+      toast('Workbook download started.');
+    });
+    action('#save-csv', () => {
+      download(exportCsv(snapshot().workbook, workbook().getActiveSheet().getSheetId()), filename('csv'), 'text/csv;charset=utf-8');
+      dialog.close();
+    });
+  }
   const saveExcel = (format: 'xlsx' | 'xlsm') => {
     const selector = `#save-${format}`;
     action(selector, async () => {
       const button = $<HTMLButtonElement>(selector);
       const feedback = $('#save-excel-error');
+      if (button.disabled) return;
       feedback.hidden = true;
       button.disabled = true;
       try {
+        let password: string | undefined;
+        if (protectedSession || encryptDownload?.checked) {
+          password = passwordInput.value;
+          if (!password) throw new Error('Enter a password for the Excel download.');
+          if (password !== passwordConfirm.value) throw new Error('The Excel file passwords do not match.');
+        }
         const name = filename(format);
         const pivots = $<HTMLInputElement>('#save-pivots')?.checked
           ? current.pivots?.filter(pivot => workbook().getSheetBySheetId(pivot.sheetId)) : undefined;
         await liveTables?.settle();
         const book = exportSnapshot(workbook());
+        const revision = version;
         const charts = current.charts.filter(chart => [...chartSheets(chart)].every(id => Object.hasOwn(book.sheets, id)));
-        const bytes = await exportXlsx(book, format === 'xlsm' ? vba : undefined, pivots, charts);
+        let bytes = await exportXlsx(book, format === 'xlsm' ? vba : undefined, pivots, charts);
+        if (password !== undefined) {
+          bytes = await runExcelEncryption({ kind: 'encrypt', bytes, password }, signal);
+        }
+        signal.throwIfAborted();
         const mime = format === 'xlsm' ? 'application/vnd.ms-excel.sheet.macroEnabled.12'
           : 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
         download(bytes, name, mime);
+        if (protectedSession && version === revision) {
+          dirty = false;
+          $('#save-state').textContent = 'Encrypted download started · Session only';
+        }
         dialog.close();
-        toast('Excel workbook download started.');
+        toast(password === undefined ? 'Excel workbook download started.' : 'Encrypted Excel workbook download started.');
       } catch (reason) {
-        feedback.textContent = reason instanceof Error ? reason.message : String(reason);
-        feedback.hidden = false;
+        if (!signal.aborted) {
+          feedback.textContent = reason instanceof Error ? reason.message : String(reason);
+          feedback.hidden = false;
+        }
       } finally {
         button.disabled = false;
       }
@@ -379,10 +482,6 @@ action('#download', () => {
   };
   saveExcel('xlsx');
   if (vba) saveExcel('xlsm');
-  action('#save-csv', () => {
-    download(exportCsv(snapshot().workbook, workbook().getActiveSheet().getSheetId()), filename('csv'), 'text/csv;charset=utf-8');
-    dialog.close();
-  });
 });
 action('#library', async () => {
   await flush(); const docs = await listDocuments();
@@ -1329,7 +1428,7 @@ function editValidationMessages() {
 
 action('#help', () => {
   modal('Room for every idea.', `<p>Clearcell is an independent spreadsheet application built on Univer. It is an early implementation, not a complete Microsoft Excel replacement.</p><div class="guide-grid"><section><h3>Make a workbook</h3><p>Double-click a cell to edit, or select it and type. Start a formula with =. Use the ribbon for formatting, filters, sorting, conditional formats, and validation. Use Data → Validation messages to edit an existing rule’s input prompt and alert. Right-click sheet tabs or row and column headers for more actions.</p></section><section><h3>Keep your work</h3><p>Changes autosave in this installation. Workbooks lists earlier files. Browser storage can be cleared, so download a .clearcell backup for durable portability.</p></section></div><h3>Compatibility</h3><p>Charts support column, line, and pie views. Pivot tables group a source selection by row and column fields, support five aggregates, and can copy results to a worksheet. Data queries run saved transformation steps and copy the current results to a new sheet. Automation supports explicit workbook actions.</p><p>Still open: writing edited source back into Excel VBA projects, broader VBA language and Excel object model support, Excel add-ins, advanced M functions and connectors, importing and exporting Excel Power Pivot models, full DAX coverage, external data connections, advanced Excel PivotTable layouts and slicers, full Solver report and method parity, complete Excel file fidelity, collaboration, and comprehensive function parity certification.</p>${current.warnings.map(w => `<p class="compatibility-note">${escape(w)}</p>`).join('')}<p class="fineprint">${exportNotice}</p><button id="download-source" class="quiet">Download original imported file</button>`);
-  action('#download-source', async () => { const source = await getSource(current.workbook.id); if (!source) throw new Error('This workbook has no original imported file.'); download(source, source.name, source.type); });
+  action('#download-source', async () => { const source = encryptedSource ?? await getSource(current.workbook.id); if (!source) throw new Error('This workbook has no original imported file.'); download(source, source.name, source.type); });
 });
 window.addEventListener('beforeunload', event => { if (dirty) { event.preventDefault(); event.returnValue = ''; } });
 document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') void flush().catch(error); });
