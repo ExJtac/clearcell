@@ -17,7 +17,8 @@ import { cellProtection, cellProtectionKey, loadExcelProtection, writeExcelProte
 import { loadExcelFilters, prepareExcelJsTables, supportsExcelFilter, workbookFilters, writeExcelFilters } from './xlsx-filters';
 import { readExcelConditional, writeExcelConditional } from './xlsx-conditional';
 import { readExcelPivots } from './xlsx-pivot/read';
-import { prepareExcelPivots, writeExcelPivots } from './xlsx-pivot/write';
+import { writeExcelPivots } from './xlsx-pivot/write';
+import { preparePivotReports } from './pivot-report';
 import type { PivotSpec } from './pivot';
 import { cellReference, readPart, sqrefRange, worksheetParts } from './xlsx-package';
 import { applyExcelArrayCaches, excelArrayMarker, extractExcelArrays, loadExcelArrays, readExcelArrayMetadata, writeExcelArrayMetadata, type ExcelArray } from './xlsx-arrays';
@@ -255,7 +256,7 @@ function exportStyle(style: IStyleData, target: ExcelJS.Cell) {
 }
 
 export async function exportXlsx(workbook: IWorkbookData, vba?: VbaProject, pivots: PivotSpec[] = [], charts: ChartSpec[] = [], queries: PowerQuery[] = []): Promise<ArrayBuffer> {
-  const { book: pivotBook, plans } = prepareExcelPivots(applyExcelArrayCaches(workbook), pivots);
+  const { book: pivotBook, plans } = preparePivotReports(applyExcelArrayCaches(workbook), pivots);
   const book = prepareExcelValidation(pivotBook);
   const queryTools = queries.length ? await import('./xlsx-query-export') : undefined;
   const queryPlan = await queryTools?.prepareExcelQueries(book, queries);

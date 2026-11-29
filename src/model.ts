@@ -85,8 +85,9 @@ function validSheetRange(source: Record<string, unknown>, sheets: Record<string,
     && Number(range.endColumn) >= Number(range.startColumn);
 }
 
-function validPivotDestination(destination: unknown, sheets: Record<string, unknown>): boolean {
+export function validPivotDestination(destination: unknown, sheets: Record<string, unknown>): destination is NonNullable<PivotSpec['destination']> {
   if (!record(destination) || !validSheetRange(destination, sheets)) return false;
+  if (destination.linked !== undefined && destination.linked !== true) return false;
   const { range, filterRange, sheetId } = destination;
   return filterRange === undefined || record(range) && record(filterRange)
     && validSheetRange({ sheetId, range: filterRange }, sheets)

@@ -327,6 +327,63 @@ async function testPivotSourceErrors(page) {
   await waitForCell(page, 1, 3, '#DIV/0!', 'Pivot errors', true, undefined, CellValueType.STRING);
 }
 
+async function testLinkedPivotReport(page) {
+  const rows = [['Area', 'Amount'], ['East', 4], ['East', 8], ['West', 6], ['West', 3]];
+  const cellData = Object.fromEntries(rows.map((row, r) => [r, Object.fromEntries(row.map((v, c) => [c, {
+    v, t: typeof v === 'number' ? CellValueType.NUMBER : CellValueType.STRING,
+  }]))]));
+  const source = {
+    format: 'clearcell', version: 1, updatedAt: new Date().toISOString(), warnings: [], charts: [],
+    workbook: {
+      id: 'pivot-linked-browser', name: 'Linked pivot', appVersion: '1.6.2', locale: 'enUS', styles: {}, sheetOrder: ['source'],
+      sheets: { source: { id: 'source', name: 'Source data', rowCount: 1000, columnCount: 52, cellData } },
+    },
+    pivots: [{ id: 'linked-pivot', title: 'Sales report', sheetId: 'source',
+      range: { startRow: 0, endRow: 4, startColumn: 0, endColumn: 1 }, rowField: 0, columnField: null,
+      valueField: 1, aggregate: 'sum', totals: true }],
+  };
+  const write = async steps => {
+    await page.locator('#automate').click();
+    await page.locator('#automation-code').fill(JSON.stringify(steps));
+    await page.locator('#automation-run').click();
+    await page.locator('#dialog').waitFor({ state: 'hidden' });
+  };
+  await page.locator('#file').setInputFiles({ name: 'Linked pivot.clearcell', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify(source)) });
+  await waitForCell(page, 1, 1, 4, 'Linked pivot');
+  await page.locator('#pivot').click();
+  await page.locator('#pivot-load').click();
+  await page.getByText('Linked worksheet Sales report', { exact: true }).waitFor();
+  await waitForCell(page, 1, 1, 12, 'Linked pivot', true);
+
+  await write([{ sheet: 'Source data', range: 'D2', action: 'set', values: [["=GETPIVOTDATA(\"Amount\",'Sales report'!A1,\"Area\",\"East\")"]] }]);
+  await waitForCell(page, 1, 3, 12, 'Linked pivot');
+  await write([{ sheet: 'Source data', range: 'B2', action: 'set', values: [[10]] }]);
+  await page.locator('#pivot-refresh').click();
+  await waitForCell(page, 1, 1, 18, 'Linked pivot', true);
+  await waitForCell(page, 1, 3, 18, 'Linked pivot');
+
+  await page.locator('#download').click();
+  const [download] = await Promise.all([page.waitForEvent('download'), page.locator('#save-xlsx').click()]);
+  const chunks = [];
+  for await (const chunk of await download.createReadStream()) chunks.push(chunk);
+  const excel = new ExcelJS.Workbook();
+  await excel.xlsx.load(Buffer.concat(chunks));
+  assert.deepEqual(excel.worksheets.map(sheet => sheet.name), ['Source data', 'Sales report']);
+  assert.equal(excel.getWorksheet('Sales report').getCell('B2').value, 18);
+  const bundle = await JSZip.loadAsync(Buffer.concat(chunks));
+  assert.ok(bundle.file('xl/pivotTables/pivotTable1.xml'));
+  await page.locator('#dialog').waitFor({ state: 'hidden' });
+
+  await write([
+    { sheet: 'Source data', range: 'A3', action: 'set', values: [['North']] },
+    { sheet: 'Sales report', range: 'B5', action: 'set', values: [['Reserved']] },
+  ]);
+  await page.locator('#pivot-refresh').click();
+  await page.locator('#toast').getByText('The PivotTable does not fit in its worksheet.', { exact: false }).waitFor();
+  await waitForCell(page, 4, 1, 'Reserved', 'Linked pivot', true);
+  await waitForCell(page, 1, 1, 18, 'Linked pivot', true);
+}
+
 async function openSpreadsheet(browser, url) {
   const page = await browser.newPage({ viewport: { width: 1440, height: 940 } });
   page.setDefaultTimeout(20_000);
@@ -563,6 +620,7 @@ async function testBrowser(browser, url, endpoint, source, arraySource, projectB
   const pivotPage = await openSpreadsheet(browser, url);
   await testPivotFilter(pivotPage);
   await testPivotSourceErrors(pivotPage);
+  await testLinkedPivotReport(pivotPage);
   await pivotPage.close();
 
   const queryPage = await openSpreadsheet(browser, url);

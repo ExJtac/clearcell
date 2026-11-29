@@ -47,6 +47,7 @@ import { pivotDateFieldFormats } from './pivot-dates';
 import { excelCellError, excelTextCellType, setExcelCellError } from './formulas/xlsx-errors';
 import { aggregates, buildPivot, maxPivotMeasures, pivotColumnFields, pivotItems, pivotMeasureNames, pivotRowFields, pivotSubtotalFunctions, summarizePivot, type Aggregate, type PivotMeasure, type PivotSpec, type PivotSubtotal } from './pivot';
 import { groupedPivotRows, isPivotDateGroupUnit, isPivotDayInterval, pivotDateGroupName, pivotDateGroupUnits, preparePivotDateGroups, type PivotDateGroup } from './pivot-date-groups';
+import { markPivotReport, pivotReportCells, pivotReportDestination, preparePivotReports } from './pivot-report';
 import { hasPivotDisplayBaseField, isPivotComparisonDisplay, isPivotResultError, isPivotValueDisplay, pivotDisplayNumberFormat, pivotValueDisplays, type PivotBaseItem } from './pivot-values';
 import { maxQueryFileBytes } from './queries/files';
 import { isProcedureName, parseVba } from './vba/parser';
@@ -58,6 +59,7 @@ import { showPrintSetup } from './print-ui';
 import { cellNote, noteKey } from './xlsx-notes';
 import { cellReference } from './xlsx-package';
 import { protectionReason, showProtection } from './protection-ui';
+import { applyWorksheetCells } from './worksheet-writes';
 import './style.css';
 
 Chart.register(...registerables);
@@ -136,9 +138,11 @@ function snapshot(book = workbook()): Document {
     ...current,
     workbook: data,
     charts: current.charts.filter(chart => [...chartSheets(chart)].every(sheetId => Object.hasOwn(data.sheets, sheetId))),
-    pivots: current.pivots?.filter(pivot => Object.hasOwn(data.sheets, pivot.sheetId)).map(pivot =>
-      pivot.destination && !Object.hasOwn(data.sheets, pivot.destination.sheetId) ? { ...pivot, destination: undefined } : pivot
-    ),
+    pivots: current.pivots?.filter(pivot => Object.hasOwn(data.sheets, pivot.sheetId)).map(pivot => {
+      if (!pivot.destination) return pivot;
+      if (!Object.hasOwn(data.sheets, pivot.destination.sheetId)) return { ...pivot, destination: undefined };
+      return { ...pivot, destination: pivotReportDestination(data, pivot) ?? pivot.destination };
+    }),
     queries: current.queries?.flatMap<QuerySpec>(query => {
       const source = Object.hasOwn(data.sheets, query.sheetId) ? query
         : query.language === 'm' && query.excelMember ? { ...query, sheetId: data.sheetOrder[0] } : undefined;
@@ -763,6 +767,34 @@ function editChart(existing?: ChartSpec) {
 }
 action('#chart', () => renderCharts());
 
+function loadPivotReport(pivot: PivotSpec) {
+  const book = workbook();
+  const before = book.save();
+  const sheetId = pivot.destination?.sheetId;
+  const previous = sheetId && Object.hasOwn(before.sheets, sheetId) ? pivotReportDestination(before, pivot) : undefined;
+  const target = sheetId && !Object.hasOwn(before.sheets, sheetId) ? { ...pivot, destination: undefined } : pivot;
+  const pivots = (current.pivots ?? []).map(item => item.id === pivot.id ? target : item);
+  const protectedRanges = sheetId ? univer.__getInjector().get(WorkbookTableService).tables(book.getId())
+    .filter(table => table.sheetId === sheetId).map(table => table.range) : [];
+  const { book: planned, plans: [plan] } = preparePivotReports(before, pivots, { pivotId: pivot.id, protectedRanges });
+  if (!plan) throw new Error('This PivotTable is no longer in the active workbook.');
+  const destination = { sheetId: plan.outputSheetId, range: plan.destination, filterRange: plan.filterRange, linked: true } as const;
+  const sheet = planned.sheets[plan.outputSheetId];
+  markPivotReport(sheet, pivot.id, destination);
+  if (previous) {
+    const output = book.getSheetBySheetId(previous.sheetId);
+    if (!output) throw new Error('The PivotTable worksheet is unavailable.');
+    const { range, value } = pivotReportCells(previous, destination, before.sheets[previous.sheetId], sheet);
+    if (!applyWorksheetCells(univerAPI, output, range, value)) throw new Error('The editor rejected the PivotTable refresh.');
+  } else {
+    book.insertSheet(plan.outputName, { sheet });
+  }
+  current.pivots = pivots.map(item => item.id === pivot.id ? { ...item, destination } : item);
+  markDirty();
+  showPivots(pivot.id);
+  toast(previous ? 'PivotTable worksheet refreshed.' : 'PivotTable loaded to a linked worksheet.');
+}
+
 function showPivots(activeId?: string) {
   const pivots = current.pivots ?? [];
   const active = pivots.find(pivot => pivot.id === activeId) ?? pivots[0];
@@ -797,6 +829,7 @@ function showPivots(activeId?: string) {
     });
   });
   if (!active) return;
+  const linkedSheet = active.destination && workbook().getSheetBySheetId(active.destination.sheetId);
   const saved = $<HTMLSelectElement>('#pivot-saved');
   saved.addEventListener('change', () => showPivots(saved.value));
   const preview = $('#pivot-preview');
@@ -818,7 +851,9 @@ function showPivots(activeId?: string) {
       </table></div>
       ${rows.length > 31 || rows[0].length > 12 ? '<p>Preview shows the first 30 results and 12 columns. Copy the complete result to a worksheet.</p>' : ''}
       <button id="pivot-copy" class="quiet full">Copy to new sheet</button>
+      ${linkedSheet ? `<p>Linked worksheet ${escape(linkedSheet.getSheetName())}</p>` : '<button id="pivot-load" class="primary full">Load to worksheet</button>'}
     `;
+    if (!linkedSheet) action('#pivot-load', () => loadPivotReport(active));
     action('#pivot-copy', () => {
       const { rows, displayed, errors } = pivotSourceData(active, formatFields);
       const { output, numberFormat, measureAt } = summarizePivot(rows, active, dateSystem, undefined, { dateFormats: displayed, errors });
@@ -838,12 +873,22 @@ function showPivots(activeId?: string) {
   }
   preview.insertAdjacentHTML('beforeend', `
     <div class="pivot-actions">
-      <button id="pivot-refresh" class="quiet">Refresh</button>
+      <button id="pivot-refresh" class="quiet">${linkedSheet ? 'Refresh worksheet' : 'Refresh'}</button>
       <button id="pivot-edit" class="quiet">Edit fields</button>
       <button id="pivot-remove" class="quiet">Remove</button>
+      ${linkedSheet ? '<button id="pivot-output" class="quiet">Go to worksheet</button><button id="pivot-unlink" class="quiet">Unlink worksheet</button>' : ''}
     </div>
   `);
-  action('#pivot-refresh', () => showPivots(active.id));
+  action('#pivot-refresh', () => linkedSheet ? loadPivotReport(active) : showPivots(active.id));
+  if (linkedSheet) {
+    action('#pivot-output', () => { linkedSheet.activate(); });
+    action('#pivot-unlink', () => {
+      current.pivots = pivots.map(pivot => pivot.id === active.id ? { ...active, destination: undefined } : pivot);
+      markDirty();
+      showPivots(active.id);
+      toast('PivotTable worksheet unlinked.');
+    });
+  }
   action('#pivot-edit', () => editPivot(active));
   action('#pivot-remove', () => {
     current.pivots = pivots.filter(pivot => pivot.id !== active.id);

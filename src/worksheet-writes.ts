@@ -1,4 +1,4 @@
-import { CellValueType, type ICellData } from '@univerjs/core';
+import { CellValueType, type ICellData, type IRange } from '@univerjs/core';
 import type { FUniver } from '@univerjs/core/facade';
 import { SetRangeValuesCommand, type ISetRangeValuesCommandParams } from '@univerjs/sheets';
 import type { FWorksheet } from '@univerjs/sheets/facade';
@@ -43,6 +43,10 @@ export function applyWorksheetWrites(api: FUniver, sheet: FWorksheet, writes: Wo
     (value[row] ??= {})[column] = { ...cell, p: null, si: null, ref: null, xf: null };
   }
 
+  return applyWorksheetCells(api, sheet, range, value);
+}
+
+export function applyWorksheetCells(api: FUniver, sheet: FWorksheet, range: IRange, value: Record<number, Record<number, ICellData>>) {
   // The normal editor command performs permission checks and records one Undo entry.
   return api.syncExecuteCommand<ISetRangeValuesCommandParams>(SetRangeValuesCommand.id, {
     unitId: sheet.getWorkbook().getUnitId(),

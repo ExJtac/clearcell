@@ -74,7 +74,7 @@ export type PivotSpec = PivotLayout & {
   title: string;
   sheetId: string;
   range: IRange;
-  destination?: { sheetId: string; range: IRange; filterRange?: IRange };
+  destination?: { sheetId: string; range: IRange; filterRange?: IRange; linked?: true };
 };
 
 export type PivotSourceErrors = ReadonlyMap<Scalar[], ReadonlyMap<number, string>>;

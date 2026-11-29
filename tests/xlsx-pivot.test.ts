@@ -5,6 +5,7 @@ import { expect, it, vi } from 'vitest';
 import { exportXlsx, importXlsx } from '../src/exchange';
 import { blankWorkbook, parseDocument } from '../src/model';
 import { buildPivot, summarizePivot, type PivotSpec } from '../src/pivot';
+import { markPivotReport, pivotReportDestination, preparePivotReports } from '../src/pivot-report';
 import { pivotDateFieldFormats, selectedPivotDate, type PivotDateOperator, type PivotDatePeriod } from '../src/pivot-dates';
 import { selectedPivotLabel, type PivotLabelOperator } from '../src/pivot-labels';
 
@@ -31,6 +32,29 @@ function fixture() {
   };
   return { book, pivot, second, grid };
 }
+
+it('plans only the requested worksheet report and uses the restored anchor bounds after Undo', () => {
+  const { book, pivot, second } = fixture();
+  const { book: first, plans } = preparePivotReports(book, [second, pivot], { pivotId: pivot.id });
+  expect(plans).toHaveLength(1);
+  expect(first.sheetOrder).toHaveLength(2);
+  const [{ outputSheetId, destination: range, filterRange }] = plans;
+  const destination = { sheetId: outputSheetId, range, filterRange, linked: true } as const;
+  const sheet = first.sheets[outputSheetId];
+  markPivotReport(sheet, pivot.id, destination);
+
+  // The saved definition can still contain the newer size after the worksheet cells have been undone.
+  const stale = { ...pivot, destination: { ...destination, range: { ...range, endRow: range.endRow + 1 } } };
+  expect(pivotReportDestination(first, stale)).toEqual(destination);
+  const again = preparePivotReports(first, [second, stale], { pivotId: pivot.id });
+  expect(again.book.sheetOrder).toEqual(first.sheetOrder);
+  expect(again.plans[0].destination).toEqual(range);
+
+  const anchor = sheet.cellData![range.startRow][range.startColumn];
+  sheet.cellData![range.startRow][range.startColumn] = { ...anchor, custom: undefined };
+  expect(() => preparePivotReports(first, [stale, second], { pivotId: pivot.id })).toThrow('anchor was cleared');
+  expect(preparePivotReports(first, [stale]).book.sheetOrder).toHaveLength(3);
+});
 
 it('groups native PivotTables into calendar periods without changing the raw dates or calculated measures', async () => {
   const book = blankWorkbook('Grouped sales');
