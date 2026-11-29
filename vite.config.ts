@@ -15,6 +15,7 @@ export default defineConfig({
   plugins: [{
     name: 'bundled-dependency-notices',
     generateBundle() {
+      this.emitFile({ type: 'asset', fileName: 'LICENSE.txt', source: readFileSync(new URL('./docs/LICENSE', import.meta.url), 'utf8') });
       const roots = new Set<string>();
       for (const id of this.getModuleIds()) {
         const offset = id.lastIndexOf('/node_modules/');

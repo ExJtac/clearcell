@@ -8,6 +8,8 @@ on:
         description: Build downloadable desktop installers
         type: boolean
         default: false
+permissions:
+  contents: read
 jobs:
   verify:
     strategy:
@@ -19,6 +21,8 @@ jobs:
       CSC_IDENTITY_AUTO_DISCOVERY: 'false'
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: Set the build location
         shell: bash
         run: echo "CLEARCELL_TEMP_DIR=$RUNNER_TEMP/clearcell" >> "$GITHUB_ENV"

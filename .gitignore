@@ -4,3 +4,8 @@ release/
 .cache*
 *.log
 .DS_Store
+.env
+.env.*
+*.p12
+*.pfx
+*.pem
