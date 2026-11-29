@@ -113,10 +113,21 @@ async function openSpreadsheet(browser, url) {
   return page;
 }
 
+async function openNewQuery(page) {
+  await page.locator('#m-query-new').click();
+  const editor = page.locator('dialog[open] #m-query-source');
+  try {
+    await editor.waitFor();
+  } catch (cause) {
+    const toast = await page.locator('#toast').textContent();
+    throw new Error(`The Power Query editor did not open. Last status: ${toast}`, { cause });
+  }
+  return editor;
+}
+
 async function testLocalQuery(page) {
   await page.locator('#transform').click();
-  await page.locator('#m-query-new').click();
-  await page.locator('#m-query-source').fill(`let
+  await (await openNewQuery(page)).fill(`let
     File = File.Contents("exports/orders.csv"),
     Csv = Csv.Document(File),
     Headers = Table.PromoteHeaders(Csv)
@@ -149,16 +160,14 @@ async function testLocalQuery(page) {
 
   const excel = new ExcelJS.Workbook();
   excel.addWorksheet('Inventory').addRows([['Name', 'Count'], ['Hawthorn', 27]]);
-  await page.locator('#m-query-new').click();
-  await page.locator('#m-query-source').fill('Excel.Workbook(File.Contents("exports/inventory.xlsx"), true){[Item="Inventory",Kind="Sheet"]}[Data]');
+  await (await openNewQuery(page)).fill('Excel.Workbook(File.Contents("exports/inventory.xlsx"), true){[Item="Inventory",Kind="Sheet"]}[Data]');
   await page.locator('#query-save').click();
   await attach('exports/inventory.xlsx', await excel.xlsx.writeBuffer(), 'inventory.xlsx', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
   await page.locator('#query-load').click();
   await waitForCell(page, 1, 0, 'Hawthorn', undefined, true);
   await waitForCell(page, 1, 1, 27, undefined, true);
 
-  await page.locator('#m-query-new').click();
-  await page.locator('#m-query-source').fill('Table.FromRecords(Json.Document(File.Contents("exports/pick.json"))[items])');
+  await (await openNewQuery(page)).fill('Table.FromRecords(Json.Document(File.Contents("exports/pick.json"))[items])');
   await page.locator('#query-save').click();
   await attach('exports/pick.json', '{"items":[{"Product":"Wisteria","Quantity":16}]}', 'pick.json', 'application/json');
   await page.locator('#query-load').click();
@@ -167,8 +176,7 @@ async function testLocalQuery(page) {
 }
 
 async function testWebQuery(page, endpoint) {
-  await page.locator('#m-query-new').click();
-  await page.locator('#m-query-source').fill(`Table.FromRecords(Json.Document(Web.Contents("${endpoint}/api", [RelativePath="inventory", Query=[name="Lilac & Fern"]]))[items])`);
+  await (await openNewQuery(page)).fill(`Table.FromRecords(Json.Document(Web.Contents("${endpoint}/api", [RelativePath="inventory", Query=[name="Lilac & Fern"]]))[items])`);
   await page.locator('#query-save').click();
   await page.locator('#query-load').click();
   await waitForCell(page, 1, 0, 'Lilac & Fern', undefined, true);
@@ -183,8 +191,7 @@ async function testWebQuery(page, endpoint) {
 }
 
 async function testQueryDates(page) {
-  await page.locator('#m-query-new').click();
-  await page.locator('#m-query-source').fill('Table.TransformColumnTypes(#table({"Due"}, {{"29/02/2024"}}), {{"Due",type date}}, "en-GB")');
+  await (await openNewQuery(page)).fill('Table.TransformColumnTypes(#table({"Due"}, {{"29/02/2024"}}), {{"Due",type date}}, "en-GB")');
   await page.locator('#query-save').click();
   await page.getByRole('button', { name: 'Load to worksheet' }).click();
   await waitForCell(page, 1, 0, 45351, undefined, true, 'yyyy-mm-dd');
@@ -193,6 +200,58 @@ async function testQueryDates(page) {
   await page.locator('#query-save').click();
   await page.getByRole('button', { name: 'Refresh output worksheet' }).click();
   await waitForCell(page, 1, 0, 7, undefined, true, null);
+}
+
+async function testQueryReshape(page) {
+  await (await openNewQuery(page)).fill(`let
+    Wide = #table({"Location", "January", "February"}, {{"North", 17, null}, {"North", 49, 29}}),
+    Long = Table.UnpivotOtherColumns(Wide, {"Location"}, "Month", "Units")
+  in Table.Pivot(Long, List.Distinct(Long[Month]), "Month", "Units", List.Sum)`);
+  await page.locator('#query-save').click();
+  await page.getByRole('button', { name: 'Load to worksheet' }).click();
+  await waitForCell(page, 1, 0, 'North', undefined, true);
+  await waitForCell(page, 1, 1, 66, undefined, true);
+  await waitForCell(page, 1, 2, 29, undefined, true);
+}
+
+async function testEncryptedDownload(page) {
+  const password = 'Synthetic browser encryption test';
+  await page.locator('#download').click();
+  await page.locator('#encrypt-download').check();
+  await page.locator('#export-password').fill(password);
+  await page.locator('#export-password-confirm').fill(password);
+  const [download] = await Promise.all([
+    page.waitForEvent('download'),
+    page.locator('#save-xlsx').click(),
+  ]);
+  const chunks = [];
+  for await (const chunk of await download.createReadStream()) chunks.push(chunk);
+  const bytes = Buffer.concat(chunks);
+  assert.equal(bytes.subarray(0, 8).toString('hex'), 'd0cf11e0a1b11ae1');
+  await page.locator('#file').setInputFiles({
+    name: 'Encrypted browser workbook.xlsx', mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', buffer: bytes,
+  });
+  const unlock = page.locator('#unlock-workbook');
+  await unlock.locator('input').fill('Incorrect test password');
+  await unlock.getByRole('button', { name: 'Unlock workbook' }).click();
+  await unlock.getByRole('status').getByText('The Excel file password is incorrect.', { exact: true }).waitFor();
+  await unlock.locator('input').fill(password);
+  await unlock.getByRole('button', { name: 'Unlock workbook' }).click();
+  const state = page.locator('#save-state');
+  try {
+    await state.getByText('Encrypted workbook · Session only', { exact: true }).waitFor();
+  } catch (cause) {
+    const [saveStatus, toast, passwordStatus, name] = await Promise.all([
+      state.textContent(), page.locator('#toast').textContent(), unlock.getByRole('status').textContent({ timeout: 3000 }).catch(() => ''),
+      page.locator('#document-name').inputValue(),
+    ]);
+    throw new Error(`Encrypted workbook did not finish opening. ${JSON.stringify({ saveStatus, toast, passwordStatus, name })}`, { cause });
+  }
+  const workbookName = page.locator('#document-name');
+  assert.equal(await workbookName.inputValue(), 'Encrypted browser workbook');
+  await workbookName.fill('Encrypted browser draft');
+  await workbookName.press('Enter');
+  await state.getByText('Unsaved · Download encrypted workbook', { exact: true }).waitFor();
 }
 
 async function testBrowser(browser, url, endpoint, source, arraySource, projectBytes) {
@@ -210,7 +269,12 @@ async function testBrowser(browser, url, endpoint, source, arraySource, projectB
   await testLocalQuery(queryPage);
   await testWebQuery(queryPage, endpoint);
   await testQueryDates(queryPage);
+  await testQueryReshape(queryPage);
   await queryPage.close();
+
+  const encryptedPage = await openSpreadsheet(browser, url);
+  await testEncryptedDownload(encryptedPage);
+  await encryptedPage.close();
 
   const page = await openSpreadsheet(browser, url);
   await page.locator('#file').setInputFiles({ name: 'VBA workbook.xlsm', mimeType: 'application/vnd.ms-excel.sheet.macroEnabled.12', buffer: source });
@@ -269,7 +333,7 @@ try {
     const browser = await browsers[name].launch();
     try {
       await testBrowser(browser, url, endpoint, source, arraySource, projectBytes);
-      console.log(`${name} ${browser.version()} passed formulas, spill references, autosave, PivotTable filters and percentages, Power Query file and web refresh and worksheet dates, XLSM import, embedded VBA and XLSM export.`);
+      console.log(`${name} ${browser.version()} passed formulas, spill references, autosave, PivotTable filters and percentages, Power Query file and web refresh, worksheet dates, and reshaping, XLSM import, embedded VBA, XLSM export, and encrypted Excel exchange.`);
     } finally {
       await browser.close();
     }

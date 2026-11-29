@@ -6,6 +6,33 @@ import { evaluatePowerQuery as evaluateOutput } from '../src/power-query';
 
 const evaluatePowerQuery = async (...args: Parameters<typeof evaluateOutput>) => (await evaluateOutput(...args)).rows;
 
+it('un-pivots a wide worksheet and pivots dynamic attribute columns with an aggregation', async () => {
+  const source = `let
+    Wide = #table({"Region", "January", "February"}, {{"West", 10, null}, {"East", 12, 4}, {"West", 8, 3}}),
+    Long = Table.UnpivotOtherColumns(Wide, {"Region"}, "Month", "Volume"),
+    Months = List.Distinct(Long[Month]),
+    Result = Table.Pivot(Long, Months & {"March"}, "Month", "Volume", List.Sum)
+  in Result`;
+  await expect(evaluatePowerQuery(source, [], false)).resolves.toEqual([
+    ['Region', 'January', 'February', 'March'], ['West', 18, 3, null], ['East', 12, 4, null],
+  ]);
+  const long = `Table.Unpivot(#table({"key","a","b","c"}, {{"x",1,null,3}, {"y",2,4,null}}), {"a","b","c"}, "Attribute", "Value")`;
+  await expect(evaluatePowerQuery(long, [], false)).resolves.toEqual([
+    ['key', 'Attribute', 'Value'], ['x', 'a', 1], ['x', 'c', 3], ['y', 'a', 2], ['y', 'b', 4],
+  ]);
+});
+
+it('aggregates repeated pivot values and reports ambiguous values without an aggregator', async () => {
+  const values = 'Table.FromRecords({[Key="x", Attribute="a", Value=1], [Key="x", Attribute="c", Value=3], [Key="x", Attribute="c", Value=5], [Key="y", Attribute="a", Value=2], [Key="y", Attribute="b", Value=4]})';
+  const pivot = `Table.Pivot(${values}, {"a","b","c"}, "Attribute", "Value"`;
+  await expect(evaluatePowerQuery(`${pivot}, List.Max)`, [], false)).resolves.toEqual([
+    ['Key', 'a', 'b', 'c'], ['x', 1, null, 5], ['y', 2, 4, null],
+  ]);
+  await expect(evaluatePowerQuery(`${pivot})`, [], false)).rejects.toThrow('Choose an aggregation function');
+  await expect(evaluatePowerQuery('Table.FromList({List.Min({null, 3, 2}, 0, null, false), List.Max({}, 7)}, Splitter.SplitByNothing())', [], false))
+    .resolves.toEqual([['Column1'], [2], [7]]);
+});
+
 it('converts regional dates, groups identical dates and writes both Excel date systems', async () => {
   const source = `let
     Raw = #table({"Due", "Amount"}, {{"29/02/2024", 8}, {"30/01/2024", 6}, {"2024-02-29", 12}}),

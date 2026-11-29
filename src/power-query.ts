@@ -327,7 +327,17 @@ function temporalOperator(operator: string, left: Value, right: Value): Value {
   throw new Error(`Operator "${operator}" does not apply to these date, time, or duration values.`);
 }
 
-function binary(operator: string, left: Value, right: Value): Value {
+function binary(operator: string, left: Value, right: Value, tick: (count?: number) => void): Value {
+  if (operator === '&') {
+    if (Array.isArray(left) && Array.isArray(right)) {
+      tick(left.length + right.length);
+      return [...left, ...right];
+    }
+    if (left instanceof Map && right instanceof Map) {
+      tick(left.size + right.size);
+      return new Map([...left, ...right]);
+    }
+  }
   if (operator === 'and' || operator === 'or') {
     const a = left === null ? null : logical(left);
     const b = right === null ? null : logical(right);
@@ -527,7 +537,7 @@ function evaluator() {
         const op = node.operatorConstant.constantKind;
         const left = evaluate(node.left, environment);
         if ((op === 'and' && left === false) || (op === 'or' && left === true)) return left;
-        return binary(op, left, evaluate(node.right, environment));
+        return binary(op, left, evaluate(node.right, environment), tick);
       }
       default: throw new Error(`Unsupported Power Query expression "${node.kind}".`);
     }
@@ -936,6 +946,70 @@ function evaluateParsedQuery(
 
   const columnNames = (value: Value) => typeof value === 'string' ? [value] : list(value).map(text);
   const keyOf = (row: Value[], indexes: number[]) => JSON.stringify(indexes.map(index => scalarKey(row[index])));
+  for (const [name, invert] of [['Table.Unpivot', false], ['Table.UnpivotOtherColumns', true]] as const) {
+    bind(name, 4, ([input, selected, attribute, value]) => {
+      const source = table(input);
+      const chosen = list(selected).map(column => indexOf(source, text(column)));
+      const selectedIndexes = new Set(chosen);
+      if (chosen.length !== selectedIndexes.size) throw new Error('Select each column once to unpivot.');
+      const remaining = source.columns.flatMap((_, index) => selectedIndexes.has(index) ? [] : [index]);
+      const fixed = invert ? chosen : remaining;
+      const changed = invert ? remaining : chosen;
+      const columns = [...fixed.map(index => source.columns[index]), text(attribute), text(value)];
+      const rows: Value[][] = [];
+      tick(source.rows.length * Math.max(1, changed.length));
+      for (const row of source.rows) {
+        for (const index of changed) {
+          if (row[index] === null) continue;
+          checkTableSize(columns.length, rows.length + 1);
+          tick(columns.length);
+          rows.push([...fixed.map(index => row[index]), source.columns[index], row[index]]);
+        }
+      }
+      return makeTable(columns, rows);
+    });
+  }
+  bind('Table.Pivot', [4, 5], ([input, requested, attribute, value, aggregation]) => {
+    const source = table(input);
+    const attributeIndex = indexOf(source, text(attribute));
+    const valueIndex = indexOf(source, text(value));
+    if (attributeIndex === valueIndex) throw new Error('Use different columns for the pivot attributes and values.');
+    const keys = source.columns.flatMap((_, index) => index === attributeIndex || index === valueIndex ? [] : [index]);
+    const names = list(requested).map(text);
+    const columns = [...keys.map(index => source.columns[index]), ...names];
+    checkTableSize(columns.length, 0);
+    const destination = new Map(names.map((name, index) => [name, index]));
+    const groups = new Map<string, { fields: Value[]; values: Map<number, Value[]> }>();
+    const aggregate = aggregation == null ? undefined : callable(aggregation);
+    for (const row of source.rows) {
+      tick(keys.length + 1);
+      const key = keyOf(row, keys);
+      let group = groups.get(key);
+      if (!group) {
+        checkTableSize(columns.length, groups.size + 1);
+        group = { fields: keys.map(index => row[index]), values: new Map() };
+        groups.set(key, group);
+      }
+      const label = row[attributeIndex];
+      const index = label === null ? undefined : destination.get(text(label));
+      if (index === undefined) continue;
+      const items = group.values.get(index);
+      if (!items) group.values.set(index, [row[valueIndex]]);
+      else {
+        if (!aggregate) throw new Error(`More than one value matched the pivot column "${names[index]}". Choose an aggregation function.`);
+        items.push(row[valueIndex]);
+      }
+    }
+    tick(columns.length * groups.size);
+    return makeTable(columns, [...groups.values()].map(group => [
+      ...group.fields,
+      ...names.map((_, index) => {
+        const values = group.values.get(index);
+        if (!values) return null;
+        return aggregate ? aggregate([values]) : values[0];
+      }),
+    ]));
+  });
   bind('Table.Combine', [1, 2], ([input, requested]) => {
     const sources = list(input).map(table);
     const columns = requested === undefined ? [...new Set(sources.flatMap(source => source.columns))] : columnNames(requested);
@@ -1160,6 +1234,31 @@ function evaluateParsedQuery(
     const test = callable(predicate);
     return list(input).filter(value => { tick(); const match = test([value]); return match !== null && logical(match); });
   });
+  bind('List.Distinct', [1, 2], ([input, criteria]) => {
+    const seen = new Set<string>();
+    const select = criteria == null ? undefined : callable(criteria);
+    return list(input).filter(value => {
+      tick();
+      const key = JSON.stringify(scalarKey(select ? select([value]) : value));
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
+  });
+  for (const [name, direction] of [['List.Max', 1], ['List.Min', -1]] as const) {
+    bind(name, [1, 4], ([input, fallback, criteria, includeNulls]) => {
+      const select = criteria == null ? undefined : callable(criteria);
+      const allowNull = includeNulls == null || logical(includeNulls);
+      let selected: { value: Value; key: Value } | undefined;
+      for (const value of list(input)) {
+        tick();
+        if (value === null && !allowNull) continue;
+        const key = select ? select([value]) : value;
+        if (!selected || compareScalars(key, selected.key) * direction > 0) selected = { value, key };
+      }
+      return selected ? selected.value : fallback ?? null;
+    });
+  }
   for (const name of ['List.Sum', 'List.Average'] as const) bind(name, 1, ([input]) => {
     const values = list(input).filter(value => value !== null);
     tick(values.length);
