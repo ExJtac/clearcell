@@ -251,6 +251,36 @@ it('refreshes a linked query range in one undoable edit without overwriting adja
   expect(sheet.getRange('A1').getCellData()?.custom).toEqual(queryOutputMetadata('produce', source));
 });
 
+it('preserves typed query dates in worksheet formulas, XLSX export, and refresh undo', async () => {
+  const api = startEngine();
+  const workbook = api.createWorkbook(blankWorkbook());
+  const sheet = workbook.getActiveSheet();
+  const load = { sheetId: sheet.getSheetId(), row: 0, column: 0 };
+  const initial = [['Due', 'Other'], [45351, 22]];
+  applyWorksheetWrites(api, sheet, [
+    { row: 0, column: 0, kind: 'value', value: 'Due', custom: queryOutputMetadata('dates', initial) },
+    { row: 0, column: 1, kind: 'value', value: 'Other' },
+    { row: 1, column: 0, kind: 'value', value: 45351 },
+    { row: 1, column: 1, kind: 'value', value: 22, numberFormat: '0.00' },
+    { row: 0, column: 3, kind: 'formula', formula: '=DAY(A2)' },
+  ]);
+  refreshQueryOutput(api, sheet, load, 'dates', initial, undefined, (row, col) => row === 1 && col === 0 ? 'yyyy-mm-dd' : undefined);
+  await expect.poll(() => sheet.getRange('D1').getValue()).toBe(29);
+  expect(sheet.getRange('A2').getNumberFormat()).toBe('yyyy-mm-dd');
+  expect(sheet.getRange('B2').getNumberFormat()).toBe('0.00');
+  const excel = new ExcelJS.Workbook();
+  await excel.xlsx.load(await exportXlsx(exportSnapshot(workbook)));
+  expect(excel.worksheets[0].getCell('A2').value).toEqual(new Date('2024-02-29T00:00:00Z'));
+  expect(excel.worksheets[0].getCell('A2').numFmt).toBe('yyyy-mm-dd');
+  refreshQueryOutput(api, sheet, load, 'dates', [['Count', 'Other'], [25, 23]]);
+  expect(sheet.getRange('A2').getValue()).toBe(25);
+  expect(sheet.getRange('A2').getNumberFormat()).not.toBe('yyyy-mm-dd');
+  expect(sheet.getRange('B2').getNumberFormat()).toBe('0.00');
+  workbook.undo();
+  await expect.poll(() => sheet.getRange('A2').getValue()).toBe(45351);
+  expect(sheet.getRange('A2').getNumberFormat()).toBe('yyyy-mm-dd');
+});
+
 it('resizes an imported query table with its worksheet values and restores both with one Undo', async () => {
   const api = startEngine();
   const workbook = api.createWorkbook(blankWorkbook());

@@ -1,5 +1,5 @@
 import { createUniver, LocaleType, mergeLocales } from '@univerjs/presets';
-import { CellValueType, CommandType, DataValidationErrorStyle, ICommandService, IResourceManagerService, IUndoRedoService, numfmt, Rectangle, type ICellData, type IRange, type IWorksheetData } from '@univerjs/core';
+import { CellValueType, CommandType, DataValidationErrorStyle, DateSystem, ICommandService, IResourceManagerService, IUndoRedoService, numfmt, Rectangle, type ICellData, type IRange, type IWorksheetData } from '@univerjs/core';
 import { CalculationMode } from '@univerjs/sheets-formula';
 import { deserializeRangeWithSheet, FormulaDataModel, isReferenceStringWithEffectiveColumn } from '@univerjs/engine-formula';
 import { UniverSheetsCorePreset } from '@univerjs/preset-sheets-core';
@@ -40,7 +40,7 @@ import { exportSnapshot } from './export-snapshot';
 import { ClearcellSpillPlugin } from './formulas/spill';
 import { watchDataTables } from './what-if/live';
 import { isTransform, parseAutomation, runQuery, transforms, type PowerQuery, type QuerySpec, type Scalar, type StepQuery } from './analytics';
-import { queryOutputMetadata, refreshQueryOutput } from './queries/load';
+import { queryNumberFormatKey, queryOutputMetadata, refreshQueryOutput, type QueryOutput } from './queries/load';
 import { bindPivotFilters, bindPivotLabelFilters, bindPivotValueFilters } from './pivot-filters-ui';
 import { aggregates, buildPivot, maxPivotMeasures, pivotMeasureNames, summarizePivot, type Aggregate, type PivotMeasure, type PivotSpec, type PivotSubtotal } from './pivot';
 import { isPivotValueDisplay, pivotValueDisplays } from './pivot-values';
@@ -274,8 +274,8 @@ function selected() {
   return { range, values: rangeValues(sheetId, range.getRange()), sheetId };
 }
 
-type OutputOptions = { hasHeader?: boolean; anchorCustom?: ICellData['custom']; numberFormat?: (row: number, column: number) => string | undefined };
-function addOutput(name: string, rows: Scalar[][], { hasHeader = true, anchorCustom, numberFormat }: OutputOptions = {}) {
+type OutputOptions = { hasHeader?: boolean; linkedQueryId?: string; numberFormat?: QueryOutput['numberFormat'] };
+function addOutput(name: string, rows: Scalar[][], { hasHeader = true, linkedQueryId, numberFormat }: OutputOptions = {}) {
   if (!rows.length || !rows[0].length) throw new Error('No output rows.');
   const book = workbook();
   const names = new Set(book.getSheets().map(sheet => sheet.getSheetName().toLowerCase()));
@@ -293,11 +293,15 @@ function addOutput(name: string, rows: Scalar[][], { hasHeader = true, anchorCus
         : typeof value === 'boolean' ? CellValueType.BOOLEAN : CellValueType.STRING;
       const format = typeof value === 'number' ? numberFormat?.(r, c) : undefined;
       const style = hasHeader && r === 0 ? { bl: 1 as const } : format ? { n: { pattern: format } } : undefined;
-      cells[c] = { v: value, t, ...(style ? { s: style } : {}) };
+      cells[c] = {
+        v: value, t,
+        ...(style ? { s: style } : {}),
+        ...(format && linkedQueryId ? { custom: { [queryNumberFormatKey]: format } } : {}),
+      };
     });
     cellData[r] = cells;
   });
-  if (anchorCustom) cellData[0][0] = { ...cellData[0][0], custom: anchorCustom };
+  if (linkedQueryId) cellData[0][0] = { ...cellData[0][0], custom: queryOutputMetadata(linkedQueryId, rows) };
   const created = book.insertSheet(`${name} ${index}`, {
     sheet: { cellData, columnData, rowCount: Math.max(1000, rows.length), columnCount: Math.max(52, width) },
   });
@@ -1140,7 +1144,7 @@ function showQueries(activeId?: string) {
     try {
       const source = active.language === 'm' && active.excelMember ? [[null]] : rangeValues(active.sheetId, active.range);
       const isM = active.language === 'm';
-      let rows: Scalar[][];
+      let result: QueryOutput;
       if (isM) {
         const { evaluatePowerQuery } = await import('./power-query');
         if (workbook().getId() !== bookId) throw new Error('The active workbook changed during the query.');
@@ -1149,24 +1153,26 @@ function showQueries(activeId?: string) {
           query.language === 'm' && query.excelMember?.group === member.group
             ? [[query.excelMember.name, query.source] as const] : [])) } : undefined;
         const files = new Map([...localQueryFiles].map(([name, file]) => [name, file.bytes]));
-        rows = await evaluatePowerQuery(active.source, source, active.hasHeader, namedQuerySources(), section, files, request.signal);
+        const date1904 = workbook().getWorkbook().getDateSystem() === DateSystem.Date1904;
+        result = await evaluatePowerQuery(active.source, source, active.hasHeader, namedQuerySources(), section, files, { signal: request.signal, date1904 });
       } else {
-        rows = runQuery(source, active);
+        result = { rows: runQuery(source, active) };
       }
+      const { rows, numberFormat } = result;
       if (request.signal.aborted || !runButton.isConnected) return;
       if (workbook().getId() !== bookId) throw new Error('The active workbook changed during the query.');
       if (!linked) {
-        addOutput('Query', rows, { hasHeader: isM || active.hasHeader });
+        addOutput('Query', rows, { hasHeader: isM || active.hasHeader, numberFormat });
         toast('Query results copied to a new worksheet.');
       } else if (load && outputSheet) {
         const injector = univer.__getInjector();
         refreshQueryOutput(univerAPI, outputSheet, load, active.id, rows, {
           tables: injector.get(WorkbookTableService), interceptors: injector.get(SheetInterceptorService),
-        });
+        }, numberFormat);
         markDirty();
         toast('Query output refreshed.');
       } else {
-        const created = addOutput('Query', rows, { hasHeader: isM || active.hasHeader, anchorCustom: queryOutputMetadata(active.id, rows) });
+        const created = addOutput('Query', rows, { hasHeader: isM || active.hasHeader, linkedQueryId: active.id, numberFormat });
         storeQuery({ ...active, load: { sheetId: created.getSheetId(), row: 0, column: 0 } });
         showQueries(active.id);
         toast('Query output loaded to a worksheet.');

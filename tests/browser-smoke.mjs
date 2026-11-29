@@ -34,8 +34,8 @@ async function arrayWorkbook() {
   return Buffer.from(await workbook.xlsx.writeBuffer());
 }
 
-async function waitForCell(page, row, column, value, name, anySheet = false) {
-  await page.waitForFunction(async ({ row, column, value, name, anySheet }) => {
+async function waitForCell(page, row, column, value, name, anySheet = false, format) {
+  await page.waitForFunction(async ({ row, column, value, name, anySheet, format }) => {
     const database = await new Promise((resolve, reject) => {
       const request = indexedDB.open('clearcell');
       request.onsuccess = () => resolve(request.result);
@@ -49,12 +49,16 @@ async function waitForCell(page, row, column, value, name, anySheet = false) {
       });
       return workbooks.some(({ workbook }) => {
         const sheetIds = anySheet ? workbook.sheetOrder : workbook.sheetOrder.slice(0, 1);
-        return (!name || workbook.name === name) && sheetIds.some(id => workbook.sheets[id].cellData?.[row]?.[column]?.v === value);
+        return (!name || workbook.name === name) && sheetIds.some(id => {
+          const cell = workbook.sheets[id].cellData?.[row]?.[column];
+          const style = typeof cell?.s === 'string' ? workbook.styles[cell.s] : cell?.s;
+          return cell?.v === value && (format === undefined || (style?.n?.pattern ?? null) === format);
+        });
       });
     } finally {
       database.close();
     }
-  }, { row, column, value, name, anySheet });
+  }, { row, column, value, name, anySheet, format });
 }
 
 async function testPivotFilter(page) {
@@ -178,6 +182,19 @@ async function testWebQuery(page, endpoint) {
   await waitForCell(page, 1, 1, 42, undefined, true);
 }
 
+async function testQueryDates(page) {
+  await page.locator('#m-query-new').click();
+  await page.locator('#m-query-source').fill('Table.TransformColumnTypes(#table({"Due"}, {{"29/02/2024"}}), {{"Due",type date}}, "en-GB")');
+  await page.locator('#query-save').click();
+  await page.getByRole('button', { name: 'Load to worksheet' }).click();
+  await waitForCell(page, 1, 0, 45351, undefined, true, 'yyyy-mm-dd');
+  await page.locator('#query-edit').click();
+  await page.locator('#m-query-source').fill('#table({"Count"}, {{7}})');
+  await page.locator('#query-save').click();
+  await page.getByRole('button', { name: 'Refresh output worksheet' }).click();
+  await waitForCell(page, 1, 0, 7, undefined, true, null);
+}
+
 async function testBrowser(browser, url, endpoint, source, arraySource, projectBytes) {
   const formulaPage = await openSpreadsheet(browser, url);
   await waitForCell(formulaPage, 7, 4, 144300);
@@ -192,6 +209,7 @@ async function testBrowser(browser, url, endpoint, source, arraySource, projectB
   const queryPage = await openSpreadsheet(browser, url);
   await testLocalQuery(queryPage);
   await testWebQuery(queryPage, endpoint);
+  await testQueryDates(queryPage);
   await queryPage.close();
 
   const page = await openSpreadsheet(browser, url);
@@ -251,7 +269,7 @@ try {
     const browser = await browsers[name].launch();
     try {
       await testBrowser(browser, url, endpoint, source, arraySource, projectBytes);
-      console.log(`${name} ${browser.version()} passed formulas, spill references, autosave, PivotTable filters and percentages, Power Query file and web refresh, XLSM import, embedded VBA and XLSM export.`);
+      console.log(`${name} ${browser.version()} passed formulas, spill references, autosave, PivotTable filters and percentages, Power Query file and web refresh and worksheet dates, XLSM import, embedded VBA and XLSM export.`);
     } finally {
       await browser.close();
     }

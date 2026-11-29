@@ -6,6 +6,10 @@ import { maxQueryCells, type QueryLoad, type Scalar } from '../analytics';
 import { ChangeWorkbookTables, type WorkbookTableService } from '../workbook-tables';
 import { applyWorksheetWrites, type WorksheetWrite } from '../worksheet-writes';
 
+export type QueryNumberFormat = (row: number, column: number) => string | undefined;
+export type QueryOutput = { rows: Scalar[][]; numberFormat?: QueryNumberFormat };
+export const queryNumberFormatKey = 'clearcellQueryNumberFormat';
+
 type OutputSize = { height: number; width: number };
 type Marker = OutputSize & { queryId: string };
 export type QueryTableServices = { tables: WorkbookTableService; interceptors: SheetInterceptorService };
@@ -51,7 +55,10 @@ export function queryOutputRange(anchor: ICellData | null | undefined, load: Que
   };
 }
 
-export function refreshQueryOutput(api: FUniver, sheet: FWorksheet, load: QueryLoad, queryId: string, values: Scalar[][], services?: QueryTableServices) {
+export function refreshQueryOutput(
+  api: FUniver, sheet: FWorksheet, load: QueryLoad, queryId: string, values: Scalar[][],
+  services?: QueryTableServices, numberFormat?: QueryNumberFormat,
+) {
   const rawSheet = sheet.getSheet();
   const { row: startRow, column: startColumn } = load;
   const anchor = rawSheet.getCellRaw(startRow, startColumn);
@@ -72,6 +79,7 @@ export function refreshQueryOutput(api: FUniver, sheet: FWorksheet, load: QueryL
   }
 
   const writes: WorksheetWrite[] = [];
+  const styles = sheet.getWorkbook().getStyles();
   for (let y = 0; y < height; y++) {
     const oldWidth = y < previous.height ? previous.width : 0;
     const newWidth = y < next.height ? next.width : 0;
@@ -79,15 +87,27 @@ export function refreshQueryOutput(api: FUniver, sheet: FWorksheet, load: QueryL
     for (let x = 0; x < Math.max(y === 0 ? 1 : 0, oldWidth, newWidth); x++) {
       const column = startColumn + x;
       const isAnchor = y === 0 && x === 0;
+      const cell = rawSheet.getCellRaw(row, column);
       if (!isAnchor && x >= oldWidth) {
-        const cell = rawSheet.getCellRaw(row, column);
         if (cell?.v != null || cell?.f || cell?.si || cell?.p || cell?.custom) {
           throw new Error('The refreshed result would overwrite cells next to the query output.');
         }
       }
+      const value = x < newWidth ? values[y][x] ?? null : null;
+      const pattern = typeof value === 'number' ? numberFormat?.(y, x) : undefined;
+      const previousPattern = cell?.custom?.[queryNumberFormatKey];
+      const hasPriorFormat = typeof previousPattern === 'string';
+      const custom = isAnchor || pattern || hasPriorFormat ? { ...cell?.custom } : undefined;
+      if (custom) {
+        if (pattern) custom[queryNumberFormatKey] = pattern;
+        else delete custom[queryNumberFormatKey];
+        if (isAnchor) custom.clearcellQueryOutput = { queryId, ...next };
+      }
+      const clearPattern = hasPriorFormat && cell && styles.getStyleByCell(cell)?.n?.pattern === previousPattern;
       writes.push({
-        row, column, kind: 'value', value: x < newWidth ? values[y][x] ?? null : null,
-        ...(isAnchor ? { custom: { ...anchor?.custom, clearcellQueryOutput: { queryId, ...next } } } : {}),
+        row, column, kind: 'value', value,
+        ...(custom ? { custom: Object.keys(custom).length ? custom : null } : {}),
+        numberFormat: pattern ?? (clearPattern ? null : undefined),
       });
     }
   }

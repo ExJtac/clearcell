@@ -2,6 +2,8 @@ import { DefaultSettings, Language, ResultKind, TaskUtils } from '@microsoft/pow
 import { maxQueryCells, type Scalar } from './analytics';
 import { decodeQueryBinary, maxQueryFileBytes, queryTextEncodings, readQueryCsv } from './queries/files';
 import type { openQueryWorkbook, QueryWorkbookItem } from './queries/excel-file';
+import { addQueryMonths, calendarDate, clockTime, convertQueryDate, isTemporal, millisecondsPerDay, queryDate, queryDuration, queryTemporalNumber, queryTemporalText, worksheetTemporalCell, type MDateKind, type MTemporal } from './queries/dates';
+import type { QueryOutput } from './queries/load';
 import { queryWebAddress, readQueryWeb, webRequestKey, type QueryWebRequest, type QueryWebResponse } from './queries/web';
 
 import Ast = Language.Ast;
@@ -9,17 +11,17 @@ import Ast = Language.Ast;
 type MType = { kind: 'type'; name: string };
 type MTableType = { kind: 'tableType'; columns: { name: string; type: string }[] };
 type MBinary = { kind: 'binary'; bytes: Uint8Array; path: string };
-type MDuration = { kind: 'duration'; milliseconds: number };
 type MTable = { kind: 'table'; columns: string[]; rows: Value[][] };
 type MRecord = Map<string, () => Value>;
 type MFunction = (args: Value[]) => Value;
-type Value = Scalar | Value[] | MTable | MType | MTableType | MBinary | MDuration | MRecord | MFunction;
+type Value = Scalar | Value[] | MTable | MType | MTableType | MBinary | MTemporal | MRecord | MFunction;
 type Environment = Map<string, () => Value>;
 
 const maxEvaluations = 2_000_000;
 const isScalar = (value: Value): value is Scalar => value === null || ['number', 'string', 'boolean'].includes(typeof value);
 
-function scalarKey(value: Value): Scalar {
+function scalarKey(value: Value): Scalar | MTemporal {
+  if (isTemporal(value)) return value;
   if (!isScalar(value) || typeof value === 'number' && !Number.isFinite(value)) {
     throw new Error('Table keys and sort values must be scalar.');
   }
@@ -32,6 +34,9 @@ function compareScalars(a: Value, b: Value) {
   if (left === right) return 0;
   if (left === null) return -1;
   if (right === null) return 1;
+  if (isTemporal(left) && isTemporal(right) && left.kind === right.kind) {
+    return Math.sign(left.milliseconds - right.milliseconds);
+  }
   if (typeof left === 'number' && typeof right === 'number') return left < right ? -1 : 1;
   if (typeof left === 'string' && typeof right === 'string') return left < right ? -1 : 1;
   if (typeof left === 'boolean' && typeof right === 'boolean') return left ? 1 : -1;
@@ -211,7 +216,15 @@ function typeName(value: Value): string {
   return value.name;
 }
 
+function asQueryDate(value: Value, target: MDateKind, culture = 'en-US') {
+  if (typeof value === 'number' || typeof value === 'string' || isTemporal(value) && value.kind !== 'duration') {
+    return convertQueryDate(value, target, culture);
+  }
+  throw new Error(`Value cannot be converted to ${target}.`);
+}
+
 function toNumber(value: Value): Scalar {
+  if (isTemporal(value)) return queryTemporalNumber(value);
   if (value === null || typeof value === 'number') return value;
   if (typeof value === 'boolean') return value ? 1 : 0;
   if (typeof value === 'string' && /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i.test(value.trim())) {
@@ -221,11 +234,19 @@ function toNumber(value: Value): Scalar {
   throw new Error('Value cannot be converted to a number.');
 }
 
-function convert(value: Value, type: string): Value {
+function convert(value: Value, type: string, culture = 'en-US'): Value {
   if (value === null) return null;
   switch (type) {
     case 'any': return value;
+    case 'date':
+    case 'datetime':
+    case 'time': return asQueryDate(value, type, culture);
+    case 'duration':
+      if (isTemporal(value) && value.kind === 'duration') return value;
+      if (typeof value === 'number') return queryDuration(value * millisecondsPerDay);
+      break;
     case 'text':
+      if (isTemporal(value)) return queryTemporalText(value);
       if (isScalar(value)) return String(value);
       break;
     case 'number': return toNumber(value);
@@ -265,19 +286,61 @@ function decodeText(value: string): string {
 const identifier = (name: string) => name.startsWith('#"') ? decodeText(name.slice(1)) : name;
 const argsOf = <T>(array: { elements: readonly { node: T }[] }): T[] => array.elements.map(item => item.node);
 
+function valuesEqual(left: Value, right: Value): boolean {
+  return left === right || isTemporal(left) && isTemporal(right)
+    && left.kind === right.kind && left.milliseconds === right.milliseconds;
+}
+
+function temporalOperator(operator: string, left: Value, right: Value): Value {
+  const a = isTemporal(left) ? left : undefined;
+  const b = isTemporal(right) ? right : undefined;
+  const sameKind = a && b && a.kind === b.kind;
+  if (operator === '&' && a?.kind === 'date' && b?.kind === 'time') {
+    return queryDate('datetime', a.milliseconds + b.milliseconds);
+  }
+  if (operator === '-' && sameKind) return queryDuration(a.milliseconds - b.milliseconds);
+  if (operator === '+' && a?.kind === 'duration' && b?.kind === 'duration') {
+    return queryDuration(a.milliseconds + b.milliseconds);
+  }
+  const calendar = a?.kind === 'duration' ? b : a;
+  const duration = a?.kind === 'duration' ? a : b?.kind === 'duration' ? b : undefined;
+  if (calendar && calendar.kind !== 'duration' && duration && (operator === '+' || operator === '-' && calendar === a)) {
+    const time = calendar.milliseconds + (operator === '+' ? 1 : -1) * duration.milliseconds;
+    if (calendar.kind === 'time') return queryDate('time', time - Math.floor(time / millisecondsPerDay) * millisecondsPerDay);
+    const kind = calendar.kind === 'date' && time % millisecondsPerDay !== 0 ? 'datetime' : calendar.kind;
+    return queryDate(kind, time);
+  }
+  if (operator === '*' && a?.kind === 'duration' && typeof right === 'number') return queryDuration(a.milliseconds * right);
+  if (operator === '*' && b?.kind === 'duration' && typeof left === 'number') return queryDuration(left * b.milliseconds);
+  if (operator === '/' && a?.kind === 'duration') {
+    if (b?.kind === 'duration') return a.milliseconds / b.milliseconds;
+    if (typeof right === 'number') return queryDuration(a.milliseconds / right);
+  }
+  if (sameKind) {
+    switch (operator) {
+      case '<': return a.milliseconds < b.milliseconds;
+      case '<=': return a.milliseconds <= b.milliseconds;
+      case '>': return a.milliseconds > b.milliseconds;
+      case '>=': return a.milliseconds >= b.milliseconds;
+    }
+  }
+  throw new Error(`Operator "${operator}" does not apply to these date, time, or duration values.`);
+}
+
 function binary(operator: string, left: Value, right: Value): Value {
-  if (!isScalar(left) || !isScalar(right)) throw new Error(`Operator "${operator}" requires scalar values.`);
   if (operator === 'and' || operator === 'or') {
     const a = left === null ? null : logical(left);
     const b = right === null ? null : logical(right);
     if (operator === 'and') return a === false || b === false ? false : a === true && b === true ? true : null;
     return a === true || b === true ? true : a === false && b === false ? false : null;
   }
-  switch (operator) {
-    case '=': return left === right;
-    case '<>': return left !== right;
+  if ((!isScalar(left) && !isTemporal(left)) || (!isScalar(right) && !isTemporal(right))) {
+    throw new Error(`Operator "${operator}" requires scalar values.`);
   }
+  if (operator === '=') return valuesEqual(left, right);
+  if (operator === '<>') return !valuesEqual(left, right);
   if (left === null || right === null) return null;
+  if (isTemporal(left) || isTemporal(right)) return temporalOperator(operator, left, right);
   switch (operator) {
     case '&': return text(left) + text(right);
     case '+': return number(left) + number(right);
@@ -321,7 +384,7 @@ function item(base: Value, index: Value, optional: boolean): Value {
     const fields = Array.from(index, ([name, value]) => [indexOf(source, name), value()] as const);
     let match: Value[] | undefined;
     for (const row of source.rows) {
-      if (!fields.every(([column, value]) => row[column] === value)) continue;
+      if (!fields.every(([column, value]) => valuesEqual(row[column], value))) continue;
       if (match) throw new Error('The lookup matched more than one table row.');
       match = row;
     }
@@ -449,8 +512,8 @@ function evaluator() {
         for (const operator of [...node.operators.elements].reverse()) {
           if (value === null && operator.constantKind !== 'not') continue;
           switch (operator.constantKind) {
-            case '+': value = number(value); break;
-            case '-': value = -number(value); break;
+            case '+': value = isTemporal(value) && value.kind === 'duration' ? value : number(value); break;
+            case '-': value = isTemporal(value) && value.kind === 'duration' ? queryDuration(-value.milliseconds) : -number(value); break;
             case 'not': value = !logical(value); break;
           }
         }
@@ -521,8 +584,9 @@ export async function readPowerQuerySection(source: string) {
 
 export async function evaluatePowerQuery(
   source: string, rows: Scalar[][], hasHeader: boolean, workbookSources: WorkbookSources = new Map(),
-  section?: QuerySection, files: ReadonlyMap<string, Uint8Array> = new Map(), signal?: AbortSignal,
-): Promise<Scalar[][]> {
+  section?: QuerySection, files: ReadonlyMap<string, Uint8Array> = new Map(),
+  { signal, date1904 = false }: { signal?: AbortSignal; date1904?: boolean } = {},
+): Promise<QueryOutput> {
   if (source.length > 65_536) throw new Error('Power Query source must be at most 65,536 characters.');
   const parsed = await TaskUtils.tryLexParse(DefaultSettings, source);
   if (parsed.resultKind !== ResultKind.Ok) throw new Error(parsed.error.message);
@@ -554,7 +618,7 @@ export async function evaluatePowerQuery(
   for (;;) {
     signal?.throwIfAborted();
     try {
-      return evaluateParsedQuery(parsed.ast, rows, hasHeader, workbookSources, members, section?.active, files, sources, engine);
+      return evaluateParsedQuery(parsed.ast, rows, hasHeader, workbookSources, members, section?.active, files, sources, engine, date1904);
     } catch (reason) {
       if (!(reason instanceof QuerySourceRequest)) throw reason;
       const details = reason.details;
@@ -583,8 +647,8 @@ export async function evaluatePowerQuery(
 function evaluateParsedQuery(
   ast: Ast.TNode, rows: Scalar[][], hasHeader: boolean, workbookSources: WorkbookSources,
   members: ReadonlyArray<readonly [string, ParsedQuery]>, active: string | undefined, files: ReadonlyMap<string, Uint8Array>,
-  sources: QuerySources, { evaluate, tick }: ReturnType<typeof evaluator>,
-): Scalar[][] {
+  sources: QuerySources, { evaluate, tick }: ReturnType<typeof evaluator>, date1904: boolean,
+): QueryOutput {
   const env: Environment = new Map();
   const metadata = new WeakMap<object, MRecord>();
   env.set('Source', () => fromGrid(rows, hasHeader));
@@ -627,11 +691,61 @@ function evaluateParsedQuery(
   });
   bind('Binary.Buffer', 1, ([input]) => asBinary(input));
   bind('Binary.Length', 1, ([input]) => bytes(input).byteLength);
-  bind('#duration', 4, ([days, hours, minutes, seconds]) => {
-    const milliseconds = (((number(days) * 24 + number(hours)) * 60 + number(minutes)) * 60 + number(seconds)) * 1000;
-    if (!Number.isFinite(milliseconds)) throw new Error('The duration is outside the supported range.');
-    return { kind: 'duration', milliseconds };
+  bind('#date', 3, ([y, m, d]) => calendarDate(number(y), number(m), number(d)));
+  bind('#time', 3, ([h, m, s]) => clockTime(number(h), number(m), number(s)));
+  bind('#datetime', 6, ([year, month, day, hour, minute, second]) => {
+    const date = calendarDate(number(year), number(month), number(day));
+    if (number(hour) === 24) throw new Error('A datetime hour must be between 0 and 23.');
+    const time = clockTime(number(hour), number(minute), number(second));
+    return queryDate('datetime', date.milliseconds + time.milliseconds);
   });
+  bind('#duration', 4, ([days, hours, minutes, seconds]) =>
+    queryDuration((((number(days) * 24 + number(hours)) * 60 + number(minutes)) * 60 + number(seconds)) * 1000));
+  for (const [prefix, kind] of [['Date', 'date'], ['DateTime', 'datetime'], ['Time', 'time']] as const) {
+    bind(`${prefix}.From`, [1, 2], ([value, culture]) => value === null ? null
+      : asQueryDate(value, kind, culture == null ? undefined : text(culture)));
+  }
+  const dateParts = {
+    Year: (date: Date) => date.getUTCFullYear(),
+    Month: (date: Date) => date.getUTCMonth() + 1,
+    Day: (date: Date) => date.getUTCDate(),
+    QuarterOfYear: (date: Date) => Math.floor(date.getUTCMonth() / 3) + 1,
+  };
+  for (const [name, get] of Object.entries(dateParts)) {
+    bind(`Date.${name}`, 1, ([value]) => value === null ? null : get(new Date(asQueryDate(value, 'date').milliseconds)));
+  }
+  for (const [name, unit, cycle] of [['Hour', 3_600_000, 24], ['Minute', 60_000, 60], ['Second', 1000, 60]] as const) {
+    bind(`Time.${name}`, 1, ([value]) => {
+      if (value === null) return null;
+      const elapsed = asQueryDate(value, 'time').milliseconds;
+      if (name === 'Hour') return Math.floor(elapsed / unit);
+      const part = elapsed / unit % cycle;
+      return name === 'Second' ? part : Math.floor(part);
+    });
+  }
+  for (const [name, months] of [['AddMonths', 1], ['AddQuarters', 3], ['AddYears', 12]] as const) {
+    bind(`Date.${name}`, 2, ([value, count]) => {
+      if (value === null) return null;
+      const date = isTemporal(value) && value.kind === 'datetime' ? value : asQueryDate(value, 'date');
+      return addQueryMonths(date, number(count) * months);
+    });
+  }
+  for (const [name, days] of [['AddDays', 1], ['AddWeeks', 7]] as const) {
+    bind(`Date.${name}`, 2, ([value, count]) => {
+      if (value === null) return null;
+      const date = isTemporal(value) && value.kind === 'datetime' ? value : asQueryDate(value, 'date');
+      const offset = number(count) * days;
+      if (!Number.isSafeInteger(offset)) throw new Error('Expected a whole number of days.');
+      return queryDate(date.kind, date.milliseconds + offset * millisecondsPerDay);
+    });
+  }
+  for (const [name, unit] of [['Days', millisecondsPerDay], ['Hours', 3_600_000], ['Minutes', 60_000], ['Seconds', 1000]] as const) {
+    bind(`Duration.Total${name}`, 1, ([value]) => {
+      if (value === null) return null;
+      if (!isTemporal(value) || value.kind !== 'duration') throw new Error('Expected a duration.');
+      return value.milliseconds / unit;
+    });
+  }
   const webOptions = new Set(['RelativePath', 'Query', 'Headers', 'Timeout', 'ManualStatusHandling']);
   for (const [name, method] of [['Web.Contents', 'GET'], ['Web.Headers', 'HEAD']] as const) {
     bind(name, [1, 2], ([input, options]) => {
@@ -771,8 +885,9 @@ function evaluateParsedQuery(
     }
     return makeTable(columns, source.rows);
   });
-  bind('Table.TransformColumnTypes', 2, ([input, transformations]) => {
+  bind('Table.TransformColumnTypes', [2, 3], ([input, transformations, options]) => {
     const source = table(input);
+    const culture = options instanceof Map ? options.get('Culture')?.() : options;
     const targets = new Map<number, string>();
     for (const change of list(transformations).map(list)) {
       if (change.length !== 2) throw new Error('Each type conversion needs a column name and a type.');
@@ -780,7 +895,7 @@ function evaluateParsedQuery(
     }
     tick(source.columns.length * source.rows.length);
     return makeTable(source.columns, source.rows.map(row => row.map((value, column) =>
-      targets.has(column) ? convert(value, targets.get(column)!) : value)));
+      targets.has(column) ? convert(value, targets.get(column)!, culture == null ? undefined : text(culture)) : value)));
   });
   bind('Table.TransformColumns', 2, ([input, transformations]) => {
     const source = table(input);
@@ -1076,9 +1191,17 @@ function evaluateParsedQuery(
   const execute = active !== undefined ? env.get(active) : undefined;
   const output = table(execute ? execute() : evaluate(ast, env));
   if (!output.columns.length) throw new Error('The result has no columns.');
-  return [output.columns, ...output.rows.map(row => row.map(cell => {
+  const formats: Record<number, Record<number, string>> = {};
+  const contents = output.rows.map((row, index) => row.map((cell, column) => {
+    if (isTemporal(cell)) {
+      const { value, format } = worksheetTemporalCell(cell, date1904);
+      (formats[index + 1] ??= {})[column] = format;
+      return value;
+    }
     if (!isScalar(cell)) throw new Error('Expand lists, records, and tables into scalar columns before copying into a sheet.');
     if (typeof cell === 'number' && !Number.isFinite(cell)) throw new Error('The result contains a non-finite number.');
     return cell;
-  }))];
+  }));
+  const result = [output.columns, ...contents];
+  return Object.keys(formats).length ? { rows: result, numberFormat: (row, column) => formats[row]?.[column] } : { rows: result };
 }

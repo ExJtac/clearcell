@@ -4,7 +4,7 @@ import { SetRangeValuesCommand, type ISetRangeValuesCommandParams } from '@unive
 import type { FWorksheet } from '@univerjs/sheets/facade';
 import type { Scalar } from './analytics';
 
-export type WorksheetWrite = { row: number; column: number } & ({ kind: 'value'; value: Scalar; custom?: ICellData['custom'] } | { kind: 'formula'; formula: string });
+export type WorksheetWrite = { row: number; column: number } & ({ kind: 'value'; value: Scalar; custom?: ICellData['custom'] | null; numberFormat?: string | null } | { kind: 'formula'; formula: string });
 
 export type WorksheetEdit = WorksheetWrite | { row: number; column: number; kind: 'custom'; custom: ICellData['custom'] };
 
@@ -36,6 +36,7 @@ export function applyWorksheetWrites(api: FUniver, sheet: FWorksheet, writes: Wo
     const cell = write.kind === 'formula' ? { f: write.formula, v: null, t: null }
       : {
         ...(write.custom === undefined ? {} : { custom: write.custom }),
+        ...(write.numberFormat === undefined ? {} : { s: { n: write.numberFormat === null ? null : { pattern: write.numberFormat } } }),
         f: null,
         ...scalarCellData(write.value),
       };

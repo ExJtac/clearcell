@@ -2,7 +2,46 @@ import { createServer } from 'node:http';
 import { expect, it } from 'vitest';
 import ExcelJS from 'exceljs';
 import JSZip from 'jszip';
-import { evaluatePowerQuery } from '../src/power-query';
+import { evaluatePowerQuery as evaluateOutput } from '../src/power-query';
+
+const evaluatePowerQuery = async (...args: Parameters<typeof evaluateOutput>) => (await evaluateOutput(...args)).rows;
+
+it('converts regional dates, groups identical dates and writes both Excel date systems', async () => {
+  const source = `let
+    Raw = #table({"Due", "Amount"}, {{"29/02/2024", 8}, {"30/01/2024", 6}, {"2024-02-29", 12}}),
+    Typed = Table.TransformColumnTypes(Raw, {{"Due", type date}}, "en-GB"),
+    Grouped = Table.Group(Typed, {"Due"}, {{"Total", each List.Sum([Amount]), type number}}),
+    Sorted = Table.Sort(Grouped, {{"Due", Order.Ascending}})
+  in Table.AddColumn(Sorted, "Next", each Date.AddMonths([Due], 1))`;
+  const output = await evaluateOutput(source, [], false);
+  expect(output.rows).toEqual([['Due', 'Total', 'Next'], [45321, 6, 45351], [45351, 20, 45380]]);
+  expect(output.numberFormat?.(1, 0)).toBe('yyyy-mm-dd');
+  expect(output.numberFormat?.(1, 1)).toBeUndefined();
+  expect(output.numberFormat?.(1, 2)).toBe('yyyy-mm-dd');
+  const legacy = await evaluateOutput(source, [], false, new Map(), undefined, new Map(), { date1904: true });
+  expect(legacy.rows[2]).toEqual([43889, 20, 43918]);
+  await expect(evaluatePowerQuery('#table({"Jan","Feb","Mar"}, {{#date(1900,1,1),#date(1900,2,28),#date(1900,3,1)}})',
+    [], false)).resolves.toEqual([['Jan', 'Feb', 'Mar'], [1, 59, 61]]);
+});
+
+it('keeps datetime, time, and duration arithmetic numeric and validates calendar bounds', async () => {
+  const source = `let
+    Start = #date(2024,2,29) & #time(12,0,0),
+    Stop = Start + #duration(0,6,0,0),
+    Elapsed = Stop - Start,
+    Earlier = DateTime.From(-1.25),
+    Wrapped = #time(23,0,0) + #duration(0,2,0,0)
+  in #table({"Start", "Stop", "Elapsed", "Hours", "Earlier", "First", "Wrapped", "Invalid", "Equal", "Midnight", "Null"}, {{
+    Start, Stop, Elapsed, Duration.TotalHours(Elapsed), Date.Day(Earlier), Number.From(Earlier),
+    Time.Hour(Wrapped), try Date.From("2023-02-29") otherwise "invalid", Start < Stop and Start = #datetime(2024,2,29,12,0,0),
+    Time.Hour(#time(24,0,0)), Date.Month(null)
+  }})`;
+  const output = await evaluateOutput(source, [], false);
+  expect(output.rows[1]).toEqual([45351.5, 45351.75, 0.25, 6, 29, -1.25, 1, 'invalid', true, 24, null]);
+  expect(output.numberFormat?.(1, 0)).toBe('yyyy-mm-dd hh:mm:ss');
+  expect(output.numberFormat?.(1, 2)).toBe('[h]:mm:ss');
+  await expect(evaluatePowerQuery('Time.From(1)', [], false)).rejects.toThrow('less than one');
+});
 
 it('handles M try, otherwise, catch, and lazy binding errors', async () => {
   const source = `let
@@ -68,7 +107,7 @@ it('reads web data and response metadata with per-run request reuse', async () =
 
     const controller = new AbortController();
     const canceled = evaluatePowerQuery(`try Web.Contents("${base}/slow") otherwise #table({"Result"}, {{42}})`,
-      [], false, new Map(), undefined, new Map(), controller.signal);
+      [], false, new Map(), undefined, new Map(), { signal: controller.signal });
     controller.abort(new Error('Query view closed'));
     await expect(canceled).rejects.toThrow('Query view closed');
     await expect(evaluatePowerQuery('Web.Contents("file:///inventory")', [], false)).rejects.toThrow('HTTP or HTTPS');

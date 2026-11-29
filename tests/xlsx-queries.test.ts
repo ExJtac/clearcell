@@ -44,7 +44,7 @@ shared Filtered = Table.SelectRows(#"Workbook rows", each [Amount] > 20);`);
   const rows = [table.columns.map(column => column.name), [data[1][0]!.v!, data[1][1]!.v!], [data[2][0]!.v!, data[2][1]!.v!]];
   const members = new Map(m.map(query => [query.excelMember!.name, query.source]));
   const result = await evaluatePowerQuery(m[1].source, [[null]], false, new Map([[table.name, { hasHeader: true, load: () => rows }]]), { active: 'Filtered', members });
-  expect(result).toEqual([['Item', 'Amount'], ['Pear', 45]]);
+  expect(result.rows).toEqual([['Item', 'Amount'], ['Pear', 45]]);
 });
 
 it('keeps worksheet data when an embedded query package is invalid', async () => {
@@ -102,9 +102,9 @@ it('exports a local workbook range and retained section members as Power Query c
   ]);
   const members = new Map(imported.map(query => [query.title, query.source]));
   const sources = new Map([[name.name, { hasHeader: false, load: () => rows }]]);
-  expect(await evaluatePowerQuery(imported[0].source, [[null]], false, sources, { active: 'Filtered Sales', members }))
+  expect((await evaluatePowerQuery(imported[0].source, [[null]], false, sources, { active: 'Filtered Sales', members })).rows)
     .toEqual([['Item', 'Amount'], ['Pear', 45]]);
-  expect(await evaluatePowerQuery(imported[2].source, [[null]], false, sources, { active: 'Public view', members }))
+  expect((await evaluatePowerQuery(imported[2].source, [[null]], false, sources, { active: 'Public view', members })).rows)
     .toEqual([['Test'], [7]]);
 });
 

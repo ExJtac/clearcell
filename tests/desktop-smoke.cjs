@@ -293,13 +293,15 @@ async function testValidation(window) {
     await view.debugger.sendCommand('Input.dispatchKeyEvent', { type: 'keyUp', key, code: key, windowsVirtualKeyCode });
   };
   const select = async address => {
-    await evaluate(`(() => {
+    await evaluate(`(async () => {
       const field = document.querySelector('[data-u-comp=defined-name] input');
       field.focus();
-      field.select();
+      const value = ${JSON.stringify(address)};
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(field, value);
+      field.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: value }));
+      await new Promise(resolve => requestAnimationFrame(resolve));
+      field.dispatchEvent(new KeyboardEvent('keydown', { bubbles: true, cancelable: true, key: 'Enter', code: 'Enter' }));
     })()`);
-    await view.debugger.sendCommand('Input.insertText', { text: address });
-    await key('Enter', 13);
     await wait(`() => {
       const field = document.querySelector('[data-u-comp=defined-name] input');
       return field?.value === '${address}' && document.activeElement !== field;
@@ -729,14 +731,14 @@ async function testWebQuery(window) {
       return;
     }
     response.writeHead(200, { 'Content-Type': 'application/json' });
-    response.end(JSON.stringify([{ Product: 'Apricots', Units: 43 }]));
+    response.end(JSON.stringify([{ Product: 'Apricots', Units: 43, Received: '2024-02-29' }]));
   });
   try {
     await new Promise((resolve, reject) => {
       server.once('error', reject);
       server.listen(0, '127.0.0.1', resolve);
     });
-    const script = `Table.FromRecords(Json.Document(Web.Contents("http://127.0.0.1:${server.address().port}", [RelativePath="stock", Query=[category="Fruit & Nuts"]])))`;
+    const script = `Table.TransformColumnTypes(Table.FromRecords(Json.Document(Web.Contents("http://127.0.0.1:${server.address().port}", [RelativePath="stock", Query=[category="Fruit & Nuts"]]))), {{"Received",type date}})`;
     await window.webContents.executeJavaScript(`(async () => {
       const wait = async (find, failure) => {
         for (let attempt = 0; attempt < 160; attempt++) {
@@ -767,8 +769,12 @@ async function testWebQuery(window) {
             request.onsuccess = () => resolve(request.result);
             request.onerror = () => reject(request.error);
           });
-          return documents.some(({ workbook }) => Object.values(workbook.sheets).some(({ cellData }) =>
-            cellData?.[1]?.[0]?.v === 'Apricots' && cellData?.[1]?.[1]?.v === 43));
+          return documents.some(({ workbook }) => Object.values(workbook.sheets).some(({ cellData }) => {
+            const date = cellData?.[1]?.[2];
+            const style = typeof date?.s === 'string' ? workbook.styles[date.s] : date?.s;
+            return cellData?.[1]?.[0]?.v === 'Apricots' && cellData?.[1]?.[1]?.v === 43
+              && date?.v === 45351 && style?.n?.pattern === 'yyyy-mm-dd';
+          }));
         }, 'The desktop did not save the web query result.');
       } finally {
         database.close();
@@ -962,13 +968,19 @@ async function testEncryptedWorkbook(window) {
   await view.executeJavaScript(`(async () => {
     document.querySelector('#download').click();
     for (let attempt = 0; attempt < 120; attempt++) {
-      const option = document.querySelector('#encrypt-download');
+      const option = document.querySelector('dialog[open] #encrypt-download');
       if (option) {
         option.click();
         document.querySelector('#export-password').value = ${JSON.stringify(password)};
         document.querySelector('#export-password-confirm').value = ${JSON.stringify(password)};
         document.querySelector('#save-xlsx').click();
-        return;
+        for (let exportAttempt = 0; exportAttempt < 300; exportAttempt++) {
+          const failure = document.querySelector('#save-excel-error');
+          if (failure && !failure.hidden) throw new Error(failure.textContent);
+          if (document.querySelector('#toast').textContent === 'Encrypted Excel workbook download started.') return;
+          await new Promise(resolve => setTimeout(resolve, 50));
+        }
+        throw new Error('Encrypted Excel export stayed pending.');
       }
       await new Promise(resolve => setTimeout(resolve, 50));
     }
