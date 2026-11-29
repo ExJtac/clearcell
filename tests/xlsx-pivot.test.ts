@@ -3,7 +3,7 @@ import JSZip from 'jszip';
 import { expect, it } from 'vitest';
 import { exportXlsx, importXlsx } from '../src/exchange';
 import { blankWorkbook, parseDocument } from '../src/model';
-import type { PivotSpec } from '../src/pivot';
+import { buildPivot, type PivotSpec } from '../src/pivot';
 
 function fixture() {
   const book = blankWorkbook('Sales analysis');
@@ -147,4 +147,47 @@ it('restores filter locations and retains the Excel number format for a selected
   expect(model?.destination?.filterRange).toEqual({ startRow: 0, endRow: 0, startColumn: 0, endColumn: 1 });
   expect(sheet.cellData?.[0]?.[1]).toMatchObject({ v: 44565, s: { n: { pattern: 'dd-mmm-yyyy' } } });
   expect(parseDocument(JSON.stringify(result.value))).toMatchObject({ ok: true });
+});
+
+
+it('round-trips hierarchical rows and independently filtered row levels in an editable Tabular PivotTable', async () => {
+  const book = blankWorkbook('Regional sales');
+  const [sheetId] = book.sheetOrder;
+  const sheet = book.sheets[sheetId];
+  sheet.name = 'Sales';
+  const values = [
+    ['Region', 'City', 'Category', 'Quarter', 'Amount'],
+    ['East', 'Metro', 'A', 'Q1', 10],
+    ['West', 'Coast', 'B', 'Q1', 5],
+    ['East', 'River', 'B', 'Q2', 12],
+    ['East', 'Metro', 'A', 'Q1', 30],
+    ['East', 'Hidden', 'A', 'Q2', 99],
+  ];
+  values.forEach((row, r) => row.forEach((v, c) => { (sheet.cellData![r] ??= {})[c] = { v }; }));
+  const pivot: PivotSpec = { id: 'levels', title: 'Sales by location', sheetId,
+    range: { startRow: 0, endRow: 5, startColumn: 0, endColumn: 4 },
+    rowField: 0, additionalRowFields: [1, 2], columnField: 3, valueField: 4, aggregate: 'sum', totals: true,
+    hiddenRowItems: [{ field: 1, items: ['Hidden'] }] };
+  expect(buildPivot(values, pivot)).toEqual([
+    ['Region', 'City', 'Category', 'Q1', 'Q2', 'Grand total'],
+    ['East', 'Metro', 'A', 40, null, 40],
+    ['East', 'River', 'B', null, 12, 12],
+    ['West', 'Coast', 'B', 5, null, 5],
+    ['Grand total', null, null, 45, 12, 57],
+  ]);
+  const bytes = await exportXlsx(book, undefined, [pivot]);
+  const zip = await JSZip.loadAsync(bytes);
+  const definition = await zip.file('xl/pivotTables/pivotTable1.xml')!.async('string');
+  expect(definition).toContain('firstDataCol="3"');
+  expect(definition).toContain('<rowFields count="3"><field x="0"/><field x="1"/><field x="2"/></rowFields>');
+  expect(definition).toContain('<rowItems count="4">');
+  expect(definition).toContain('<i><x v="0"/><x v="0"/><x v="0"/></i>');
+  const reopened = await importXlsx(bytes, 'regional-sales.xlsx');
+  if (!reopened.ok) throw new Error(reopened.error);
+  expect(reopened.value.pivots).toMatchObject([{ additionalRowFields: [1, 2], hiddenRowItems: pivot.hiddenRowItems }]);
+  const { workbook } = reopened.value;
+  const output = workbook.sheets[reopened.value.pivots![0].destination!.sheetId];
+  expect(output.cellData?.[2]?.[3]?.v).toBe(40);
+  expect(output.cellData?.[5]?.[5]?.v).toBe(57);
+  expect(parseDocument(JSON.stringify(reopened.value)).ok).toBe(true);
 });

@@ -138,3 +138,6 @@ dialog.print-dialog { width: min(72rem, calc(100% - 2rem)); max-width: none; }
 .protection-settings form { display: grid; justify-items: start; gap: .45rem; padding-bottom: .85rem; border-bottom: 1px solid var(--line); }
 .protection-settings form:last-of-type { padding-bottom: 0; border: 0; }
 .protection-settings h2, .protection-settings p { margin: 0; }
+
+.pivot-extra-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: .5rem; align-items: end; }
+.pivot-extra-row button { margin-bottom: .25rem; }

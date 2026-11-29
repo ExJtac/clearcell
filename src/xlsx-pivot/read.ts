@@ -198,8 +198,8 @@ export async function readExcelPivots(zip: JSZip, book: IWorkbookData, tables: W
       const outputRange = parseRange(layout.ref);
       const cacheLink = parts.relations.find(item => item.id === parts.caches.get(layout.cacheId) && relationType(item, 'pivotCacheDefinition'));
       supported(layout.supported && layout.name && cacheLink && outputRange
-        && layout.rows.length === 1 && layout.columns.length <= 1 && layout.data.length === 1
-        && layout.rows[0] !== layout.columns[0]);
+        && layout.rows.length >= 1 && layout.columns.length <= 1 && layout.data.length === 1
+        && !layout.rows.includes(layout.columns[0]));
       const cachePath = target(workbookPart, cacheLink);
       const linkedCache = (await relationships(zip, path)).find(item => relationType(item, 'pivotCacheDefinition'));
       supported(!linkedCache || target(path, linkedCache) === cachePath);
@@ -209,13 +209,18 @@ export async function readExcelPivots(zip: JSZip, book: IWorkbookData, tables: W
         id: uid(), title: layout.name, sheetId: source.sheetId, range: source.range,
         destination: layout.pages.length && !filterRange(layout, outputRange) ? undefined
           : { sheetId: sheet.sheetId, range: outputRange, filterRange: filterRange(layout, outputRange) },
-        rowField: layout.rows[0], columnField: layout.columns[0] ?? null, valueField: layout.data[0].index,
+        rowField: layout.rows[0], additionalRowFields: layout.rows.length > 1 ? layout.rows.slice(1) : undefined,
+        columnField: layout.columns[0] ?? null, valueField: layout.data[0].index,
         aggregate: layout.data[0].aggregate, totals: layout.columnTotals && layout.rowTotals,
         rowTotals: layout.rowTotals, columnTotals: layout.columnTotals,
       };
       pivot.reportFilters = reportFilters(layout, source);
       supported(isPivotLayout(pivot, source.fields.length));
       pivot.hiddenRows = hiddenValues(layout, source, pivot.rowField);
+      pivot.hiddenRowItems = pivot.additionalRowFields?.flatMap(field => {
+        const items = hiddenValues(layout, source, field);
+        return items?.length ? [{ field, items }] : [];
+      });
       if (pivot.columnField !== null) pivot.hiddenColumns = hiddenValues(layout, source, pivot.columnField);
       pivots.push(pivot);
     } catch {

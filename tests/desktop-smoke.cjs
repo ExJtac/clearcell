@@ -206,11 +206,13 @@ app.once('browser-window-created', (_event, window) => {
       await testNote(window);
       stage = 'Power Query';
       await testPowerQuery(window);
-      console.log(`Desktop startup, IndexedDB, Goal Seek, live data tables, scenario summaries, Solver, validation, charts, embedded images, conditional formatting, structured tables, worksheet PDF rendering, workbook protection, legacy Excel import, cell notes, and Power Query passed on ${process.platform}.`);
+      stage = 'nested PivotTable rows';
+      await testPivotRows(window);
+      console.log(`Desktop startup, IndexedDB, Goal Seek, live data tables, scenario summaries, Solver, validation, charts, embedded images, conditional formatting, structured tables, worksheet PDF rendering, workbook protection, legacy Excel import, cell notes, Power Query, and nested PivotTable rows passed on ${process.platform}.`);
       clearTimeout(timeout);
       app.exit(0);
     } catch (error) {
-      console.error(error);
+      console.error(`The desktop smoke test failed during ${stage}.`, error);
       clearTimeout(timeout);
       app.exit(1);
     }
@@ -560,4 +562,62 @@ async function testPowerQuery(window) {
       .some(tab => tab.getAttribute('aria-selected') === 'true' && tab.textContent.startsWith('Query'));
   })()`, true);
   if (!result) throw new Error('Power Query did not open the generated worksheet.');
+}
+
+async function testPivotRows(window) {
+  const view = window.webContents;
+  await view.executeJavaScript(`(async () => {
+    const input = document.querySelector('#file');
+    const transfer = new DataTransfer();
+    const data = ['Region,City,Amount', 'East,Metro,10', 'East,River,12', 'West,Coast,14'].join(String.fromCharCode(10));
+    transfer.items.add(new File([data], 'pivot-levels-smoke.csv'));
+    input.files = transfer.files;
+    input.dispatchEvent(new Event('change'));
+    for (let attempt = 0; attempt < 120; attempt++) {
+      if (document.querySelector('#toast')?.textContent === 'Opened pivot-levels-smoke.csv.') return;
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
+    throw new Error(document.querySelector('#toast')?.textContent || 'The pivot source did not open.');
+  })()`, true);
+  window.focus();
+  view.focus();
+  view.debugger.attach('1.3');
+  try {
+    await view.executeJavaScript(`(() => {
+      const field = document.querySelector('[data-u-comp=defined-name] input');
+      field.focus();
+      field.select();
+    })()`, true);
+    await view.debugger.sendCommand('Input.insertText', { text: 'A1:C4' });
+    await view.debugger.sendCommand('Input.dispatchKeyEvent', { type: 'rawKeyDown', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 });
+    await view.debugger.sendCommand('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 });
+  } finally {
+    view.debugger.detach();
+  }
+  const values = await view.executeJavaScript(`(async () => {
+    const wait = async select => {
+      for (let attempt = 0; attempt < 140; attempt++) {
+        const value = select();
+        if (value) return value;
+        await new Promise(resolve => setTimeout(resolve, 50));
+      }
+      throw new Error(document.querySelector('#pivot-form-error')?.textContent || 'The PivotTable preview did not open.');
+    };
+    document.querySelector('#pivot').click();
+    (await wait(() => document.querySelector('#pivot-new'))).click();
+    (await wait(() => document.querySelector('#pivot-add-row'))).click();
+    const field = await wait(() => document.querySelector('[data-pivot-row="0"]'));
+    field.value = '1';
+    field.dispatchEvent(new Event('change'));
+    document.querySelector('#pivot-values').value = '2';
+    document.querySelector('#pivot-aggregate').value = 'count';
+    document.querySelector('#pivot-save').click();
+    const table = await wait(() => document.querySelector('#pivot-preview table'));
+    const header = [...table.rows[0].cells].map(cell => cell.textContent).join(',');
+    const last = [...table.rows[table.rows.length - 1].cells].map(cell => cell.textContent).join(',');
+    return { header, last };
+  })()`, true);
+  if (values.header !== 'Region,City,Count nonempty of Amount' || values.last !== 'Grand total,,3') {
+    throw new Error(`Unexpected hierarchical PivotTable preview: ${JSON.stringify(values)}`);
+  }
 }
