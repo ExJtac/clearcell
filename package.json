@@ -1,6 +1,6 @@
 {
   "name": "clearcell",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "private": true,
   "description": "A local-first spreadsheet workspace for the browser and desktop",
   "homepage": "https://github.com/ExJtac/clearcell",
