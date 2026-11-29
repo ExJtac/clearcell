@@ -189,7 +189,8 @@ app.once('browser-window-created', (_event, window) => {
         return report;
       })()`, true);
       if (solver !== 'Optimal solution · Objective 24') throw new Error(`Unexpected Solver result: ${solver}`);
-      console.log(`Desktop startup, IndexedDB, Goal Seek, live data tables, scenario summaries, and Solver passed on ${process.platform}.`);
+      await testValidation(window);
+      console.log(`Desktop startup, IndexedDB, Goal Seek, live data tables, scenario summaries, Solver, and data validation passed on ${process.platform}.`);
       clearTimeout(timeout);
       app.exit(0);
     } catch (error) {
@@ -199,5 +200,104 @@ app.once('browser-window-created', (_event, window) => {
     }
   });
 });
+
+async function testValidation(window) {
+  const view = window.webContents;
+  const evaluate = source => view.executeJavaScript(source, true);
+  const wait = (condition, message) => evaluate(`(async () => {
+    for (let attempt = 0; attempt < 160; attempt++) {
+      const value = (${condition})();
+      if (value) return value;
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
+    throw new Error(${JSON.stringify(message)});
+  })()`);
+  const cell = column => [{ startRow: 1, endRow: 1, startColumn: column, endColumn: column }];
+  const rules = [
+    { uid: 'quantity', type: 'whole', operator: 'greaterThanOrEqual', formula1: '10', ranges: cell(0), errorStyle: 1, errorTitle: 'Quantity too small',
+      error: 'Enter at least 10.', showErrorMessage: true, showInputMessage: true, promptTitle: 'Quantity', prompt: 'Minimum 10 units.' },
+    { uid: 'time', type: 'time', operator: 'greaterThanOrEqual', formula1: '=TIME(12,0,0)', ranges: cell(1), errorStyle: 2,
+      errorTitle: 'Outside hours', error: 'Enter an afternoon time.', showErrorMessage: true },
+    { uid: 'plan', type: 'list', formula1: "='Options'!$A$1:$A$2", ranges: cell(2), renderMode: 1,
+      errorStyle: 1, errorTitle: 'Unknown plan', showErrorMessage: true },
+  ];
+  const data = {
+    format: 'clearcell', version: 1, updatedAt: new Date().toISOString(), charts: [], warnings: [],
+    workbook: {
+      id: 'validation-smoke', name: 'Validation smoke', appVersion: '1.6.2', locale: 'enUS', styles: {}, sheetOrder: ['orders', 'options'],
+      sheets: {
+        orders: { id: 'orders', name: 'Orders', rowCount: 1000, columnCount: 52, cellData: { 0: { 0: { v: 'Quantity' }, 1: { v: 'Time' }, 2: { v: 'Plan' } } } },
+        options: { id: 'options', name: 'Options', rowCount: 1000, columnCount: 52, cellData: { 0: { 0: { v: 'Basic' } }, 1: { 0: { v: 'Premium' } } } },
+      },
+      resources: [{ name: 'SHEET_DATA_VALIDATION_PLUGIN', data: JSON.stringify({ orders: rules }) }],
+    },
+  };
+  await evaluate(`(() => {
+    const file = document.querySelector('#file');
+    const transfer = new DataTransfer();
+    transfer.items.add(new File([${JSON.stringify(JSON.stringify(data))}], 'validation-smoke.clearcell'));
+    file.files = transfer.files;
+    file.dispatchEvent(new Event('change', { bubbles: true }));
+  })()`);
+  await wait("() => document.querySelector('#toast')?.textContent === 'Opened validation-smoke.clearcell.'", 'The validation workbook did not open.');
+
+  window.focus();
+  view.focus();
+  view.debugger.attach('1.3');
+  const key = async (key, windowsVirtualKeyCode) => {
+    await view.debugger.sendCommand('Input.dispatchKeyEvent', { type: 'rawKeyDown', key, code: key, windowsVirtualKeyCode });
+    await view.debugger.sendCommand('Input.dispatchKeyEvent', { type: 'keyUp', key, code: key, windowsVirtualKeyCode });
+  };
+  const select = async address => {
+    await evaluate("document.querySelector('[data-u-comp=defined-name] input').select()");
+    await view.debugger.sendCommand('Input.insertText', { text: address });
+    await key('Enter', 13);
+    await wait(`() => document.querySelector('[data-u-comp=defined-name] input')?.value === '${address}'`, `Could not select ${address}.`);
+  };
+  const enter = async text => {
+    await key('F2', 113);
+    await view.debugger.sendCommand('Input.insertText', { text });
+    await key('Enter', 13);
+  };
+  const hasAlert = heading => `() => document.querySelector('.validation-alert[open] h2')?.textContent === ${JSON.stringify(heading)}`;
+  await select('A2');
+  await wait("() => { const prompt = document.querySelector('#validation-prompt'); return !prompt.hidden && prompt.textContent.includes('Minimum 10 units.'); }", 'The Excel validation input prompt did not display.');
+  await enter('7');
+  await wait(hasAlert('Quantity too small'), 'Strict whole-number validation did not reject 7.');
+  await evaluate("document.querySelector('.validation-alert button[value=reject]').click()");
+  await wait("() => !document.querySelector('.validation-alert')", 'The Stop alert did not close.');
+
+  await select('B2');
+  await enter('09:30');
+  await wait(hasAlert('Outside hours'), 'The formula-based time rule did not warn for a morning entry.');
+  await evaluate("document.querySelector('.validation-alert button[value=accept]').click()");
+  await wait("() => !document.querySelector('.validation-alert')", 'The Warning alert did not close.');
+  await select('C2');
+  await enter('Premium');
+  const values = await evaluate(`(async () => {
+    const database = await new Promise((resolve, reject) => {
+      const open = indexedDB.open('clearcell');
+      open.onsuccess = () => resolve(open.result);
+      open.onerror = () => reject(open.error);
+    });
+    try {
+      for (let attempt = 0; attempt < 160; attempt++) {
+        const documents = await new Promise((resolve, reject) => {
+          const request = database.transaction('workbooks').objectStore('workbooks').getAll();
+          request.onsuccess = () => resolve(request.result);
+          request.onerror = () => reject(request.error);
+        });
+        const cells = documents.find(item => item.workbook.name === 'Validation smoke')?.workbook.sheets.orders.cellData[1];
+        if (cells?.[2]?.v === 'Premium') return { quantity: cells[0]?.v ?? null, time: cells[1]?.v, plan: cells[2].v };
+        await new Promise(resolve => setTimeout(resolve, 50));
+      }
+      throw new Error('The value picked from the cross-sheet list did not save.');
+    } finally { database.close(); }
+  })()`);
+  if (values.quantity !== null || Math.abs(values.time - 9.5 / 24) > 1e-10 || values.plan !== 'Premium') {
+    throw new Error(`Unexpected validated cells: ${JSON.stringify(values)}`);
+  }
+  view.debugger.detach();
+}
 
 require('../desktop/main.cjs');

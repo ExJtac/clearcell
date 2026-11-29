@@ -33,20 +33,29 @@ export async function readPart(zip: JSZip, path: string): Promise<string> {
 
 export type XmlTag = { tag: SaxesTagNS; depth: number; start: number; end: number };
 
-export function scanXml(xml: string, visitor: (entry: XmlTag) => void, close?: (entry: XmlTag, end: number) => void): void {
+export function scanXml(xml: string, visitor: (entry: XmlTag) => void, close?: (entry: XmlTag, end: number) => void,
+  content?: (entry: XmlTag, text: string) => void): void {
   const parser = new SaxesParser({ xmlns: true });
   let depth = 0;
   const elements: XmlTag[] = [];
   parser.on('doctype', () => { throw new Error('Excel XML must not contain a document type.'); });
   parser.on('opentag', tag => {
     const entry = { tag, depth: depth++, start: xml.lastIndexOf('<', parser.position - 1), end: parser.position };
-    if (close) elements.push(entry);
+    if (close || content) elements.push(entry);
     visitor(entry);
   });
   parser.on('closetag', () => {
     depth--;
-    if (close) close(elements.pop()!, parser.position);
+    if (close || content) {
+      const entry = elements.pop()!;
+      close?.(entry, parser.position);
+    }
   });
+  if (content) {
+    const emit = (text: string) => { if (elements.length) content(elements.at(-1)!, text); };
+    parser.on('text', emit);
+    parser.on('cdata', emit);
+  }
   parser.write(xml).close();
 }
 

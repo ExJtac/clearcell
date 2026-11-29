@@ -94,3 +94,24 @@
 .solver-constraint input, .solver-constraint select { padding: 8px 6px; }
 .solver-remove { align-self: end; margin-bottom: 9px; }
 .solver-run-actions { margin-top: 12px; }
+
+.workspace { position: relative; }
+#validation-prompt {
+  position: absolute;
+  z-index: 2;
+  right: 1.25rem;
+  bottom: 3.5rem;
+  max-width: min(24rem, calc(100% - 2.5rem));
+  padding: .65rem .8rem;
+  background: #fff8da;
+  border: 1px solid #e7d48d;
+  border-radius: .4rem;
+  box-shadow: 0 2px 8px #25352c1c;
+  pointer-events: none;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+#validation-prompt strong:empty { display: none; }
+.validation-alert { max-width: min(24rem, calc(100% - 2rem)); }
+.validation-alert p { white-space: pre-wrap; overflow-wrap: anywhere; }
+.validation-alert-actions { display: flex; justify-content: flex-end; gap: .5rem; }

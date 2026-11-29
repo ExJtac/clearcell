@@ -1,5 +1,5 @@
 import { createUniver, LocaleType, mergeLocales } from '@univerjs/presets';
-import { CellValueType, CommandType, type ICellData, type IRange, type IWorksheetData } from '@univerjs/core';
+import { CellValueType, CommandType, DataValidationErrorStyle, type ICellData, type IRange, type IWorksheetData } from '@univerjs/core';
 import { CalculationMode } from '@univerjs/sheets-formula';
 import { deserializeRangeWithSheet, isReferenceStringWithEffectiveColumn } from '@univerjs/engine-formula';
 import { UniverSheetsCorePreset } from '@univerjs/preset-sheets-core';
@@ -8,7 +8,7 @@ import { UniverSheetsFilterPreset } from '@univerjs/preset-sheets-filter';
 import FilterEn from '@univerjs/preset-sheets-filter/locales/en-US';
 import { UniverSheetsSortPreset } from '@univerjs/preset-sheets-sort';
 import SortEn from '@univerjs/preset-sheets-sort/locales/en-US';
-import { UniverSheetsDataValidationPreset } from '@univerjs/preset-sheets-data-validation';
+import { SheetDataValidationModel, UniverSheetsDataValidationPreset } from '@univerjs/preset-sheets-data-validation';
 import ValidationEn from '@univerjs/preset-sheets-data-validation/locales/en-US';
 import { UniverSheetsConditionalFormattingPreset } from '@univerjs/preset-sheets-conditional-formatting';
 import ConditionalEn from '@univerjs/preset-sheets-conditional-formatting/locales/en-US';
@@ -27,6 +27,8 @@ import '@univerjs/preset-sheets-find-replace/lib/index.css';
 import '@univerjs/preset-sheets-hyper-link/lib/index.css';
 import '@univerjs/preset-sheets-drawing/lib/index.css';
 import { Chart, registerables } from 'chart.js';
+import { merge as mergeStreams } from 'rxjs';
+import { SheetsSelectionsService } from '@univerjs/sheets';
 import { blankWorkbook, demoWorkbook, documentFor, parseDocument, uid, type Document, type Macro } from './model';
 import { getSource, listDocuments, loadLast, saveDocument, saveSource } from './storage';
 import { exportCsv, exportNotice, exportXlsx, importCsv, importXlsx } from './exchange';
@@ -37,6 +39,7 @@ import { bindPivotFilters } from './pivot-filters-ui';
 import { aggregates, buildPivot, type Aggregate, type PivotSpec } from './pivot';
 import { isProcedureName, parseVba } from './vba/parser';
 import type { EmbeddedModule } from './vba/project';
+import { ClearcellValidationPlugin } from './validation';
 import './style.css';
 
 Chart.register(...registerables);
@@ -52,7 +55,7 @@ app.innerHTML = `
     <div class="tool-group"><span class="local-badge"><span></span>Local workspace</span><button id="help" aria-label="Help and compatibility">ⓘ Guide</button></div>
   </nav>
   <div id="notice" class="notice" hidden></div>
-  <main class="workspace"><div id="editor" aria-label="Spreadsheet editor"></div><aside id="panel" hidden aria-label="Workbook panel"></aside></main>
+  <main class="workspace"><div id="editor" aria-label="Spreadsheet editor"></div><aside id="panel" hidden aria-label="Workbook panel"></aside><aside id="validation-prompt" role="status" hidden><strong></strong><div></div></aside></main>
   <input type="file" id="file" accept=".clearcell,.json,.xlsx,.xlsm,.csv,.tsv" hidden>
   <dialog id="dialog"><form method="dialog"><button class="dialog-close" aria-label="Close dialog">×</button></form><div id="dialog-content"></div></dialog>
   <div id="toast" role="status" hidden></div>
@@ -68,14 +71,16 @@ let timer: ReturnType<typeof setTimeout> | undefined;
 let saveQueue: Promise<void> = Promise.resolve();
 let version = 0;
 let subscription: { dispose(): void } | undefined;
+let validationSelection: { dispose(): void } | undefined;
 let liveTables: ReturnType<typeof watchDataTables> | undefined;
 let chartInstances: Chart[] = [];
 let loading = false;
 let toastTimer: ReturnType<typeof setTimeout>;
 
-const { univerAPI } = createUniver({
+const { univer, univerAPI } = createUniver({
   locale: LocaleType.EN_US,
-  locales: { [LocaleType.EN_US]: mergeLocales(CoreEn, FilterEn, SortEn, ValidationEn, ConditionalEn, FindEn, LinkEn, DrawingEn) },
+  locales: { [LocaleType.EN_US]: mergeLocales(CoreEn, FilterEn, SortEn, ValidationEn, ConditionalEn, FindEn, LinkEn, DrawingEn, { clearcellValidation: { time: 'Time', timeCriterion: 'Enter a time, fractional day, or formula.' } }) },
+  plugins: [ClearcellValidationPlugin],
   presets: [UniverSheetsCorePreset({ container: 'editor', formula: { initialFormulaComputing: CalculationMode.FORCED } }), UniverSheetsFilterPreset(), UniverSheetsSortPreset(), UniverSheetsDataValidationPreset(), UniverSheetsConditionalFormattingPreset(), UniverSheetsFindReplacePreset(), UniverSheetsHyperLinkPreset(), UniverSheetsDrawingPreset()],
 });
 const workbook = () => { const book = univerAPI.getActiveWorkbook(); if (!book) throw new Error('No workbook is open.'); return book; };
@@ -124,12 +129,26 @@ async function openDocument(document: Document) {
   catch (reason) { loading = false; throw reason; }
   subscription?.dispose();
   liveTables?.dispose();
+  validationSelection?.dispose();
   if (old) univerAPI.disposeUnit(old.getId());
   current = document; version++; dirty = false;
   nameInput.value = document.workbook.name;
   $('#notice').hidden = !document.warnings.length;
   $('#notice').textContent = document.warnings.length ? 'Imported with compatibility limits. Open Guide to review them; your original file is retained.' : '';
   subscription = book.onCommandExecuted(command => { if (command.type === CommandType.MUTATION) markDirty(); });
+  const updateValidationPrompt = () => {
+    const rule = book.getActiveSheet()?.getActiveCell()?.getDataValidation()?.rule;
+    const prompt = $('#validation-prompt');
+    prompt.hidden = !rule?.showInputMessage || !rule.promptTitle && !rule.prompt;
+    prompt.querySelector('strong')!.textContent = rule?.promptTitle ?? '';
+    prompt.querySelector('div')!.textContent = rule?.prompt ?? '';
+  };
+  const injector = univer.__getInjector();
+  const selections = injector.get(SheetsSelectionsService);
+  const validationModel = injector.get(SheetDataValidationModel);
+  const promptUpdates = mergeStreams(selections.selectionMoveEnd$, selections.selectionSet$, validationModel.ruleChange$).subscribe(updateValidationPrompt);
+  validationSelection = { dispose: () => promptUpdates.unsubscribe() };
+  updateValidationPrompt();
   liveTables = watchDataTables(univerAPI, book, error);
   loading = false; closePanel(); markDirty(); await flush();
 }
@@ -902,8 +921,46 @@ async function openWhatIf() {
 
 action('#what-if', openWhatIf);
 
+function editValidationMessages() {
+  const cell = workbook().getActiveCell();
+  const validation = cell?.getDataValidation();
+  if (!validation) { toast('Select a cell with a validation rule first.'); return; }
+  const rule = validation.rule;
+  const styles = [
+    [DataValidationErrorStyle.STOP, 'Stop'],
+    [DataValidationErrorStyle.WARNING, 'Warning'],
+    [DataValidationErrorStyle.INFO, 'Information'],
+  ] as const;
+  modal('Validation messages', `
+    <form id="validation-message-form">
+      <p class="fineprint">Edits apply to every cell covered by this rule.</p>
+      <label class="checkbox-label"><input name="showPrompt" type="checkbox" ${rule.showInputMessage ? 'checked' : ''}> Show an input message</label>
+      <label>Input title<input name="promptTitle" maxlength="32" value="${escape(rule.promptTitle ?? '')}"></label>
+      <label>Input message<textarea name="prompt" maxlength="255" rows="2">${escape(rule.prompt ?? '')}</textarea></label>
+      <label class="checkbox-label"><input name="showAlert" type="checkbox" ${rule.showErrorMessage ? 'checked' : ''}> Show an alert for invalid entries</label>
+      <label>Alert style<select name="style">${styles.map(([value, label]) => `<option value="${value}" ${value === (rule.errorStyle ?? DataValidationErrorStyle.WARNING) ? 'selected' : ''}>${label}</option>`).join('')}</select></label>
+      <label>Alert title<input name="errorTitle" maxlength="32" value="${escape(rule.errorTitle ?? '')}"></label>
+      <label>Alert message<textarea name="error" maxlength="225" rows="2">${escape(rule.error ?? '')}</textarea></label>
+      <div class="dialog-actions"><button class="primary" type="submit">Save messages</button></div>
+    </form>
+  `);
+  $<HTMLFormElement>('#validation-message-form').addEventListener('submit', event => {
+    event.preventDefault();
+    const form = new FormData(event.currentTarget as HTMLFormElement);
+    try {
+      validation.setOptions({
+        showInputMessage: form.has('showPrompt'), promptTitle: String(form.get('promptTitle')), prompt: String(form.get('prompt')),
+        showErrorMessage: form.has('showAlert'), errorStyle: Number(form.get('style')),
+        errorTitle: String(form.get('errorTitle')), error: String(form.get('error')),
+      });
+      dialog.close();
+      toast('Validation messages saved.');
+    } catch (reason) { error(reason); }
+  });
+}
+
 action('#help', () => {
-  modal('Room for every idea.', `<p>Clearcell is an independent spreadsheet application built on Univer. It is an early implementation, not a complete Microsoft Excel replacement.</p><div class="guide-grid"><section><h3>Make a workbook</h3><p>Double-click a cell to edit, or select it and type. Start a formula with =. Use the ribbon for formatting, filters, sorting, conditional formats, and validation. Right-click sheet tabs or row and column headers for more actions.</p></section><section><h3>Keep your work</h3><p>Changes autosave in this installation. Workbooks lists earlier files. Browser storage can be cleared, so download a .clearcell backup for durable portability.</p></section></div><h3>Compatibility</h3><p>Charts support column, line, and pie views. Pivot tables group a source selection by row and column fields, support five aggregates, and can copy results to a worksheet. Data queries run saved transformation steps and copy the current results to a new sheet. Automation supports explicit workbook actions.</p><p>Still open: writing edited source back into Excel VBA projects, broader VBA language and Excel object model support, Excel add-ins, advanced M functions and connectors, importing and exporting Excel Power Pivot models, full DAX coverage, external data connections, advanced Excel PivotTable layouts and slicers, full Solver report and method parity, complete Excel file fidelity, collaboration, and comprehensive function parity certification.</p>${current.warnings.map(w => `<p class="compatibility-note">${escape(w)}</p>`).join('')}<p class="fineprint">${exportNotice}</p><button id="download-source" class="quiet">Download original imported file</button>`);
+  modal('Room for every idea.', `<p>Clearcell is an independent spreadsheet application built on Univer. It is an early implementation, not a complete Microsoft Excel replacement.</p><div class="guide-grid"><section><h3>Make a workbook</h3><p>Double-click a cell to edit, or select it and type. Start a formula with =. Use the ribbon for formatting, filters, sorting, conditional formats, and validation. Use Data → Validation messages to edit an existing rule’s input prompt and alert. Right-click sheet tabs or row and column headers for more actions.</p></section><section><h3>Keep your work</h3><p>Changes autosave in this installation. Workbooks lists earlier files. Browser storage can be cleared, so download a .clearcell backup for durable portability.</p></section></div><h3>Compatibility</h3><p>Charts support column, line, and pie views. Pivot tables group a source selection by row and column fields, support five aggregates, and can copy results to a worksheet. Data queries run saved transformation steps and copy the current results to a new sheet. Automation supports explicit workbook actions.</p><p>Still open: writing edited source back into Excel VBA projects, broader VBA language and Excel object model support, Excel add-ins, advanced M functions and connectors, importing and exporting Excel Power Pivot models, full DAX coverage, external data connections, advanced Excel PivotTable layouts and slicers, full Solver report and method parity, complete Excel file fidelity, collaboration, and comprehensive function parity certification.</p>${current.warnings.map(w => `<p class="compatibility-note">${escape(w)}</p>`).join('')}<p class="fineprint">${exportNotice}</p><button id="download-source" class="quiet">Download original imported file</button>`);
   action('#download-source', async () => { const source = await getSource(current.workbook.id); if (!source) throw new Error('This workbook has no original imported file.'); download(source, source.name, source.type); });
 });
 window.addEventListener('beforeunload', event => { if (dirty) { event.preventDefault(); event.returnValue = ''; } });
@@ -914,5 +971,8 @@ async function start() {
   let initial: Document | undefined;
   try { initial = await loadLast(); } catch { toast('Device storage is unavailable. Download your workbook to keep changes.'); }
   await openDocument(initial ?? documentFor(demoWorkbook()));
+  univerAPI.createMenu({
+    id: 'clearcell.validation.messages', title: 'Validation messages', action: editValidationMessages,
+  }).appendTo('ribbon.data.rules');
 }
 void start().catch(error);
