@@ -86,7 +86,11 @@ CSV import preserves all text, including leading zeroes, large identifiers, and 
 npm test
 npm run build
 npm run test:desktop
+npm run install:browsers
+npm run test:browser
 ```
+
+The browser smoke test exercises formula calculation, autosave, XLSM import, execution of an embedded VBA procedure, and XLSM export in Chromium, Firefox, and WebKit. Run `npm run test:browser -- chromium firefox` to select browser engines. On Linux, `npm run install:browsers -- --with-deps` installs the required system libraries for an isolated test machine.
 
 Tests exercise real XLSX bytes, both date systems, shared formulas, editable PivotTable round-trips, CSV quoting/newlines, malformed native files, analytics, automation validation, VBA worksheet changes and Undo, relational DAX reports, live what-if recalculation, native Excel structured-table, data-table, validation, conditional formatting, chart, and chart-sheet round-trips, and the actual Univer calculation engine. The formula regression covers representative arithmetic, aggregation, conditional, lookup, text, date, error, and dependency-recalculation behavior. It does **not** establish correctness for every Excel function or workbook.
 

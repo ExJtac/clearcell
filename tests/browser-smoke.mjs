@@ -1,0 +1,101 @@
+import assert from 'node:assert/strict';
+import ExcelJS from 'exceljs';
+import JSZip from 'jszip';
+import { chromium, firefox, webkit } from 'playwright';
+import { preview } from 'vite';
+import { vbaFixture } from './fixtures/vba-project.ts';
+
+async function macroWorkbook(projectBytes) {
+  const workbook = new ExcelJS.Workbook();
+  workbook.addWorksheet('Sales').getCell('B2').value = 'Original';
+  const zip = await JSZip.loadAsync(await workbook.xlsx.writeBuffer());
+  const relsPart = 'xl/_rels/workbook.xml.rels';
+  const rels = await zip.file(relsPart).async('string');
+  zip.file(relsPart, rels.replace('</Relationships>', '<Relationship Id="rIdMacro" Target="vbaProject.bin" Type="http://schemas.microsoft.com/office/2006/relationships/vbaProject"/></Relationships>'));
+  const types = await zip.file('[Content_Types].xml').async('string');
+  zip.file('[Content_Types].xml', types
+    .replace('application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml', 'application/vnd.ms-excel.sheet.macroEnabled.main+xml')
+    .replace('</Types>', '<Override PartName="/xl/vbaProject.bin" ContentType="application/vnd.ms-office.vbaProject"/></Types>'));
+  zip.file('xl/vbaProject.bin', projectBytes);
+  return zip.generateAsync({ type: 'nodebuffer' });
+}
+
+async function waitForCell(page, row, column, value, name) {
+  await page.waitForFunction(async ({ row, column, value, name }) => {
+    const database = await new Promise((resolve, reject) => {
+      const request = indexedDB.open('clearcell');
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(request.error);
+    });
+    try {
+      const workbooks = await new Promise((resolve, reject) => {
+        const request = database.transaction('workbooks').objectStore('workbooks').getAll();
+        request.onsuccess = () => resolve(request.result);
+        request.onerror = () => reject(request.error);
+      });
+      return workbooks.some(({ workbook }) => {
+        const sheet = workbook.sheets[workbook.sheetOrder[0]];
+        return (!name || workbook.name === name) && sheet.cellData?.[row]?.[column]?.v === value;
+      });
+    } finally {
+      database.close();
+    }
+  }, { row, column, value, name });
+}
+
+async function testBrowser(browser, url, source, projectBytes) {
+  const page = await browser.newPage({ viewport: { width: 1440, height: 940 } });
+  page.setDefaultTimeout(20_000);
+  await page.goto(url);
+  await page.locator('#editor canvas').first().waitFor();
+  await page.locator('#save-state').getByText('Saved on this device', { exact: true }).waitFor();
+  await waitForCell(page, 7, 4, 144300);
+
+  await page.locator('#file').setInputFiles({ name: 'VBA workbook.xlsm', mimeType: 'application/vnd.ms-excel.sheet.macroEnabled.12', buffer: source });
+  await page.waitForFunction(() => document.querySelector('#document-name').value === 'VBA workbook');
+  await page.locator('#macros').click();
+  await page.locator('#macro-project').click();
+  assert.equal(await page.locator('#embedded-procedure').inputValue(), 'update');
+  await page.locator('#embedded-run').click();
+  await waitForCell(page, 1, 1, 'Café', 'VBA workbook');
+
+  await page.locator('#download').click();
+  const [download] = await Promise.all([
+    page.waitForEvent('download'),
+    page.locator('#save-xlsm').click(),
+  ]);
+  const chunks = [];
+  for await (const chunk of await download.createReadStream()) chunks.push(chunk);
+  const exported = await JSZip.loadAsync(Buffer.concat(chunks));
+  assert.deepEqual(await exported.file('xl/vbaProject.bin').async('nodebuffer'), projectBytes);
+  const names = Object.keys(exported.files);
+  const sheet = exported.file(names.find(name => /^xl\/worksheets\/sheet\d+\.xml$/.test(name)));
+  assert.ok(sheet, 'The exported workbook contains a worksheet');
+  const strings = exported.file('xl/sharedStrings.xml') ?? sheet;
+  assert.match(await strings.async('string'), /Café/);
+}
+
+const browsers = { chromium, firefox, webkit };
+const requested = process.argv.slice(2);
+const selected = requested.length ? requested : Object.keys(browsers);
+for (const name of selected) {
+  if (!Object.hasOwn(browsers, name)) throw new Error(`Unknown browser ${name}.`);
+}
+
+const projectBytes = vbaFixture();
+const source = await macroWorkbook(projectBytes);
+const server = await preview({ preview: { port: 0, host: '127.0.0.1' } });
+try {
+  const url = `http://127.0.0.1:${server.httpServer.address().port}/`;
+  for (const name of selected) {
+    const browser = await browsers[name].launch();
+    try {
+      await testBrowser(browser, url, source, projectBytes);
+      console.log(`${name} ${browser.version()} passed formula calculation, autosave, XLSM import, embedded VBA and XLSM export.`);
+    } finally {
+      await browser.close();
+    }
+  }
+} finally {
+  await new Promise((resolve, reject) => server.httpServer.close(error => error ? reject(error) : resolve()));
+}

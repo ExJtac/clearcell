@@ -14,7 +14,9 @@
     "desktop": "node scripts/task.mjs desktop",
     "package:desktop": "npm run build && node scripts/task.mjs package --dir",
     "dist:desktop": "npm run build && node scripts/task.mjs package",
-    "test:desktop": "node scripts/task.mjs test:desktop"
+    "test:desktop": "node scripts/task.mjs test:desktop",
+    "install:browsers": "node scripts/task.mjs install:browsers",
+    "test:browser": "node scripts/task.mjs test:browser"
   },
   "build": {
     "appId": "app.clearcell.desktop",
@@ -75,6 +77,7 @@
     "idb": "^8.0.3",
     "jszip": "3.10.2",
     "papaparse": "^5.5.3",
+    "playwright": "1.65.1",
     "react": "^19.2.0",
     "react-dom": "^19.2.0",
     "rxjs": "^7.8.2",

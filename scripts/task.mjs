@@ -25,10 +25,11 @@ const env = {
   CLEARCELL_BUILD_DIR: path.join(scratch, 'dist'),
   CLEARCELL_CACHE_DIR: path.join(scratch, 'vite-cache'),
   CLEARCELL_RELEASE_DIR: path.join(scratch, 'release'),
+  PLAYWRIGHT_BROWSERS_PATH: process.env.PLAYWRIGHT_BROWSERS_PATH ?? path.join(scratch, 'browsers'),
 };
 
 function run(program, parameters = []) {
-  const result = spawnSync(process.execPath, [path.join(project, 'node_modules', program), ...parameters], {
+  const result = spawnSync(process.execPath, [path.join(project, program), ...parameters], {
     cwd: project, env, stdio: 'inherit',
   });
   if (result.error) throw result.error;
@@ -37,24 +38,30 @@ function run(program, parameters = []) {
 
 switch (task) {
   case 'build':
-    run('typescript/bin/tsc', ['--noEmit']);
-    run('vite/bin/vite.js', ['build', ...args]);
+    run('node_modules/typescript/bin/tsc', ['--noEmit']);
+    run('node_modules/vite/bin/vite.js', ['build', ...args]);
     console.log(`Browser build: ${env.CLEARCELL_BUILD_DIR}`);
     break;
   case 'dev':
-    run('vite/bin/vite.js', ['--host', '127.0.0.1', ...args]);
+    run('node_modules/vite/bin/vite.js', ['--host', '127.0.0.1', ...args]);
     break;
   case 'preview':
-    run('vite/bin/vite.js', ['preview', '--host', '127.0.0.1', ...args]);
+    run('node_modules/vite/bin/vite.js', ['preview', '--host', '127.0.0.1', ...args]);
     break;
   case 'test':
-    run('vitest/vitest.mjs', ['run', '--dir', 'tests', ...args]);
+    run('node_modules/vitest/vitest.mjs', ['run', '--dir', 'tests', ...args]);
     break;
   case 'desktop':
-    run('electron/cli.js', ['.', ...args]);
+    run('node_modules/electron/cli.js', ['.', ...args]);
     break;
   case 'test:desktop':
-    run('electron/cli.js', ['tests/desktop-smoke.cjs', ...args]);
+    run('node_modules/electron/cli.js', ['tests/desktop-smoke.cjs', ...args]);
+    break;
+  case 'install:browsers':
+    run('node_modules/playwright/cli.js', ['install', '--only-shell', ...args]);
+    break;
+  case 'test:browser':
+    run('tests/browser-smoke.mjs', args);
     break;
   case 'package': {
     const renderer = env.CLEARCELL_BUILD_DIR;
@@ -68,7 +75,7 @@ switch (task) {
         directories: { output: env.CLEARCELL_RELEASE_DIR },
         extraResources: [{ from: renderer, to: 'renderer' }],
       }));
-      run('electron-builder/cli.js', ['--config', configFile, ...args]);
+      run('node_modules/electron-builder/cli.js', ['--config', configFile, ...args]);
     } finally {
       rmSync(configDir, { recursive: true, force: true });
     }

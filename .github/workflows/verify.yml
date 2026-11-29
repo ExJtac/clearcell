@@ -31,6 +31,12 @@ jobs:
           sudo chown root:root "$electron_dir/chrome-sandbox"
           sudo chmod 4755 "$electron_dir/chrome-sandbox"
           xvfb-run --auto-servernum npm run test:desktop
+      - name: Install browser engines
+        if: runner.os == 'Linux'
+        run: npm run install:browsers -- --with-deps
+      - name: Test Chromium, Firefox, and WebKit
+        if: runner.os == 'Linux'
+        run: npm run test:browser
       - uses: actions/upload-artifact@v4
         with:
           name: clearcell-${{ matrix.os }}
