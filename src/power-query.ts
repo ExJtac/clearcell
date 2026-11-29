@@ -708,6 +708,7 @@ export async function evaluatePowerQuery(
       let workbook = workbooks.get(bytes);
       if (!workbook) {
         const reader = await readQuerySource(async () => {
+          if (!bytes.byteLength) throw new Error('Excel.Workbook cannot open an empty file.');
           const { openQueryWorkbook } = await import('./queries/excel-file');
           return openQueryWorkbook(bytes, path);
         }, signal);

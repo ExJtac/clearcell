@@ -226,10 +226,12 @@ it('reads web data and response metadata with per-run request reuse', async () =
   }
 });
 
-it('uses the fallback of an attached workbook query when the workbook cannot be read', async () => {
-  const files = new Map([['damaged.xls', new Uint8Array()]]);
-  const source = 'try Excel.Workbook(File.Contents("damaged.xls")) catch (e) => #table({"Reason"}, {{e[Reason]}})';
-  await expect(evaluatePowerQuery(source, [], false, new Map(), undefined, files)).resolves.toEqual([['Reason'], ['DataSource.Error']]);
+it('uses the attached workbook query fallback for an empty file', async () => {
+  const files = new Map([['empty.xls', new Uint8Array()]]);
+  const source = 'try Excel.Workbook(File.Contents("empty.xls")) catch (e) => #table({"Reason", "Message"}, {{e[Reason], e[Message]}})';
+  await expect(evaluatePowerQuery(source, [], false, new Map(), undefined, files)).resolves.toEqual([
+    ['Reason', 'Message'], ['DataSource.Error', 'Excel.Workbook cannot open an empty file.'],
+  ]);
 });
 
 it('reads an attached file by its exact M path with typed CSV conversion', async () => {
