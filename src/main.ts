@@ -60,7 +60,7 @@ app.innerHTML = `
   </nav>
   <div id="notice" class="notice" hidden></div>
   <main class="workspace"><div id="editor" aria-label="Spreadsheet editor"></div><aside id="panel" hidden aria-label="Workbook panel"></aside><aside id="validation-prompt" role="status" hidden><strong></strong><div></div></aside></main>
-  <input type="file" id="file" accept=".clearcell,.json,.xlsx,.xlsm,.csv,.tsv" hidden>
+  <input type="file" id="file" accept=".clearcell,.json,.xlsx,.xlsm,.xls,.xlsb,.csv,.tsv" hidden>
   <dialog id="dialog"><form method="dialog"><button class="dialog-close" aria-label="Close dialog">×</button></form><div id="dialog-content"></div></dialog>
   <div id="toast" role="status" hidden></div>
 `;
@@ -264,7 +264,10 @@ $<HTMLInputElement>('#file').addEventListener('change', async event => {
   const input = event.target as HTMLInputElement; const file = input.files?.[0]; input.value = ''; if (!file) return;
   try {
     toast(`Opening ${file.name}…`);
-    const result = /\.xls[xm]$/i.test(file.name) ? await importXlsx(await file.arrayBuffer(), file.name) : /\.(csv|tsv)$/i.test(file.name) ? importCsv(await file.text(), file.name) : parseDocument(await file.text());
+    const result = /\.xlsb?$/i.test(file.name) ? await (await import('./binary-excel')).importBinaryExcel(await file.arrayBuffer(), file.name)
+      : /\.xls[xm]$/i.test(file.name) ? await importXlsx(await file.arrayBuffer(), file.name)
+      : /\.(csv|tsv)$/i.test(file.name) ? importCsv(await file.text(), file.name)
+      : parseDocument(await file.text());
     if (!result.ok) throw new Error(result.error);
     result.value.workbook.id = uid();
     await saveSource(result.value.workbook.id, file);

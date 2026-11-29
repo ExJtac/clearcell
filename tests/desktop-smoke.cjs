@@ -192,7 +192,8 @@ app.once('browser-window-created', (_event, window) => {
       await testValidation(window);
       await testPrint(window);
       await testProtection(window);
-      console.log(`Desktop startup, IndexedDB, Goal Seek, live data tables, scenario summaries, Solver, validation, charts, embedded images, conditional formatting, structured tables, worksheet PDF rendering, and workbook protection passed on ${process.platform}.`);
+      await testBinaryExcel(window);
+      console.log(`Desktop startup, IndexedDB, Goal Seek, live data tables, scenario summaries, Solver, validation, charts, embedded images, conditional formatting, structured tables, worksheet PDF rendering, workbook protection, and legacy Excel import passed on ${process.platform}.`);
       clearTimeout(timeout);
       app.exit(0);
     } catch (error) {
@@ -461,4 +462,37 @@ async function testProtection(window) {
     return stableTabs;
   })()`, true);
   if (!proof) throw new Error('Sheet structure changed while the workbook was protected.');
+}
+
+async function testBinaryExcel(window) {
+  const imported = await window.webContents.executeJavaScript(`(async () => {
+    // BIFF2 workbook containing a number record with the value 42 at A1.
+    const bytes = new Uint8Array([9,0,4,0,2,0,16,0,30,0,8,0,7,71,101,110,101,114,97,108,67,0,4,0,0,0,0,0,2,0,9,0,0,0,0,0,0,0,0,42,0,10,0,0,0]);
+    const input = document.querySelector('#file');
+    const transfer = new DataTransfer();
+    transfer.items.add(new File([bytes], 'legacy-smoke.xls'));
+    input.files = transfer.files;
+    input.dispatchEvent(new Event('change'));
+    const database = await new Promise((resolve, reject) => {
+      const request = indexedDB.open('clearcell');
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(request.error);
+    });
+    try {
+      for (let attempt = 0; attempt < 160; attempt++) {
+        const books = await new Promise((resolve, reject) => {
+          const request = database.transaction('workbooks').objectStore('workbooks').getAll();
+          request.onsuccess = () => resolve(request.result);
+          request.onerror = () => reject(request.error);
+        });
+        const book = books.find(entry => entry.workbook.name === 'legacy-smoke')?.workbook;
+        if (book?.sheets[book.sheetOrder[0]].cellData?.[0]?.[0]?.v === 42) return true;
+        await new Promise(resolve => setTimeout(resolve, 50));
+      }
+      throw new Error(document.querySelector('#toast').textContent || 'The binary workbook did not open.');
+    } finally {
+      database.close();
+    }
+  })()`, true);
+  if (!imported) throw new Error('The legacy workbook did not retain the number in A1.');
 }
