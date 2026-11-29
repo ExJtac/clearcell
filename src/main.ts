@@ -42,6 +42,7 @@ import { isProcedureName, parseVba } from './vba/parser';
 import type { EmbeddedModule } from './vba/project';
 import { ClearcellValidationPlugin } from './validation';
 import { ChangeWorkbookTables, ClearcellTablesPlugin, WorkbookTableService, type WorkbookTable } from './workbook-tables';
+import { showPrintSetup } from './print-ui';
 import './style.css';
 
 Chart.register(...registerables);
@@ -50,7 +51,7 @@ app.innerHTML = `
   <header class="topbar">
     <a class="brand" href="#" aria-label="Clearcell home"><span class="brand-icon">▦</span><span>clearcell<span class="preview">PREVIEW</span></span></a>
     <span class="divider"></span><div class="document-heading"><input id="document-name" aria-label="Workbook name" value="Loading workbook…"><div id="save-state" role="status">Opening your workspace</div></div>
-    <div class="top-actions"><button id="library" class="quiet">Workbooks</button><button id="open" class="quiet">Open file</button><button id="download" class="primary">↓ Download <span class="desktop-label">workbook</span></button></div>
+    <div class="top-actions"><button id="library" class="quiet">Workbooks</button><button id="open" class="quiet">Open file</button><button id="print" class="quiet">Print</button><button id="download" class="primary">↓ Download <span class="desktop-label">workbook</span></button></div>
   </header>
   <nav class="workspace-tools" aria-label="Workbook tools">
     <div class="tool-group"><button id="new">＋ New</button><button id="sample">Sample</button><span class="divider"></span><button id="tables">Tables</button><button id="chart">▥ Chart</button><button id="pivot">▦ Pivot tables</button><button id="transform">⇄ Queries</button><button id="data-model">Data model</button><button id="what-if">What-if</button><button id="automate">⌘ Automate</button><button id="macros">VBA</button></div>
@@ -269,6 +270,11 @@ $<HTMLInputElement>('#file').addEventListener('change', async event => {
     await openDocument(result.value);
     toast(`Opened ${file.name}${result.value.warnings.length ? ' with compatibility limits' : ''}.`);
   } catch (reason) { error(reason); }
+});
+
+action('#print', async () => {
+  await liveTables?.settle();
+  showPrintSetup(workbook(), dialog, modal, markDirty);
 });
 
 action('#download', () => {
@@ -1170,7 +1176,13 @@ action('#help', () => {
 });
 window.addEventListener('beforeunload', event => { if (dirty) { event.preventDefault(); event.returnValue = ''; } });
 document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') void flush().catch(error); });
-document.addEventListener('keydown', event => { if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 's') { event.preventDefault(); $('#download').click(); } });
+document.addEventListener('keydown', event => {
+  if (!event.metaKey && !event.ctrlKey) return;
+  const key = event.key.toLowerCase();
+  if (key !== 's' && key !== 'p') return;
+  event.preventDefault();
+  if (!dialog.open) $(key === 's' ? '#download' : '#print').click();
+});
 
 async function start() {
   let initial: Document | undefined;

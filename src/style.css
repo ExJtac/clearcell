@@ -118,3 +118,18 @@
 
 .sheet-table-card { display: flex; align-items: stretch; gap: .4rem; }
 .sheet-table-card .workbook-card { flex: 1; text-align: left; overflow-wrap: anywhere; }
+
+dialog.print-dialog { width: min(72rem, calc(100% - 2rem)); max-width: none; }
+.print-workspace { display: grid; grid-template-columns: minmax(15rem, 20rem) minmax(0, 1fr); gap: 1rem; }
+.print-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .5rem; }
+.print-fields[hidden] { display: none; }
+.print-workspace details { margin: .6rem 0; }
+.print-workspace details summary { cursor: pointer; font-weight: 600; }
+.print-actions { display: flex; flex-wrap: wrap; gap: .4rem; margin-top: .75rem; }
+.print-result { min-width: 0; }
+#print-pages { font-size: .82rem; color: #526961; min-height: 1.5rem; }
+#print-preview { background: #e9eeeb; border: 1px solid #d5dfd9; border-radius: .35rem; width: 100%; height: min(66vh, 42rem); }
+@media (max-width: 760px) {
+  .print-workspace { grid-template-columns: 1fr; }
+  #print-preview { height: 45vh; }
+}

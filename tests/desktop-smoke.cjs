@@ -1,4 +1,4 @@
-const { app } = require('electron');
+const { app, BrowserWindow } = require('electron');
 const { mkdtempSync } = require('node:fs');
 const { tmpdir } = require('node:os');
 const path = require('node:path');
@@ -190,7 +190,8 @@ app.once('browser-window-created', (_event, window) => {
       })()`, true);
       if (solver !== 'Optimal solution · Objective 24') throw new Error(`Unexpected Solver result: ${solver}`);
       await testValidation(window);
-      console.log(`Desktop startup, IndexedDB, Goal Seek, live data tables, scenario summaries, Solver, validation, charts, conditional formatting, and structured tables passed on ${process.platform}.`);
+      await testPrint(window);
+      console.log(`Desktop startup, IndexedDB, Goal Seek, live data tables, scenario summaries, Solver, validation, charts, conditional formatting, structured tables, and worksheet PDF rendering passed on ${process.platform}.`);
       clearTimeout(timeout);
       app.exit(0);
     } catch (error) {
@@ -259,7 +260,11 @@ async function testValidation(window) {
     await view.debugger.sendCommand('Input.dispatchKeyEvent', { type: 'keyUp', key, code: key, windowsVirtualKeyCode });
   };
   const select = async address => {
-    await evaluate("document.querySelector('[data-u-comp=defined-name] input').select()");
+    await evaluate(`(() => {
+      const field = document.querySelector('[data-u-comp=defined-name] input');
+      field.focus();
+      field.select();
+    })()`);
     await view.debugger.sendCommand('Input.insertText', { text: address });
     await key('Enter', 13);
     await wait(`() => document.querySelector('[data-u-comp=defined-name] input')?.value === '${address}'`, `Could not select ${address}.`);
@@ -365,3 +370,40 @@ async function testValidation(window) {
 }
 
 require('../desktop/main.cjs');
+
+async function testPrint(window) {
+  const html = await window.webContents.executeJavaScript(`(async () => {
+    document.querySelector('#print').click();
+    let form;
+    for (let attempt = 0; attempt < 100; attempt++) {
+      form = document.querySelector('#print-settings');
+      if (form) break;
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
+    if (!form) throw new Error(document.querySelector('#toast')?.textContent || 'The worksheet print dialog did not open.');
+    const frame = document.querySelector('#print-preview');
+    form.elements.orientation.value = 'landscape';
+    form.elements.areas.value = 'A1:F2';
+    form.elements.footer.value = '&RPage &P of &N';
+    form.querySelector('#print-save').click();
+    for (let attempt = 0; attempt < 100; attempt++) {
+      const table = frame.contentDocument?.querySelector('.page table');
+      const footer = frame.contentDocument?.querySelector('.page footer')?.textContent;
+      const status = document.querySelector('#print-pages').textContent;
+      if (table?.rows[1]?.cells[5]?.textContent.trim() === '16' && table.rows.length === 2
+        && footer?.includes('Page 1 of 1') && status.includes('Setup saved')) return frame.srcdoc;
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
+    throw new Error(document.querySelector('#print-error').textContent || 'Print preview did not contain the current worksheet.');
+  })()`, true);
+  const output = new BrowserWindow({ show: false, webPreferences: { sandbox: true } });
+  try {
+    await output.loadURL(`data:text/html;base64,${Buffer.from(html).toString('base64')}`);
+    const pdf = await output.webContents.printToPDF({ preferCSSPageSize: true, printBackground: true });
+    if (pdf.subarray(0, 5).toString() !== '%PDF-' || pdf.length < 1000) {
+      throw new Error('Electron did not render the worksheet to PDF.');
+    }
+  } finally {
+    output.destroy();
+  }
+}

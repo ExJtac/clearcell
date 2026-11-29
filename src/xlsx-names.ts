@@ -4,11 +4,13 @@ import type { IWorkbookData } from '@univerjs/core';
 import { isReferenceStrings, type IDefinedNameMapItem } from '@univerjs/engine-formula';
 import { SCOPE_WORKBOOK_VALUE_DEFINED_NAME } from '@univerjs/sheets';
 
+import { isPrintName, printNames, writePrintOptions } from './xlsx-print';
+import { printSettings, printSettingsKey } from './print-settings';
 import { readPart, spreadsheetNamespaces, workbookPart, xmlText } from './xlsx-package';
 // Univer owns this snapshot resource. Its serializer and loader use a map keyed by name ID.
 export const namesResource = 'SHEET_DEFINED_NAME_PLUGIN';
 
-type ExcelName = {
+export type ExcelName = {
   name: string;
   definition: string;
   localSheetId?: string;
@@ -130,9 +132,10 @@ export function definedNames(book: IWorkbookData) {
 }
 
 function serializedNames(book: IWorkbookData): string {
-  return definedNames(book).map(name => {
+  return definedNames(book).flatMap(name => {
     const local = name.localSheetId === SCOPE_WORKBOOK_VALUE_DEFINED_NAME ? undefined : name.localSheetId;
     const index = local ? book.sheetOrder.indexOf(local) : -1;
+    if (local && book.sheets[local]?.custom?.[printSettingsKey] && isPrintName({ name: name.name, definition: '', localSheetId: String(index) })) return [];
     if (local && index < 0) throw new Error(`The scope of the name "${name.name}" is no longer available.`);
     const scope = index >= 0 ? ` localSheetId="${index}"` : '';
     const hidden = name.hidden ? ' hidden="1"' : '';
@@ -144,14 +147,23 @@ function serializedNames(book: IWorkbookData): string {
   }).join('');
 }
 
-export async function writeDefinedNames(bytes: ArrayBuffer, book: IWorkbookData): Promise<ArrayBuffer> {
-  const names = serializedNames(book);
-  if (!names) return bytes;
+export async function writeWorkbookNamesAndPrintOptions(bytes: ArrayBuffer, book: IWorkbookData): Promise<ArrayBuffer> {
+  const pageNames = printNames(book).map(({ name, localSheetId, definition }) =>
+    `<definedName name="${name}" localSheetId="${localSheetId}">${xmlText(definition)}</definedName>`).join('');
+  const names = serializedNames(book) + pageNames;
+  const gridlineSheets = new Set(book.sheetOrder.flatMap(id => {
+    const sheet = book.sheets[id];
+    return printSettings(sheet).gridlines ? [sheet.name ?? 'Sheet'] : [];
+  }));
+  if (!names && !gridlineSheets.size) return bytes;
   const { zip, xml, parsed } = await openWorkbookPart(bytes);
-  if (parsed.namesBlock || parsed.afterSheets === undefined) {
-    throw new Error('Workbook XML did not have the expected structure for exporting defined names.');
+  if (names) {
+    if (parsed.namesBlock || parsed.afterSheets === undefined) {
+      throw new Error('Workbook XML did not have the expected structure for exporting defined names.');
+    }
+    const offset = parsed.afterSheets;
+    zip.file(workbookPart, xml.slice(0, offset) + '<definedNames>' + names + '</definedNames>' + xml.slice(offset));
   }
-  const offset = parsed.afterSheets;
-  zip.file(workbookPart, xml.slice(0, offset) + '<definedNames>' + names + '</definedNames>' + xml.slice(offset));
+  await writePrintOptions(zip, gridlineSheets);
   return zip.generateAsync({ type: 'arraybuffer', compression: 'DEFLATE' });
 }
