@@ -190,7 +190,7 @@ app.once('browser-window-created', (_event, window) => {
       })()`, true);
       if (solver !== 'Optimal solution · Objective 24') throw new Error(`Unexpected Solver result: ${solver}`);
       await testValidation(window);
-      console.log(`Desktop startup, IndexedDB, Goal Seek, live data tables, scenario summaries, Solver, validation, charts, and conditional formatting passed on ${process.platform}.`);
+      console.log(`Desktop startup, IndexedDB, Goal Seek, live data tables, scenario summaries, Solver, validation, charts, conditional formatting, and structured tables passed on ${process.platform}.`);
       clearTimeout(timeout);
       app.exit(0);
     } catch (error) {
@@ -317,7 +317,6 @@ async function testValidation(window) {
   }
   await select('D2');
   await enter('16');
-  view.debugger.detach();
   await wait(`() => [...document.querySelectorAll('#editor canvas')].some(canvas => {
     if (canvas.width < 300 || canvas.height < 180) return false;
     const ctx = canvas.getContext('2d');
@@ -335,6 +334,34 @@ async function testValidation(window) {
     const data = canvas.getContext('2d').getImageData(0, 0, canvas.width, canvas.height).data;
     return data.some((value, index) => index % 4 === 3 && value > 0);
   }`, 'The linked chart did not render in the desktop editor.');
+  await select('A1:D2');
+  await evaluate("document.querySelector('#tables').click()");
+  await wait("() => Boolean(document.querySelector('#table-new'))", 'The worksheet table panel did not open.');
+  await evaluate("document.querySelector('#table-new').click()");
+  await wait("() => document.querySelector('[data-table] strong')?.textContent === 'Table1'", 'The selected cells did not become a table.');
+  await select('F2');
+  await enter('=SUM(Table1[Score])');
+  await evaluate(`(async () => {
+    const database = await new Promise((resolve, reject) => {
+      const open = indexedDB.open('clearcell');
+      open.onsuccess = () => resolve(open.result);
+      open.onerror = () => reject(open.error);
+    });
+    try {
+      for (let attempt = 0; attempt < 160; attempt++) {
+        const documents = await new Promise((resolve, reject) => {
+          const request = database.transaction('workbooks').objectStore('workbooks').getAll();
+          request.onsuccess = () => resolve(request.result);
+          request.onerror = () => reject(request.error);
+        });
+        const result = documents.find(item => item.workbook.name === 'Validation smoke')?.workbook.sheets.orders.cellData[1]?.[5];
+        if (result?.v === 16 && result.f === '=SUM(Table1[Score])') return;
+        await new Promise(resolve => setTimeout(resolve, 50));
+      }
+      throw new Error('The desktop formula did not evaluate its structured table reference.');
+    } finally { database.close(); }
+  })()`);
+  view.debugger.detach();
 }
 
 require('../desktop/main.cjs');

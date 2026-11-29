@@ -1,3 +1,4 @@
+import type { WorkbookTable } from '../workbook-tables';
 import { DateSystem, type IRange, type IWorkbookData } from '@univerjs/core';
 import type JSZip from 'jszip';
 import type { Scalar } from '../analytics';
@@ -167,7 +168,7 @@ function filterRange(layout: LayoutPart, range: IRange) {
   return { startRow, endRow: range.startRow - 2, startColumn: range.startColumn, endColumn: range.startColumn + 1 };
 }
 
-export async function readExcelPivots(zip: JSZip, book: IWorkbookData): Promise<{ pivots: PivotSpec[]; omitted: number }> {
+export async function readExcelPivots(zip: JSZip, book: IWorkbookData, tables: WorkbookTable[]): Promise<{ pivots: PivotSpec[]; omitted: number }> {
   const parts = await workbookStructure(zip);
   if (!parts.caches.size) return { pivots: [], omitted: 0 };
   const sheetIds = new Map(book.sheetOrder.map(id => [book.sheets[id].name ?? '', id]));
@@ -177,25 +178,14 @@ export async function readExcelPivots(zip: JSZip, book: IWorkbookData): Promise<
     const sheetId = sheetIds.get(name);
     return relation && sheetId ? [{ sheetId, path: target(workbookPart, relation) }] : [];
   });
-  let namedTables: Promise<Map<string, { sheetId: string; range: IRange }>> | undefined;
-  const tableSource = async (name: string) => {
-    namedTables ??= (async () => {
-      const tables = new Map<string, { sheetId: string; range: IRange }>();
-      for (const sheet of lookups) for (const relation of await relationships(zip, sheet.path)) {
-        if (!relationType(relation, 'table')) continue;
-        scanXml(await readPart(zip, target(sheet.path, relation)), entry => {
-          if (!isPartTag(entry) || entry.depth || entry.tag.local !== 'table') return;
-          const range = parseRange(entry.tag.attributes.ref?.value);
-          if (!range || enabled(entry.tag.attributes.totalsRowShown?.value) || Number(entry.tag.attributes.totalsRowCount?.value ?? 0) > 0) return;
-          for (const name of [entry.tag.attributes.name?.value, entry.tag.attributes.displayName?.value]) {
-            if (name) tables.set(name.toLowerCase(), { sheetId: sheet.sheetId, range });
-          }
-        });
-      }
-      return tables;
-    })();
-    return (await namedTables).get(name.toLowerCase());
-  };
+  const namedTables = new Map<string, { sheetId: string; range: IRange }>();
+  for (const table of tables) {
+    if (!table.showHeader || table.showTotals) continue;
+    const location = { sheetId: table.sheetId, range: table.range };
+    namedTables.set(table.name.toLowerCase(), location);
+    if (table.matchName) namedTables.set(table.matchName.toLowerCase(), location);
+  }
+  const tableSource = async (name: string) => namedTables.get(name.toLowerCase());
 
   const epoch = book.dateSystem === DateSystem.Date1904 ? 24107 : 25569;
   const pivots: PivotSpec[] = [];

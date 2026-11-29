@@ -1,5 +1,5 @@
 import { createUniver, LocaleType, mergeLocales } from '@univerjs/presets';
-import { CellValueType, CommandType, DataValidationErrorStyle, IResourceManagerService, type ICellData, type IRange, type IWorksheetData } from '@univerjs/core';
+import { CellValueType, CommandType, DataValidationErrorStyle, ICommandService, IResourceManagerService, IUndoRedoService, Rectangle, type ICellData, type IRange, type IWorksheetData } from '@univerjs/core';
 import { CalculationMode } from '@univerjs/sheets-formula';
 import { deserializeRangeWithSheet, isReferenceStringWithEffectiveColumn } from '@univerjs/engine-formula';
 import { UniverSheetsCorePreset } from '@univerjs/preset-sheets-core';
@@ -41,6 +41,7 @@ import { aggregates, buildPivot, type Aggregate, type PivotSpec } from './pivot'
 import { isProcedureName, parseVba } from './vba/parser';
 import type { EmbeddedModule } from './vba/project';
 import { ClearcellValidationPlugin } from './validation';
+import { ChangeWorkbookTables, ClearcellTablesPlugin, WorkbookTableService, type WorkbookTable } from './workbook-tables';
 import './style.css';
 
 Chart.register(...registerables);
@@ -52,7 +53,7 @@ app.innerHTML = `
     <div class="top-actions"><button id="library" class="quiet">Workbooks</button><button id="open" class="quiet">Open file</button><button id="download" class="primary">↓ Download <span class="desktop-label">workbook</span></button></div>
   </header>
   <nav class="workspace-tools" aria-label="Workbook tools">
-    <div class="tool-group"><button id="new">＋ New</button><button id="sample">Sample</button><span class="divider"></span><button id="chart">▥ Chart</button><button id="pivot">▦ Pivot tables</button><button id="transform">⇄ Queries</button><button id="data-model">Data model</button><button id="what-if">What-if</button><button id="automate">⌘ Automate</button><button id="macros">VBA</button></div>
+    <div class="tool-group"><button id="new">＋ New</button><button id="sample">Sample</button><span class="divider"></span><button id="tables">Tables</button><button id="chart">▥ Chart</button><button id="pivot">▦ Pivot tables</button><button id="transform">⇄ Queries</button><button id="data-model">Data model</button><button id="what-if">What-if</button><button id="automate">⌘ Automate</button><button id="macros">VBA</button></div>
     <div class="tool-group"><span class="local-badge"><span></span>Local workspace</span><button id="help" aria-label="Help and compatibility">ⓘ Guide</button></div>
   </nav>
   <div id="notice" class="notice" hidden></div>
@@ -82,7 +83,7 @@ let toastTimer: ReturnType<typeof setTimeout>;
 const { univer, univerAPI } = createUniver({
   locale: LocaleType.EN_US,
   locales: { [LocaleType.EN_US]: mergeLocales(CoreEn, FilterEn, SortEn, ValidationEn, ConditionalEn, FindEn, LinkEn, DrawingEn, { clearcellValidation: { time: 'Time', timeCriterion: 'Enter a time, fractional day, or formula.' } }) },
-  plugins: [ClearcellValidationPlugin],
+  plugins: [ClearcellValidationPlugin, ClearcellTablesPlugin],
   presets: [UniverSheetsCorePreset({ container: 'editor', formula: { initialFormulaComputing: CalculationMode.FORCED } }), UniverSheetsFilterPreset(), UniverSheetsSortPreset(), UniverSheetsDataValidationPreset(), UniverSheetsConditionalFormattingPreset(), UniverSheetsFindReplacePreset(), UniverSheetsHyperLinkPreset(), UniverSheetsDrawingPreset()],
 });
 const workbook = () => { const book = univerAPI.getActiveWorkbook(); if (!book) throw new Error('No workbook is open.'); return book; };
@@ -331,6 +332,72 @@ action('#library', async () => {
   openPanel('Your workbooks', `<p class="panel-description">Saved in this browser or desktop installation. Download a workbook to move it to another device.</p><div class="workbook-list">${docs.map((doc, i) => `<button data-book="${i}" class="workbook-card"><span class="file-icon">▦</span><span><strong>${escape(doc.workbook.name)}</strong><small>${doc.workbook.sheetOrder.length} sheet(s) · ${new Date(doc.updatedAt).toLocaleDateString()}</small></span>${doc.workbook.id === current.workbook.id ? '<i>Open</i>' : ''}</button>`).join('')}</div>`);
   panel.querySelectorAll<HTMLButtonElement>('[data-book]').forEach(button => button.onclick = () => { void openDocument(docs[Number(button.dataset.book)]).catch(error); });
 });
+
+function saveWorkbookTables(tables: WorkbookTable[]) {
+  const injector = univer.__getInjector();
+  const unitId = workbook().getId();
+  const previous = injector.get(WorkbookTableService).tables(unitId);
+  const mutation = (entries: WorkbookTable[]) => ({ id: ChangeWorkbookTables.id, params: { unitId, tables: entries } });
+  const redo = mutation(tables);
+  if (!injector.get(ICommandService).syncExecuteCommand(redo.id, redo.params)) throw new Error('The worksheet tables could not be saved.');
+  injector.get(IUndoRedoService).pushUndoRedo({ unitID: unitId, undoMutations: [mutation(previous)], redoMutations: [redo] });
+  markDirty();
+}
+
+function showWorkbookTables() {
+  const book = workbook();
+  const service = univer.__getInjector().get(WorkbookTableService);
+  const tables = service.tables(book.getId()).filter(table => book.getSheetBySheetId(table.sheetId));
+  openPanel('Worksheet tables', `
+    <button id="table-new" class="primary full">＋ Table from selection</button>
+    <div class="workbook-list">
+      ${tables.map((table, index) => `<div class="sheet-table-card"><button class="workbook-card" data-table="${index}">
+        <span><strong>${escape(table.name)}</strong><small>${escape(sourceLabel(table.sheetId, table.range))}</small></span>
+      </button><button class="quiet" data-remove-table="${index}" aria-label="Remove ${escape(table.name)}">Remove</button></div>`).join('')}
+    </div>
+    ${tables.length ? '' : '<p class="panel-description">Select a range with a header row and at least one data row.</p>'}
+  `);
+  action('#table-new', () => {
+    const { values, sheetId, range } = selected();
+    if (values.length < 2) throw new Error('Select a header row and at least one data row.');
+    const headers = values[0];
+    const names = headers.map(value => typeof value === 'string' ? value : '');
+    if (names.some(name => !name.trim() || name.length > 255) || new Set(names.map(name => name.toUpperCase())).size !== names.length) {
+      throw new Error('The first row of a table needs unique text headers.');
+    }
+    const selection = range.getRange();
+    if (tables.some(table => table.sheetId === sheetId && Rectangle.intersects(table.range, selection))) {
+      throw new Error('Select cells outside existing tables.');
+    }
+    let n = 1;
+    const used = new Set(tables.flatMap(table => [table.name.toUpperCase(), table.matchName?.toUpperCase()]));
+    while (used.has(`TABLE${n}`)) n++;
+    const table: WorkbookTable = { id: uid(), name: `Table${n}`, sheetId, range: selection,
+      columns: names.map(name => ({ name })), showHeader: true, showTotals: false,
+      style: { name: 'TableStyleMedium2', rowStripes: true }, filter: { ref: selection },
+    };
+    saveWorkbookTables([...tables, table]);
+    showWorkbookTables();
+  });
+  panel.querySelectorAll<HTMLButtonElement>('[data-table]').forEach(button => {
+    button.onclick = () => {
+      const table = tables[Number(button.dataset.table)];
+      const sheet = book.getSheetBySheetId(table.sheetId);
+      if (!sheet) return;
+      sheet.activate();
+      sheet.getRange(table.range).activate();
+    };
+  });
+  panel.querySelectorAll<HTMLButtonElement>('[data-remove-table]').forEach(button => {
+    button.onclick = () => {
+      const removed = tables[Number(button.dataset.removeTable)];
+      saveWorkbookTables(tables.filter(table => table.id !== removed.id));
+      showWorkbookTables();
+    };
+  });
+}
+
+action('#tables', showWorkbookTables);
 
 function chartVector(vector: ChartVector, display: boolean): ChartPoint[] {
   if ('points' in vector) return vector.points;

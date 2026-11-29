@@ -115,3 +115,6 @@
 .validation-alert { max-width: min(24rem, calc(100% - 2rem)); }
 .validation-alert p { white-space: pre-wrap; overflow-wrap: anywhere; }
 .validation-alert-actions { display: flex; justify-content: flex-end; gap: .5rem; }
+
+.sheet-table-card { display: flex; align-items: stretch; gap: .4rem; }
+.sheet-table-card .workbook-card { flex: 1; text-align: left; overflow-wrap: anywhere; }
