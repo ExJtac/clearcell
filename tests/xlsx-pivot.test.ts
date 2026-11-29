@@ -3,7 +3,7 @@ import JSZip from 'jszip';
 import { expect, it } from 'vitest';
 import { exportXlsx, importXlsx } from '../src/exchange';
 import { blankWorkbook, parseDocument } from '../src/model';
-import { buildPivot, type PivotSpec } from '../src/pivot';
+import { buildPivot, summarizePivot, type PivotSpec } from '../src/pivot';
 import { selectedPivotLabel, type PivotLabelOperator } from '../src/pivot-labels';
 
 function fixture() {
@@ -245,6 +245,67 @@ it('retains imported item order when new categories appear, with independent mea
     axisItemOrder: [{ field: 0, items: ['Services', 'Hardware', 'New'] }, { field: 1, items: ['Q2', 'Q1'] }],
     measureSorts: pivot.measureSorts,
   });
+});
+
+it('shows percentages of the row, column, and grand totals with weighted measures on either axis', () => {
+  const { pivot } = fixture();
+  const rows = [['Group', 'Period', 'Net'], ['A', 'Q1', 10], ['A', 'Q1', 30], ['A', 'Q2', 20], ['B', 'Q1', 40]];
+  const layout = {
+    ...pivot, rowTotals: true, hiddenRows: undefined, valueDisplay: 'percentOfTotal' as const,
+    additionalMeasures: [
+      { field: 2, aggregate: 'sum' as const, display: 'percentOfRow' as const },
+      { field: 2, aggregate: 'sum' as const, display: 'percentOfCol' as const },
+      { field: 2, aggregate: 'sum' as const },
+    ],
+  };
+  const { output, numberFormat } = summarizePivot(rows, layout);
+  expect(output[1]).toEqual(['A', 0.8, 2 / 3, 0.5, 40, 0.8, 1 / 3, 1, 20, 0.8, 1, 0.6, 60]);
+  expect(output[2]).toEqual(['B', 1.6, 1, 0.5, 40, null, null, null, null, 1.6, 1, 0.4, 40]);
+  expect(output[3]).toEqual(['Grand total', 80 / 3 / 25, 0.8, 1, 80, 0.8, 0.2, 1, 20, 1, 1, 1, 100]);
+  expect([numberFormat(0, 1), numberFormat(1, 1), numberFormat(1, 4)]).toEqual([undefined, '0.00%', undefined]);
+  const vertical = summarizePivot(rows, { ...layout, rowMeasurePosition: 1 });
+  expect(vertical.output.slice(1, 5).map(row => row.slice(2))).toEqual([
+    [0.8, 0.8, 0.8], [2 / 3, 1 / 3, 1], [0.5, 1, 0.6], [40, 20, 60],
+  ]);
+  expect([vertical.numberFormat(1, 2), vertical.numberFormat(4, 2), vertical.numberFormat(9, 2)])
+    .toEqual(['0.00%', undefined, '0.00%']);
+});
+
+it('exports editable Excel Show Values As settings and numeric percentage cells', async () => {
+  const { book, pivot } = fixture();
+  pivot.valueDisplay = 'percentOfCol';
+  pivot.additionalMeasures = [{ field: 2, aggregate: 'sum', name: 'Share of all', display: 'percentOfTotal' }];
+  const bytes = await exportXlsx(book, undefined, [pivot]);
+  const xml = await (await JSZip.loadAsync(bytes)).file('xl/pivotTables/pivotTable1.xml')!.async('string');
+  expect(xml).toContain('showDataAs="percentOfCol" numFmtId="10"');
+  expect(xml).toContain('showDataAs="percentOfTotal" numFmtId="10"');
+  const excel = new ExcelJS.Workbook();
+  await excel.xlsx.load(bytes);
+  const sheet = excel.getWorksheet(pivot.title)!;
+  expect(sheet.getCell('B4').value).toBeCloseTo(15 / (130 / 3));
+  expect(sheet.getCell('C4').value).toBeCloseTo(30 / 180);
+  expect(sheet.getCell('C4').numFmt).toBe('0.00%');
+  const copy = await importXlsx(bytes, 'value-display.xlsx');
+  if (!copy.ok) throw new Error(copy.error);
+  expect(copy.value.pivots?.[0]).toMatchObject({ valueDisplay: pivot.valueDisplay, additionalMeasures: pivot.additionalMeasures });
+  copy.value.pivots![0].valueDisplay = undefined;
+  const normal = new ExcelJS.Workbook();
+  await normal.xlsx.load(await exportXlsx(copy.value.workbook, undefined, copy.value.pivots));
+  expect(normal.getWorksheet(pivot.title)!.getCell('B4').value).toBe(15);
+  expect(normal.getWorksheet(pivot.title)!.getCell('B4').numFmt).toBeUndefined();
+  expect(normal.getWorksheet(pivot.title)!.getCell('C4').numFmt).toBe('0.00%');
+});
+
+it('writes zero-denominator percentages as native Excel errors', async () => {
+  const { book, pivot } = fixture();
+  pivot.valueDisplay = 'percentOfTotal';
+  pivot.columnField = null;
+  pivot.aggregate = 'sum';
+  pivot.range = { ...pivot.range, endRow: 4 };
+  book.sheets[pivot.sheetId].cellData![4][4] = { v: -9 };
+  const excel = new ExcelJS.Workbook();
+  await excel.xlsx.load(await exportXlsx(book, undefined, [pivot]));
+  expect(excel.getWorksheet(pivot.title)!.getCell('B2').value).toEqual({ error: '#DIV/0!' });
 });
 
 it('moves a growing pivot to a new export sheet without overwriting adjacent workbook data', async () => {

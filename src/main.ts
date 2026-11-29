@@ -1,5 +1,5 @@
 import { createUniver, LocaleType, mergeLocales } from '@univerjs/presets';
-import { CellValueType, CommandType, DataValidationErrorStyle, ICommandService, IResourceManagerService, IUndoRedoService, Rectangle, type ICellData, type IRange, type IWorksheetData } from '@univerjs/core';
+import { CellValueType, CommandType, DataValidationErrorStyle, ICommandService, IResourceManagerService, IUndoRedoService, numfmt, Rectangle, type ICellData, type IRange, type IWorksheetData } from '@univerjs/core';
 import { CalculationMode } from '@univerjs/sheets-formula';
 import { deserializeRangeWithSheet, FormulaDataModel, isReferenceStringWithEffectiveColumn } from '@univerjs/engine-formula';
 import { UniverSheetsCorePreset } from '@univerjs/preset-sheets-core';
@@ -42,7 +42,8 @@ import { watchDataTables } from './what-if/live';
 import { isTransform, parseAutomation, runQuery, transforms, type PowerQuery, type QuerySpec, type Scalar, type StepQuery } from './analytics';
 import { queryOutputMetadata, refreshQueryOutput } from './queries/load';
 import { bindPivotFilters, bindPivotLabelFilters, bindPivotValueFilters } from './pivot-filters-ui';
-import { aggregates, buildPivot, maxPivotMeasures, pivotMeasureNames, type Aggregate, type PivotMeasure, type PivotSpec, type PivotSubtotal } from './pivot';
+import { aggregates, buildPivot, maxPivotMeasures, pivotMeasureNames, summarizePivot, type Aggregate, type PivotMeasure, type PivotSpec, type PivotSubtotal } from './pivot';
+import { isPivotValueDisplay, pivotValueDisplays } from './pivot-values';
 import { isProcedureName, parseVba } from './vba/parser';
 import type { EmbeddedModule } from './vba/project';
 import type { MacroSource } from './vba/runtime';
@@ -266,7 +267,8 @@ function selected() {
   return { range, values: rangeValues(sheetId, range.getRange()), sheetId };
 }
 
-function addOutput(name: string, rows: Scalar[][], hasHeader = true, anchorCustom?: ICellData['custom']) {
+type OutputOptions = { hasHeader?: boolean; anchorCustom?: ICellData['custom']; numberFormat?: (row: number, column: number) => string | undefined };
+function addOutput(name: string, rows: Scalar[][], { hasHeader = true, anchorCustom, numberFormat }: OutputOptions = {}) {
   if (!rows.length || !rows[0].length) throw new Error('No output rows.');
   const book = workbook();
   const names = new Set(book.getSheets().map(sheet => sheet.getSheetName().toLowerCase()));
@@ -282,7 +284,9 @@ function addOutput(name: string, rows: Scalar[][], hasHeader = true, anchorCusto
       if (value === null) return;
       const t = typeof value === 'number' ? CellValueType.NUMBER
         : typeof value === 'boolean' ? CellValueType.BOOLEAN : CellValueType.STRING;
-      cells[c] = { v: value, t, ...(hasHeader && r === 0 ? { s: { bl: 1 } } : {}) };
+      const format = typeof value === 'number' ? numberFormat?.(r, c) : undefined;
+      const style = hasHeader && r === 0 ? { bl: 1 as const } : format ? { n: { pattern: format } } : undefined;
+      cells[c] = { v: value, t, ...(style ? { s: style } : {}) };
     });
     cellData[r] = cells;
   });
@@ -744,19 +748,24 @@ function showPivots(activeId?: string) {
   const preview = $('#pivot-preview');
   try {
     const source = typedRangeValues(active.sheetId, active.range);
-    const rows = buildPivot(source, active);
+    const { output: rows, numberFormat } = summarizePivot(source, active);
     const cell = (tag: 'th' | 'td', value: Scalar) => `<${tag}>${escape(value ?? '')}</${tag}>`;
+    const display = (value: Scalar, row: number, column: number) => {
+      const format = numberFormat(row, column);
+      return typeof value === 'number' && format ? numfmt.format(format, value, { throws: false }) : value;
+    };
     preview.innerHTML = `
       ${active.reportFilters?.length ? `<p>Report filters: ${active.reportFilters.map(filter => escape(source[0][filter.field])).join(', ')}</p>` : ''}
       <div class="pivot-scroll"><table aria-label="${escape(active.title)}">
         <thead><tr>${rows[0].slice(0, 12).map(value => cell('th', value)).join('')}</tr></thead>
-        <tbody>${rows.slice(1, 31).map(row => `<tr>${row.slice(0, 12).map(value => cell('td', value)).join('')}</tr>`).join('')}</tbody>
+        <tbody>${rows.slice(1, 31).map((row, r) => `<tr>${row.slice(0, 12).map((value, c) => cell('td', display(value, r + 1, c))).join('')}</tr>`).join('')}</tbody>
       </table></div>
       ${rows.length > 31 || rows[0].length > 12 ? '<p>Preview shows the first 30 results and 12 columns. Copy the complete result to a worksheet.</p>' : ''}
       <button id="pivot-copy" class="quiet full">Copy to new sheet</button>
     `;
     action('#pivot-copy', () => {
-      addOutput('Pivot', buildPivot(typedRangeValues(active.sheetId, active.range), active));
+      const { output, numberFormat } = summarizePivot(typedRangeValues(active.sheetId, active.range), active);
+      addOutput('Pivot', output, { numberFormat });
       toast('Pivot results copied to a new worksheet.');
     });
   } catch (reason) {
@@ -785,6 +794,8 @@ function editPivot(pivot: PivotSpec) {
   const labels = data[0].map((name, index) => name === null || name === '' ? `Column ${index + 1}` : String(name));
   const fieldOptions = labels.map((name, index) => `<option value="${index}">${escape(name)}</option>`).join('');
   const aggregateOptions = Object.entries(aggregates).map(([key, title]) => `<option value="${key}">${title}</option>`).join('');
+  const displayOptions = '<option value="">No calculation</option>'
+    + Object.entries(pivotValueDisplays).map(([key, title]) => `<option value="${key}">${title}</option>`).join('');
   modal('Pivot table fields', `
     <label>Name<input id="pivot-title" value="${escape(pivot.title)}" maxlength="100"></label>
     <label>Rows<select id="pivot-rows"><option value="">None</option>${fieldOptions}</select></label>
@@ -797,6 +808,7 @@ function editPivot(pivot: PivotSpec) {
     <div id="pivot-column-subtotals"></div>
     <label>Values<select id="pivot-values">${fieldOptions}</select></label>
     <label>Summarize by<select id="pivot-aggregate">${aggregateOptions}</select></label>
+    <label>Show values as<select id="pivot-display">${displayOptions}</select></label>
     <label>Value label (optional)<input id="pivot-value-label" maxlength="255" value="${escape(pivot.valueName ?? '')}"></label>
     <div id="pivot-extra-values"></div>
     <button id="pivot-add-value" class="quiet">Add value field</button>
@@ -822,6 +834,7 @@ function editPivot(pivot: PivotSpec) {
   field('#pivot-columns').value = pivot.columnField === null ? '' : String(pivot.columnField);
   field('#pivot-values').value = String(pivot.valueField);
   field('#pivot-aggregate').value = pivot.aggregate;
+  field('#pivot-display').value = pivot.valueDisplay ?? '';
   $<HTMLInputElement>('#pivot-row-totals').checked = pivot.rowTotals ?? pivot.totals;
   $<HTMLInputElement>('#pivot-column-totals').checked = pivot.columnTotals ?? pivot.totals;
   const extraRows: (number | undefined)[] = [...(pivot.additionalRowFields ?? [])];
@@ -835,10 +848,13 @@ function editPivot(pivot: PivotSpec) {
   const axisFields = () => [...rowAxes(), ...columnAxes()];
   const valueField = field('#pivot-values');
   const primaryAggregate = field('#pivot-aggregate');
+  const primaryDisplay = field('#pivot-display');
   const valueLabel = $<HTMLInputElement>('#pivot-value-label');
   const measures: PivotMeasure[] = (pivot.additionalMeasures ?? []).map(measure => ({ ...measure }));
   const primaryMeasure = (): PivotMeasure => ({
     field: Number(valueField.value), aggregate: primaryAggregate.value as Aggregate, name: valueLabel.value.trim() || undefined,
+    display: isPivotValueDisplay(primaryDisplay.value) ? primaryDisplay.value : undefined,
+    percentFormat: primaryDisplay.value || !pivot.valueDisplay ? pivot.valuePercentFormat : undefined,
   });
   const valuePosition = field('#pivot-value-position');
   let rowMeasurePosition = pivot.rowMeasurePosition;
@@ -955,17 +971,24 @@ function editPivot(pivot: PivotSpec) {
         <button type="button" class="quiet" aria-label="Remove value field ${index + 2}">Remove</button>
       </div>
       <label>Summarize field ${index + 2} by<select data-value-aggregate>${aggregateOptions}</select></label>
+      <label>Show field ${index + 2} values as<select data-value-display>${displayOptions}</select></label>
       <label>Value label ${index + 2} (optional)<input maxlength="255" value="${escape(measure.name ?? '')}"></label>
     </section>`).join('');
     extraValues.querySelectorAll('section').forEach((section, index) => {
       const measure = measures[index];
       const source = section.querySelector<HTMLSelectElement>('[data-value-field]')!;
       const aggregate = section.querySelector<HTMLSelectElement>('[data-value-aggregate]')!;
+      const display = section.querySelector<HTMLSelectElement>('[data-value-display]')!;
       const label = section.querySelector('input')!;
       source.value = String(measure.field);
       aggregate.value = measure.aggregate;
+      display.value = measure.display ?? '';
       source.addEventListener('change', () => { measure.field = Number(source.value); valueFilters.render(); });
       aggregate.addEventListener('change', () => { measure.aggregate = aggregate.value as Aggregate; valueFilters.render(); });
+      display.addEventListener('change', () => {
+        if (!display.value && measure.display) measure.percentFormat = undefined;
+        measure.display = isPivotValueDisplay(display.value) ? display.value : undefined;
+      });
       label.addEventListener('input', () => { measure.name = label.value.trim() || undefined; valueFilters.render(); });
       section.querySelector('button')!.addEventListener('click', () => {
         measures.splice(index, 1);
@@ -1004,6 +1027,8 @@ function editPivot(pivot: PivotSpec) {
         valueField: primary.field,
         aggregate: primary.aggregate,
         valueName: primary.name,
+        valueDisplay: primary.display,
+        valuePercentFormat: primary.percentFormat,
         additionalMeasures: measures.length ? measures : undefined,
         rowMeasurePosition: measures.length && valuePosition.value !== '' ? Number(valuePosition.value) : undefined,
         rowSubtotals: readRowSubtotals(),
@@ -1120,7 +1145,7 @@ function showQueries(activeId?: string) {
       if (workbook().getId() !== bookId) throw new Error('The active workbook changed during the query.');
       if (!runButton.isConnected) return;
       if (!linked) {
-        addOutput('Query', rows, isM || active.hasHeader);
+        addOutput('Query', rows, { hasHeader: isM || active.hasHeader });
         toast('Query results copied to a new worksheet.');
       } else if (load && outputSheet) {
         const injector = univer.__getInjector();
@@ -1130,7 +1155,7 @@ function showQueries(activeId?: string) {
         markDirty();
         toast('Query output refreshed.');
       } else {
-        const created = addOutput('Query', rows, isM || active.hasHeader, queryOutputMetadata(active.id, rows));
+        const created = addOutput('Query', rows, { hasHeader: isM || active.hasHeader, anchorCustom: queryOutputMetadata(active.id, rows) });
         storeQuery({ ...active, load: { sheetId: created.getSheetId(), row: 0, column: 0 } });
         showQueries(active.id);
         toast('Query output loaded to a worksheet.');

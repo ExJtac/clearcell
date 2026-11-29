@@ -297,10 +297,17 @@ async function testValidation(window) {
     })()`);
     await view.debugger.sendCommand('Input.insertText', { text: address });
     await key('Enter', 13);
-    await wait(`() => document.querySelector('[data-u-comp=defined-name] input')?.value === '${address}'`, `Could not select ${address}.`);
+    await wait(`() => {
+      const field = document.querySelector('[data-u-comp=defined-name] input');
+      return field?.value === '${address}' && document.activeElement !== field;
+    }`, `Could not select ${address}.`);
   };
   const enter = async text => {
     await key('F2', 113);
+    await wait(`() => {
+      const editor = document.querySelector('#editor [data-u-comp=editor]');
+      return editor && getComputedStyle(editor).opacity !== '0';
+    }`, 'The worksheet cell editor did not open.');
     await view.debugger.sendCommand('Input.insertText', { text });
     await key('Enter', 13);
   };

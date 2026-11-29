@@ -30,6 +30,7 @@ import { extractDefinedNames, loadDefinedNames, writeWorkbookNamesAndPrintOption
 import { blankWorkbook, cellText, documentFor, uid, type Document, type Result } from './model';
 import { decodeExcelFormula, encodeExcelFormula } from './formulas/excel-syntax';
 import { readNonNumericFormulaCaches } from './formulas/xlsx-cache';
+import { pivotPercentageErrorKey } from './pivot-values';
 
 const borders = ['none', 'thin', 'hair', 'dotted', 'dashed', 'dashDot', 'dashDotDot', 'double', 'medium', 'mediumDashed', 'mediumDashDot', 'mediumDashDotDot', 'slantDashDot', 'thick'] as const;
 const importNotice = 'Excel compatibility is partial: cells, formulas, basic styles, merges, dimensions, hidden sheets, frozen panes, defined names, supported what-if data tables, scenarios, data validation rules, supported conditional formats, worksheet filters, structured tables, page setup, workbook and worksheet protection, hyperlinks, cell notes, embedded worksheet images, and supported charts are imported. Macro controls, unsupported query or connection data, external workbook links, and other metadata have compatibility limits. The original file is retained separately on this device.';
@@ -295,7 +296,7 @@ export async function exportXlsx(workbook: IWorkbookData, vba?: VbaProject, pivo
           }
         }
         target.value = payload;
-      } else target.value = result;
+      } else target.value = result === '#DIV/0!' && data.custom?.[pivotPercentageErrorKey] === true ? { error: result } : result;
       const resolve = (s: IStyleData | string | null | undefined | void) => typeof s === 'string' ? book.styles[s] ?? {} : s ?? {};
       const style = { ...resolve(book.defaultStyle), ...resolve(source.defaultStyle), ...resolve(source.columnData?.[Number(c)]?.s), ...resolve(source.rowData?.[Number(r)]?.s), ...resolve(data.s) };
       exportStyle(style, target);

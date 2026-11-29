@@ -93,6 +93,10 @@ async function testPivotFilter(page) {
   await page.locator('#pivot-save').click();
   await preview.getByRole('row', { name: 'Grand total 12' }).waitFor();
   assert.equal(await preview.getByRole('cell', { name: 'East', exact: true }).count(), 0);
+  await page.locator('#pivot-edit').click();
+  await page.locator('#pivot-display').selectOption('percentOfTotal');
+  await page.locator('#pivot-save').click();
+  await preview.getByRole('row', { name: 'Grand total 100.00%' }).waitFor();
 }
 
 async function openSpreadsheet(browser, url) {
@@ -156,7 +160,7 @@ try {
     const browser = await browsers[name].launch();
     try {
       await testBrowser(browser, url, source, arraySource, projectBytes);
-      console.log(`${name} ${browser.version()} passed formulas, spill references, autosave, PivotTable label and value filters, XLSM import, embedded VBA and XLSM export.`);
+      console.log(`${name} ${browser.version()} passed formulas, spill references, autosave, PivotTable filters and percentages, XLSM import, embedded VBA and XLSM export.`);
     } finally {
       await browser.close();
     }

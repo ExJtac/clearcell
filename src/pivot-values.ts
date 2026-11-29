@@ -14,6 +14,13 @@ export const pivotValueOperators = {
 export type PivotValueOperator = keyof typeof pivotValueOperators;
 export type PivotValueFilter = { field: number; measure: number; operator: PivotValueOperator; value: number; end?: number; bottom?: boolean };
 export type PivotMeasureSort = { field: number; measure: number; direction: 'ascending' | 'descending' };
+export const pivotValueDisplays = { percentOfTotal: '% of Grand total', percentOfRow: '% of Row total', percentOfCol: '% of Column total' } as const;
+export type PivotValueDisplay = keyof typeof pivotValueDisplays;
+export const isPivotValueDisplay = (display: unknown): display is PivotValueDisplay =>
+  typeof display === 'string' && Object.hasOwn(pivotValueDisplays, display);
+export const pivotPercentFormat = '0.00%';
+export type PivotPercentFormat = '0%' | typeof pivotPercentFormat;
+export const pivotPercentageErrorKey = 'clearcellPivotPercentageError';
 export const isPivotValueOperator = (operator: unknown): operator is PivotValueOperator =>
   typeof operator === 'string' && Object.hasOwn(pivotValueOperators, operator);
 export const isPivotValueRange = (operator: PivotValueOperator) => operator === 'valueBetween' || operator === 'valueNotBetween';

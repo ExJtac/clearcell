@@ -3,7 +3,7 @@ import { DateSystem, type IRange, type IWorkbookData } from '@univerjs/core';
 import type JSZip from 'jszip';
 import type { Scalar } from '../analytics';
 import type { PivotLabelFilter } from '../pivot-labels';
-import type { PivotMeasureSort, PivotValueFilter } from '../pivot-values';
+import { isPivotValueDisplay, type PivotMeasureSort, type PivotValueFilter } from '../pivot-values';
 import { uid } from '../model';
 import { aggregates, isPivotLayout, maxPivotMeasures, pivotCategory, type Aggregate, type PivotMeasure, type PivotReportFilter, type PivotSpec, type PivotSubtotal } from '../pivot';
 import { readPart, scanXml, workbookPart, type XmlTag } from '../xlsx-package';
@@ -112,10 +112,13 @@ function pivotLayout(xml: string): LayoutPart {
     if (depth === 2 && lastSection === 'calculatedItems') result.supported = false;
     if (depth === 2 && lastSection === 'dataFields' && tag.local === 'dataField') {
       const aggregate = attr('subtotal') ?? 'sum';
-      if (!Object.hasOwn(aggregates, aggregate) || attr('showDataAs') && attr('showDataAs') !== 'normal') {
+      const display = attr('showDataAs');
+      const percentFormat = index('numFmtId') === 9 ? '0%' : !isPivotValueDisplay(display) && index('numFmtId') === 10 ? '0.00%' : undefined;
+      if (!Object.hasOwn(aggregates, aggregate) || display && display !== 'normal' && !isPivotValueDisplay(display)) {
         result.supported = false;
       }
-      result.data.push({ field: index('fld'), aggregate: aggregate as Aggregate, name: attr('name') });
+      result.data.push({ field: index('fld'), aggregate: aggregate as Aggregate, name: attr('name'),
+        ...(isPivotValueDisplay(display) ? { display } : {}), ...(percentFormat ? { percentFormat } : {}) });
     }
   }, ({ depth, tag }) => {
     if (depth === 3 && tag.local === 'autoSortScope' && sortScope && lastSection === 'pivotFields') {
@@ -310,6 +313,8 @@ export async function readExcelPivots(zip: JSZip, book: IWorkbookData, tables: W
         rowField: rows[0] ?? null, additionalRowFields: rows.length > 1 ? rows.slice(1) : undefined,
         columnField: columns[0] ?? null, additionalColumnFields: columns.length > 1 ? columns.slice(1) : undefined,
         valueField: layout.data[0].field, aggregate: layout.data[0].aggregate, valueName: layout.data[0].name,
+        valueDisplay: layout.data[0].display,
+        valuePercentFormat: layout.data[0].percentFormat,
         additionalMeasures: layout.data.length > 1 ? layout.data.slice(1) : undefined,
         rowMeasurePosition,
         rowSubtotals: axisSubtotals(layout, layout.rows, layout.rowItems),

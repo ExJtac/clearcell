@@ -1,9 +1,10 @@
 import JSZip from 'jszip';
-import { CellValueType, type ICellData, type IRange, type IWorkbookData } from '@univerjs/core';
+import { CellValueType, numfmt, type ICellData, type IRange, type IWorkbookData } from '@univerjs/core';
 import type { Scalar } from '../analytics';
 import { cellText } from '../model';
 import { hiddenPivotItems, insertAxisItem, pivotCategory, pivotColumnFields, pivotRowFields, selectedPivotItems, summarizePivot, type PivotSpec } from '../pivot';
 import { writePivotFilters } from './advanced-filters';
+import { pivotPercentageErrorKey } from '../pivot-values';
 import { addRootChildren, contentTypesPart, officeRelationshipNamespace, readPart, scanXml, workbookPart, xmlText, xstring } from '../xlsx-package';
 import {
   addRelationship, cellCount, isPartTag, maxColumns, maxRows, reference, relationType, spreadsheetNamespace, target,
@@ -24,7 +25,8 @@ type PivotPlan = {
   records: Scalar[][];
   summary: ReturnType<typeof summarizePivot>;
 };
-type GridBlock = { range: IRange; rows: Scalar[][]; numberFormats?: (string | undefined)[] };
+type NumberFormat = (row: number, column: number) => string | undefined;
+type GridBlock = { range: IRange; rows: Scalar[][]; numberFormat: NumberFormat };
 
 const newGrid = { rowCount: 1000, columnCount: 52, defaultColumnWidth: 110, defaultRowHeight: 25 };
 const xmlBool = (value: boolean) => value ? '1' : '0';
@@ -82,13 +84,13 @@ function overlaps(a: IRange, b: IRange) {
   return a.startRow <= b.endRow && b.startRow <= a.endRow && a.startColumn <= b.endColumn && b.startColumn <= a.endColumn;
 }
 
-function placeAt(row: number, column: number, body: Scalar[][], filters: Scalar[][], numberFormats: (string | undefined)[]): GridBlock[] {
+function placeAt(row: number, column: number, body: Scalar[][], filters: Scalar[][], bodyFormat: NumberFormat, filterFormats: (string | undefined)[]): GridBlock[] {
   const range = (startRow: number, startColumn: number, rows: Scalar[][]) => ({
     startRow, startColumn, endRow: startRow + rows.length - 1, endColumn: startColumn + rows[0].length - 1,
   });
-  const blocks: GridBlock[] = [{ range: range(row, column, body), rows: body }];
+  const blocks: GridBlock[] = [{ range: range(row, column, body), rows: body, numberFormat: bodyFormat }];
   if (filters.length) blocks.push({
-    range: range(row - filters.length - 1, column, filters), rows: filters, numberFormats,
+    range: range(row - filters.length - 1, column, filters), rows: filters, numberFormat: (row, column) => column === 1 ? filterFormats[row] : undefined,
   });
   return blocks;
 }
@@ -109,7 +111,7 @@ function fits(sheet: Worksheet | undefined, previous: IRange[], blocks: GridBloc
   });
 }
 
-function place(sheet: Worksheet, blocks: GridBlock[], previous: IRange[] = []): Worksheet {
+function place(sheet: Worksheet, blocks: GridBlock[], styles: IWorkbookData['styles'], previous: IRange[] = []): Worksheet {
   const cellData = { ...sheet.cellData };
   const editedRows = new Set<number>();
   function editRow(row: number) {
@@ -130,17 +132,24 @@ function place(sheet: Worksheet, blocks: GridBlock[], previous: IRange[] = []): 
       }
     }
   }
-  for (const { range, rows, numberFormats } of blocks) rows.forEach((row, r) => row.forEach((value, c) => {
+  for (const { range, rows, numberFormat } of blocks) rows.forEach((row, r) => row.forEach((value, c) => {
     const rowIndex = range.startRow + r;
     const columnIndex = range.startColumn + c;
     const target = editRow(rowIndex);
-    const format = c === 1 ? numberFormats?.[r] : undefined;
     const style = target[columnIndex]?.s;
+    const styleData = typeof style === 'string' ? styles[style] : style;
+    const pattern = numberFormat(r, c);
+    // An ordinary measure can replace a previously exported percentage. Keep the
+    // existing cell styling while removing the earlier percent scale.
+    const applyFormat = typeof value === 'number' && pattern
+      && (pattern !== 'General' || Boolean(styleData?.n?.pattern && numfmt.isPercentFormat(styleData.n.pattern)));
     const cell: ICellData = {
       v: value,
       t: value === null ? undefined : typeof value === 'boolean' ? CellValueType.BOOLEAN
         : typeof value === 'number' ? CellValueType.NUMBER : CellValueType.STRING,
-      s: format ? { n: { pattern: format } } : style ?? (r === 0 ? { bl: 1 } : undefined),
+      s: applyFormat ? { ...styleData, n: { pattern } }
+        : style ?? (r === 0 ? { bl: 1 } : undefined),
+      ...(value === '#DIV/0!' && pattern && pattern !== 'General' ? { custom: { [pivotPercentageErrorKey]: true } } : {}),
     };
     target[columnIndex] = cell;
   }));
@@ -239,6 +248,10 @@ export function prepareExcelPivots(book: IWorkbookData, pivots: PivotSpec[]) {
       return [headers[page.field], label];
     });
     const formats = pages.map(page => page.selection?.mode === 'one' ? filterNumberFormat(book, pivot, source, page.field, page.selection.value) : undefined);
+    const bodyFormat: NumberFormat = (row, column) => {
+      const dataRow = row - summary.headerRows + 1;
+      return summary.numberFormat(dataRow, column) ?? (summary.measureAt(dataRow, column) ? 'General' : undefined);
+    };
     const prior = pivot.destination;
     const priorAreas = previousAreas(prior);
     const protectedAreas = prior ? [
@@ -246,23 +259,23 @@ export function prepareExcelPivots(book: IWorkbookData, pivots: PivotSpec[]) {
       ...pivots.filter(item => item.id !== pivot.id && item.destination?.sheetId === prior.sheetId).flatMap(item => previousAreas(item.destination)),
       ...(placed.get(prior.sheetId) ?? []),
     ] : [];
-    const existing = prior && placeAt(prior.range.startRow, prior.range.startColumn, rows, filters, formats);
+    const existing = prior && placeAt(prior.range.startRow, prior.range.startColumn, rows, filters, bodyFormat, formats);
     let blocks: GridBlock[];
     let outputName: string;
     if (prior && existing && fits(result.sheets[prior.sheetId], priorAreas, existing, protectedAreas)) {
       blocks = existing;
-      result.sheets[prior.sheetId] = place(result.sheets[prior.sheetId], blocks, priorAreas);
+      result.sheets[prior.sheetId] = place(result.sheets[prior.sheetId], blocks, result.styles, priorAreas);
       outputName = result.sheets[prior.sheetId].name ?? 'Sheet';
       placed.set(prior.sheetId, [...(placed.get(prior.sheetId) ?? []), ...blocks.map(block => block.range)]);
     } else {
       const name = nameForSheet(pivot.title, sheetNames);
       let id = `pivot-sheet-${result.sheetOrder.length + 1}`;
       while (Object.hasOwn(result.sheets, id)) id += '-';
-      blocks = placeAt(pages.length ? pages.length + 1 : 0, 0, rows, filters, formats);
+      blocks = placeAt(pages.length ? pages.length + 1 : 0, 0, rows, filters, bodyFormat, formats);
       if (blocks.some(block => block.range.endRow >= maxRows || block.range.endColumn >= maxColumns)) {
         throw new Error(`"${pivot.title}" exceeds Excel worksheet dimensions.`);
       }
-      result.sheets[id] = place({ ...newGrid, id, name, cellData: {} }, blocks);
+      result.sheets[id] = place({ ...newGrid, id, name, cellData: {} }, blocks, result.styles);
       result.sheetOrder.push(id);
       outputName = name;
     }
@@ -398,8 +411,11 @@ function definitionXml(plan: PivotPlan, cacheId: number, items: Map<Scalar, numb
     return `<pageField fld="${page.field}" hier="-1"${selected}/>`;
   }).join('')}</pageFields>` : '';
   const pageCounts = pages.size ? ` rowPageCount="${pages.size}" colPageCount="1"` : '';
-  const measures = summary.measures.map(({ field, aggregate }, index) =>
-    `<dataField name="${xstring(summary.measureNames[index])}" fld="${field}" subtotal="${aggregate}" baseField="0" baseItem="0"/>`).join('');
+  const measures = summary.measures.map(({ field, aggregate, display, percentFormat }, index) =>
+    `<dataField name="${xstring(summary.measureNames[index])}" fld="${field}" subtotal="${aggregate}"`
+    + (display ? ` showDataAs="${display}"` : '')
+    + (display || percentFormat ? ` numFmtId="${percentFormat === '0%' ? 9 : 10}"` : '')
+    + ' baseField="0" baseItem="0"/>').join('');
   const advancedFilters = writePivotFilters(pivot);
   const manualFilters = new Set([...hiddenRows.keys(), ...hiddenColumns.keys()]);
   const multipleFilters = pivot.labelFilters?.some(rule => manualFilters.has(rule.field) || measureFilters.has(rule.field))
