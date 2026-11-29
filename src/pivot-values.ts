@@ -19,6 +19,7 @@ export const pivotValueDisplays = {
   percentOfRow: '% of Row total',
   percentOfCol: '% of Column total',
   index: 'Index',
+  runTotal: 'Running total',
 } as const;
 export type PivotValueDisplay = keyof typeof pivotValueDisplays;
 export const isPivotValueDisplay = (display: unknown): display is PivotValueDisplay =>
@@ -27,10 +28,11 @@ export const pivotPercentFormat = '0.00%';
 export type PivotPercentFormat = '0%' | typeof pivotPercentFormat;
 export const pivotIndexFormat = '#,##0.00';
 export function pivotDisplayNumberFormat(display?: PivotValueDisplay) {
-  if (!display) return undefined;
+  if (!display || display === 'runTotal') return undefined;
   return display === 'index' ? pivotIndexFormat : pivotPercentFormat;
 }
-export const isPivotResultError = (value: unknown): value is '#DIV/0!' | '#NUM!' => value === '#DIV/0!' || value === '#NUM!';
+export const isPivotResultError = (value: unknown): value is '#DIV/0!' | '#NUM!' | '#N/A' =>
+  value === '#DIV/0!' || value === '#NUM!' || value === '#N/A';
 export const isPivotValueOperator = (operator: unknown): operator is PivotValueOperator =>
   typeof operator === 'string' && Object.hasOwn(pivotValueOperators, operator);
 export const isPivotValueRange = (operator: PivotValueOperator) => operator === 'valueBetween' || operator === 'valueNotBetween';

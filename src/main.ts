@@ -838,6 +838,7 @@ function editPivot(pivot: PivotSpec) {
   const aggregateOptions = Object.entries(aggregates).map(([key, title]) => `<option value="${key}">${title}</option>`).join('');
   const displayOptions = '<option value="">No calculation</option>'
     + Object.entries(pivotValueDisplays).map(([key, title]) => `<option value="${key}">${title}</option>`).join('');
+  const baseFieldOptions = '<option value="">Choose a field</option>' + fieldOptions;
   modal('Pivot table fields', `
     <label>Name<input id="pivot-title" value="${escape(pivot.title)}" maxlength="100"></label>
     <label>Rows<select id="pivot-rows"><option value="">None</option>${fieldOptions}</select></label>
@@ -851,6 +852,7 @@ function editPivot(pivot: PivotSpec) {
     <label>Values<select id="pivot-values">${fieldOptions}</select></label>
     <label>Summarize by<select id="pivot-aggregate">${aggregateOptions}</select></label>
     <label>Show values as<select id="pivot-display">${displayOptions}</select></label>
+    <label hidden>Running total base field<select id="pivot-base-field">${baseFieldOptions}</select></label>
     <label>Value label (optional)<input id="pivot-value-label" maxlength="255" value="${escape(pivot.valueName ?? '')}"></label>
     <div id="pivot-extra-values"></div>
     <button id="pivot-add-value" class="quiet">Add value field</button>
@@ -896,6 +898,17 @@ function editPivot(pivot: PivotSpec) {
   const primaryAggregate = field('#pivot-aggregate');
   const primaryDisplay = field('#pivot-display');
   const displayChoice = (select: HTMLSelectElement) => isPivotValueDisplay(select.value) ? select.value : undefined;
+  const baseChoice = (display: HTMLSelectElement, base: HTMLSelectElement) => display.value === 'runTotal' && base.value !== ''
+    ? Number(base.value) : undefined;
+  const syncBaseField = (display: HTMLSelectElement, base: HTMLSelectElement) => {
+    const running = display.value === 'runTotal';
+    base.parentElement!.hidden = !running;
+    if (running && base.value === '') base.value = String(axisFields()[0] ?? '');
+  };
+  const primaryBase = field('#pivot-base-field');
+  primaryBase.value = String(pivot.valueBaseField ?? '');
+  syncBaseField(primaryDisplay, primaryBase);
+  primaryDisplay.addEventListener('change', () => syncBaseField(primaryDisplay, primaryBase));
   const primaryPercentFormat = () => pivotDisplayNumberFormat(displayChoice(primaryDisplay)) === pivotDisplayNumberFormat(pivot.valueDisplay)
     ? pivot.valuePercentFormat : undefined;
   const valueLabel = $<HTMLInputElement>('#pivot-value-label');
@@ -903,6 +916,7 @@ function editPivot(pivot: PivotSpec) {
   const primaryMeasure = (): PivotMeasure => ({
     field: Number(valueField.value), aggregate: primaryAggregate.value as Aggregate, name: valueLabel.value.trim() || undefined,
     display: displayChoice(primaryDisplay),
+    baseField: baseChoice(primaryDisplay, primaryBase),
     percentFormat: primaryPercentFormat(),
   });
   const valuePosition = field('#pivot-value-position');
@@ -1051,6 +1065,7 @@ function editPivot(pivot: PivotSpec) {
       </div>
       <label>Summarize field ${index + 2} by<select data-value-aggregate>${aggregateOptions}</select></label>
       <label>Show field ${index + 2} values as<select data-value-display>${displayOptions}</select></label>
+      <label hidden>Running total base field for value ${index + 2}<select data-value-base>${baseFieldOptions}</select></label>
       <label>Value label ${index + 2} (optional)<input maxlength="255" value="${escape(measure.name ?? '')}"></label>
     </section>`).join('');
     extraValues.querySelectorAll('section').forEach((section, index) => {
@@ -1058,17 +1073,23 @@ function editPivot(pivot: PivotSpec) {
       const source = section.querySelector<HTMLSelectElement>('[data-value-field]')!;
       const aggregate = section.querySelector<HTMLSelectElement>('[data-value-aggregate]')!;
       const display = section.querySelector<HTMLSelectElement>('[data-value-display]')!;
+      const base = section.querySelector<HTMLSelectElement>('[data-value-base]')!;
       const label = section.querySelector('input')!;
       source.value = String(measure.field);
       aggregate.value = measure.aggregate;
       display.value = measure.display ?? '';
+      base.value = String(measure.baseField ?? '');
+      syncBaseField(display, base);
       source.addEventListener('change', () => { measure.field = Number(source.value); valueFilters.render(); });
       aggregate.addEventListener('change', () => { measure.aggregate = aggregate.value as Aggregate; valueFilters.render(); });
       display.addEventListener('change', () => {
         const choice = displayChoice(display);
         if (pivotDisplayNumberFormat(choice) !== pivotDisplayNumberFormat(measure.display)) measure.percentFormat = undefined;
         measure.display = choice;
+        syncBaseField(display, base);
+        measure.baseField = baseChoice(display, base);
       });
+      base.addEventListener('change', () => { measure.baseField = baseChoice(display, base); });
       label.addEventListener('input', () => { measure.name = label.value.trim() || undefined; valueFilters.render(); });
       section.querySelector('button')!.addEventListener('click', () => {
         measures.splice(index, 1);
@@ -1097,6 +1118,9 @@ function editPivot(pivot: PivotSpec) {
       const occupied = [...rowAxes(), ...columnAxes()];
       if (new Set(occupied).size !== occupied.length) throw new Error('Choose distinct row and column fields.');
       const primary = primaryMeasure();
+      if ([primary, ...measures].some(measure => measure.display === 'runTotal' && measure.baseField === undefined)) {
+        throw new Error('Choose a base field for each running total.');
+      }
       const updated: PivotSpec = {
         ...pivot,
         title: $<HTMLInputElement>('#pivot-title').value.trim() || 'Pivot table',
@@ -1108,6 +1132,7 @@ function editPivot(pivot: PivotSpec) {
         aggregate: primary.aggregate,
         valueName: primary.name,
         valueDisplay: primary.display,
+        valueBaseField: primary.baseField,
         valuePercentFormat: primary.percentFormat,
         additionalMeasures: measures.length ? measures : undefined,
         rowMeasurePosition: measures.length && valuePosition.value !== '' ? Number(valuePosition.value) : undefined,

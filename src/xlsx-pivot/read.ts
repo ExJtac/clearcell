@@ -4,7 +4,7 @@ import type { PivotDateFilter } from '../pivot-dates';
 import type JSZip from 'jszip';
 import type { Scalar } from '../analytics';
 import type { PivotLabelFilter } from '../pivot-labels';
-import { isPivotValueDisplay, type PivotMeasureSort, type PivotValueFilter } from '../pivot-values';
+import { isPivotValueDisplay, pivotDisplayNumberFormat, pivotPercentFormat, type PivotMeasureSort, type PivotValueFilter } from '../pivot-values';
 import { uid } from '../model';
 import { aggregates, isPivotLayout, maxPivotMeasures, pivotCategory, pivotSubtotalFunctions, type Aggregate, type PivotMeasure, type PivotReportFilter, type PivotSpec, type PivotSubtotal } from '../pivot';
 import { readPart, scanXml, workbookPart, type XmlTag } from '../xlsx-package';
@@ -113,13 +113,15 @@ function pivotLayout(xml: string): LayoutPart {
     if (depth === 2 && lastSection === 'calculatedItems') result.supported = false;
     if (depth === 2 && lastSection === 'dataFields' && tag.local === 'dataField') {
       const aggregate = attr('subtotal') ?? 'sum';
-      const display = attr('showDataAs');
-      const percentFormat = index('numFmtId') === 9 ? '0%' : (!isPivotValueDisplay(display) || display === 'index') && index('numFmtId') === 10 ? '0.00%' : undefined;
-      if (!Object.hasOwn(aggregates, aggregate) || display && display !== 'normal' && !isPivotValueDisplay(display)) {
-        result.supported = false;
-      }
+      const calculation = attr('showDataAs');
+      const display = isPivotValueDisplay(calculation) ? calculation : undefined;
+      const numFmtId = index('numFmtId');
+      const percentFormat = numFmtId === 9 ? '0%' : numFmtId === 10 && pivotDisplayNumberFormat(display) !== pivotPercentFormat
+        ? pivotPercentFormat : undefined;
+      if (!Object.hasOwn(aggregates, aggregate) || calculation && calculation !== 'normal' && !display) result.supported = false;
       result.data.push({ field: index('fld'), aggregate: aggregate as Aggregate, name: attr('name'),
-        ...(isPivotValueDisplay(display) ? { display } : {}), ...(percentFormat ? { percentFormat } : {}) });
+        ...(display ? { display } : {}), ...(display === 'runTotal' ? { baseField: index('baseField') } : {}),
+        ...(percentFormat ? { percentFormat } : {}) });
     }
   }, ({ depth, tag }) => {
     if (depth === 3 && tag.local === 'autoSortScope' && sortScope && lastSection === 'pivotFields') {
@@ -321,6 +323,7 @@ export async function readExcelPivots(zip: JSZip, book: IWorkbookData, tables: W
         columnField: columns[0] ?? null, additionalColumnFields: columns.length > 1 ? columns.slice(1) : undefined,
         valueField: layout.data[0].field, aggregate: layout.data[0].aggregate, valueName: layout.data[0].name,
         valueDisplay: layout.data[0].display,
+        valueBaseField: layout.data[0].baseField,
         valuePercentFormat: layout.data[0].percentFormat,
         additionalMeasures: layout.data.length > 1 ? layout.data.slice(1) : undefined,
         rowMeasurePosition,

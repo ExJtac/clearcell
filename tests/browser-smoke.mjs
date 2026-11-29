@@ -117,6 +117,15 @@ async function testPivotFilter(page) {
 
   await page.locator('#pivot-edit').click();
   assert.equal(await page.locator('#pivot-display').inputValue(), 'index');
+  await page.locator('#pivot-display').selectOption('runTotal');
+  const base = page.locator('#pivot-base-field');
+  await base.selectOption('0');
+  await page.locator('#pivot-save').click();
+  await preview.getByRole('row', { name: 'Northeast 12' }).waitFor();
+  await preview.getByRole('row', { name: 'Grand total', exact: true }).waitFor();
+
+  await page.locator('#pivot-edit').click();
+  assert.equal(await base.inputValue(), '0');
   await page.locator('#pivot-rows').selectOption('2');
   await page.locator('#pivot-display').selectOption('');
   await page.locator('#pivot-date-filters summary').click();

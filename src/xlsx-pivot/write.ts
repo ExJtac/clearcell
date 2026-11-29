@@ -454,13 +454,13 @@ function definitionXml(plan: PivotPlan, cacheId: number, items: Map<Scalar, numb
     return `<pageField fld="${page.field}" hier="-1"${selected}/>`;
   }).join('')}</pageFields>` : '';
   const pageCounts = pages.size ? ` rowPageCount="${pages.size}" colPageCount="1"` : '';
-  const measures = summary.measures.map(({ field, aggregate, display, percentFormat }, index) => {
+  const measures = summary.measures.map(({ field, aggregate, display, baseField, percentFormat }, index) => {
     const format = percentFormat ?? pivotDisplayNumberFormat(display);
     const numFmtId = format === pivotIndexFormat ? 4 : format === '0%' ? 9 : 10;
     return `<dataField name="${xstring(summary.measureNames[index])}" fld="${field}" subtotal="${aggregate}"`
       + (display ? ` showDataAs="${display}"` : '')
       + (format ? ` numFmtId="${numFmtId}"` : '')
-      + ' baseField="0" baseItem="0"/>';
+      + ` baseField="${baseField ?? 0}" baseItem="0"/>`;
   }).join('');
   const advancedFilters = writePivotFilters(pivot);
   const manualFilters = new Set([...hiddenRows.keys(), ...hiddenColumns.keys()]);
