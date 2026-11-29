@@ -261,6 +261,51 @@ it('uses independent aggregations for repeated value fields inside each column g
   expect(parseDocument(JSON.stringify(reopened.value)).ok).toBe(true);
 });
 
+it.each([0, 1])('round-trips the Values field at position %i on the row axis', async rowMeasurePosition => {
+  const { book, pivot } = fixture();
+  const spec: PivotSpec = {
+    ...pivot, aggregate: 'sum', rowTotals: true, valueName: 'Revenue', rowMeasurePosition,
+    additionalMeasures: [{ field: 2, aggregate: 'average', name: 'Mean sale' }],
+  };
+  const bytes = await exportXlsx(book, undefined, [spec]);
+  const archive = await JSZip.loadAsync(bytes);
+  const definition = await archive.file('xl/pivotTables/pivotTable1.xml')!.async('string');
+  const fields = rowMeasurePosition === 0 ? '<field x="-2"/><field x="0"/>' : '<field x="0"/><field x="-2"/>';
+  expect(definition).toContain(`dataOnRows="1" dataPosition="${rowMeasurePosition}"`);
+  expect(definition).toContain(`<rowFields count="2">${fields}</rowFields>`);
+  expect(definition).toContain('<rowItems count="6">');
+  expect(definition).toContain('firstDataRow="2" firstDataCol="2"');
+  const reopened = await importXlsx(bytes, 'vertical-measures.xlsx');
+  if (!reopened.ok) throw new Error(reopened.error);
+  expect(reopened.value.pivots).toMatchObject([{ rowMeasurePosition, additionalMeasures: spec.additionalMeasures }]);
+  expect(parseDocument(JSON.stringify(reopened.value)).ok).toBe(true);
+  const excel = new ExcelJS.Workbook();
+  await excel.xlsx.load(bytes);
+  const output = excel.getWorksheet(spec.title)!;
+  const row = (index: number) => [1, 2, 3, 4, 5].map(column => output.getCell(index, column).value);
+  expect(row(3)).toEqual(rowMeasurePosition === 0 ? ['Revenue', 'Hardware', 30, 30, 60] : ['Hardware', 'Revenue', 30, 30, 60]);
+  expect(row(4)).toEqual(rowMeasurePosition === 0 ? ['Revenue', 'Services', 100, 20, 120] : ['Hardware', 'Mean sale', 15, 30, 20]);
+  expect(row(8)).toEqual(rowMeasurePosition === 0 ? ['Mean sale', 'Grand total', 130 / 3, 25, 36] : ['Grand total', 'Mean sale', 130 / 3, 25, 36]);
+});
+
+it('uses only the measures as row labels when there are no category row fields', async () => {
+  const { book, pivot } = fixture();
+  const spec: PivotSpec = {
+    ...pivot, rowField: null, hiddenRows: undefined, rowMeasurePosition: 0, aggregate: 'sum',
+    valueName: 'Revenue', additionalMeasures: [{ field: 2, aggregate: 'count', name: 'Sales count' }],
+  };
+  const bytes = await exportXlsx(book, undefined, [spec]);
+  const roundTrip = await importXlsx(bytes, 'only-measures.xlsx');
+  if (!roundTrip.ok) throw new Error(roundTrip.error);
+  expect(roundTrip.value.pivots).toMatchObject([{ rowField: null, rowMeasurePosition: 0 }]);
+  const excel = new ExcelJS.Workbook();
+  await excel.xlsx.load(bytes);
+  const output = excel.getWorksheet(spec.title)!;
+  expect(['A3', 'B3', 'C3', 'A4', 'B4', 'C4'].map(address => output.getCell(address).value))
+    .toEqual(['Revenue', 630, 50, 'Sales count', 4, 2]);
+  expect(output.getCell('A5').value).toBeNull();
+});
+
 it('places multiple measures on the Values axis when the layout has no column fields', async () => {
   const { book, pivot } = fixture();
   const spec: PivotSpec = { ...pivot, columnField: null, valueName: 'Typical sale', additionalMeasures: [{ field: 2, aggregate: 'max' }] };

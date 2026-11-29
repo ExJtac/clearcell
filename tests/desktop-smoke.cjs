@@ -679,14 +679,42 @@ async function testPivotAxes(window) {
     label.dispatchEvent(new Event('input'));
     document.querySelector('#pivot-save').click();
     const table = await wait(() => document.querySelector('#pivot-preview table'));
-    const header = [...table.rows[0].cells].map(cell => cell.textContent).join(',');
-    const last = [...table.rows[table.rows.length - 1].cells].map(cell => cell.textContent).join(',');
-    return { header, last };
+    const text = row => [...row.cells].map(cell => cell.textContent).join(',');
+    const header = text(table.rows[0]);
+    const last = text(table.rows[table.rows.length - 1]);
+    const previousPosition = document.querySelector('#pivot-value-position');
+    document.querySelector('#pivot-edit').click();
+    const position = await wait(() => {
+      const next = document.querySelector('#pivot-value-position');
+      return next !== previousPosition && next;
+    });
+    position.value = '1';
+    position.dispatchEvent(new Event('change'));
+    document.querySelector('#pivot-save').click();
+    const vertical = await wait(() => {
+      const next = document.querySelector('#pivot-preview table');
+      return next !== table && next;
+    });
+    return { header, last, vertical: [...vertical.rows].map(text) };
   })()`, true);
   const expected = ['Region', 'City', ...['Retail / Q1', 'Retail / Q2', 'Trade / Q1', 'Grand total'].flatMap(group =>
     [`${group} / Count nonempty of Amount`, `${group} / Total amount`])].join(',');
   if (values.header !== expected || values.last !== 'Grand total,,1,10,1,12,1,14,3,36') {
     throw new Error(`Unexpected hierarchical PivotTable preview: ${JSON.stringify(values)}`);
+  }
+  const vertical = [
+    'Region,Values,City,Retail / Q1,Retail / Q2,Trade / Q1,Grand total',
+    'East,Count nonempty of Amount,Metro,1,,,1',
+    'East,Count nonempty of Amount,River,,1,,1',
+    'East,Total amount,Metro,10,,,10',
+    'East,Total amount,River,,12,,12',
+    'West,Count nonempty of Amount,Coast,,,1,1',
+    'West,Total amount,Coast,,,14,14',
+    'Grand total,Count nonempty of Amount,,1,1,1,3',
+    'Grand total,Total amount,,10,12,14,36',
+  ];
+  if (JSON.stringify(values.vertical) !== JSON.stringify(vertical)) {
+    throw new Error(`Unexpected PivotTable with values on the row axis: ${JSON.stringify(values.vertical)}`);
   }
 }
 

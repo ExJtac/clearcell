@@ -17,7 +17,7 @@ export type PivotReportFilter = {
 };
 type HiddenItems = { field: number; items: Scalar[] };
 export type PivotLayout = {
-  rowField: number;
+  rowField: number | null;
   additionalRowFields?: number[];
   columnField: number | null;
   additionalColumnFields?: number[];
@@ -25,6 +25,7 @@ export type PivotLayout = {
   aggregate: Aggregate;
   valueName?: string;
   additionalMeasures?: PivotMeasure[];
+  rowMeasurePosition?: number;
   totals: boolean;
   rowTotals?: boolean;
   columnTotals?: boolean;
@@ -78,7 +79,7 @@ function result(acc: Accumulator | undefined, aggregate: Aggregate): Scalar {
 export const pivotCategory = (value: Scalar | undefined): Scalar => value === '' ? null : value ?? null;
 const label = (value: Scalar): Exclude<Scalar, null> => value ?? '(blank)';
 export const pivotRowFields = (layout: Pick<PivotLayout, 'rowField' | 'additionalRowFields'>) =>
-  [layout.rowField, ...(layout.additionalRowFields ?? [])];
+  layout.rowField === null ? [] : [layout.rowField, ...(layout.additionalRowFields ?? [])];
 export const pivotColumnFields = (layout: Pick<PivotLayout, 'columnField' | 'additionalColumnFields'>) =>
   layout.columnField === null ? [] : [layout.columnField, ...(layout.additionalColumnFields ?? [])];
 export const pivotMeasures = (layout: Pick<PivotLayout, 'valueField' | 'aggregate' | 'valueName' | 'additionalMeasures'>): PivotMeasure[] =>
@@ -108,10 +109,11 @@ export function isPivotLayout(value: Record<string, unknown>, width: number): bo
   const record = (item: unknown): item is Record<string, unknown> => item !== null && typeof item === 'object' && !Array.isArray(item);
   const rowExtras = value.additionalRowFields ?? [];
   const columnExtras = value.additionalColumnFields ?? [];
-  if (!field(value.rowField) || value.columnField !== null && !field(value.columnField)
+  if (value.rowField !== null && !field(value.rowField) || value.columnField !== null && !field(value.columnField)
     || !Array.isArray(rowExtras) || !rowExtras.every(field) || !Array.isArray(columnExtras) || !columnExtras.every(field)
-    || value.columnField === null && columnExtras.length) return false;
-  const axisFields = [value.rowField, ...rowExtras, ...(value.columnField === null ? [] : [value.columnField]), ...columnExtras];
+    || value.rowField === null && rowExtras.length || value.columnField === null && columnExtras.length) return false;
+  const axisFields = [...(value.rowField === null ? [] : [value.rowField]), ...rowExtras,
+    ...(value.columnField === null ? [] : [value.columnField]), ...columnExtras];
   const occupied = new Set(axisFields);
   if (occupied.size !== axisFields.length && !(value.rowField === value.columnField && !rowExtras.length && !columnExtras.length)) return false;
   const validHiddenItems = (entries: unknown, extras: unknown[]) => {
@@ -139,6 +141,9 @@ export function isPivotLayout(value: Record<string, unknown>, width: number): bo
   return field(value.valueField) && aggregate(value.aggregate) && caption(value.valueName)
     && (measures === undefined || Array.isArray(measures) && measures.length < maxPivotMeasures && measures.every(measure =>
       record(measure) && field(measure.field) && aggregate(measure.aggregate) && caption(measure.name)))
+    && (value.rowMeasurePosition === undefined || Array.isArray(measures) && measures.length > 0
+      && typeof value.rowMeasurePosition === 'number' && Number.isSafeInteger(value.rowMeasurePosition)
+      && value.rowMeasurePosition >= 0 && value.rowMeasurePosition <= rowExtras.length + Number(value.rowField !== null))
     && typeof value.totals === 'boolean'
     && (value.rowTotals === undefined || typeof value.rowTotals === 'boolean')
     && (value.columnTotals === undefined || typeof value.columnTotals === 'boolean')
@@ -186,20 +191,44 @@ export function hiddenPivotItems(primary: number | null, items?: Scalar[], extra
   return hidden;
 }
 
+export function insertAxisItem<T>(axis: T[], position: number | undefined, item: T): T[] {
+  return position === undefined ? axis : [...axis.slice(0, position), item, ...axis.slice(position)];
+}
+
+function rowMeasureItems<T extends AxisGroup>(groups: T[], position: number | undefined, count: number) {
+  if (position === undefined) return groups.map(group => ({ group, measure: undefined }));
+  const prefixes = new Map<string, T[]>();
+  for (const group of groups) {
+    const prefix = JSON.stringify(group.values.slice(0, position));
+    const members = prefixes.get(prefix);
+    if (members) members.push(group);
+    else prefixes.set(prefix, [group]);
+  }
+  return [...prefixes.values()].flatMap(members => Array.from({ length: count }, (_, measure) =>
+    members.map(group => ({ group, measure }))).flat());
+}
+
 export function summarizePivot(rows: readonly Scalar[][], layout: PivotLayout) {
   const header = rows[0];
   if (!header || !isPivotLayout(layout, header.length)) throw new Error('Choose valid pivot fields.');
   const measures = pivotMeasures(layout);
   const rowFields = pivotRowFields(layout);
   const columnFields = pivotColumnFields(layout);
+  const rowMeasurePosition = layout.rowMeasurePosition;
+  const valuesOnRows = rowMeasurePosition !== undefined;
+  const valueColumns = valuesOnRows ? 1 : measures.length;
+  const valueRows = valuesOnRows ? measures.length : 1;
   const rowTotals = layout.rowTotals ?? layout.totals;
-  const columnTotals = layout.columnTotals ?? layout.totals;
-  const headerRows = 1 + columnFields.length + Number(measures.length > 1);
+  const columnTotals = rowFields.length > 0 && (layout.columnTotals ?? layout.totals);
+  const headerRows = 1 + columnFields.length + Number(valueColumns > 1);
   const showRowTotal = rowTotals && columnFields.length > 0;
   const valueFields = [...new Set(measures.map(measure => measure.field))];
   const measureIndexes = measures.map(measure => valueFields.indexOf(measure.field));
   const newAccumulators = () => valueFields.map(empty);
-  const renderValues = (accumulators?: Accumulator[]) => measures.map(({ aggregate }, index) => result(accumulators?.[measureIndexes[index]], aggregate));
+  const renderValue = (index: number, accumulators?: Accumulator[]) =>
+    result(accumulators?.[measureIndexes[index]], measures[index].aggregate);
+  const renderValues = (accumulators?: Accumulator[], measure?: number) =>
+    measure === undefined ? measures.map((_, index) => renderValue(index, accumulators)) : [renderValue(measure, accumulators)];
   const columns = new Map<string, AxisGroup>();
   const groups = new Map<string, AxisGroup & { cells: Map<string, Accumulator[]> }>();
   const rowOrder = new Map<string, number>();
@@ -221,8 +250,8 @@ export function summarizePivot(rows: readonly Scalar[][], layout: PivotLayout) {
     let group = groups.get(rowKey);
     let column = columns.get(columnKey);
     if (!group || !column) {
-      const width = rowFields.length + (columns.size + Number(!column) + Number(showRowTotal)) * measures.length;
-      const height = groups.size + Number(!group) + headerRows + Number(columnTotals);
+      const width = rowFields.length + Number(valuesOnRows) + (columns.size + Number(!column) + Number(showRowTotal)) * valueColumns;
+      const height = (groups.size + Number(!group) + Number(columnTotals)) * valueRows + headerRows;
       if (width * height > 250_000) throw new Error('This layout creates more than 250,000 pivot cells. Choose fields with fewer distinct values.');
     }
     if (!group) {
@@ -253,20 +282,32 @@ export function summarizePivot(rows: readonly Scalar[][], layout: PivotLayout) {
   const columnPaths = orderedColumns.map(([, column]) => column.values);
   const measureNames = pivotMeasureNames(measures, header);
   const heading = (path: Scalar[]): Scalar[] => {
-    if (measures.length > 1 || !path.length) return measureNames.map(name => path.length ? [...path.map(label), name].join(' / ') : name);
+    if (!path.length && valuesOnRows) return ['Result'];
+    if (valueColumns > 1 || !path.length) return measureNames.map(name => path.length ? [...path.map(label), name].join(' / ') : name);
     return [path.length === 1 ? label(path[0]) : path.map(label).join(' / ')];
   };
-  const output: Scalar[][] = [[...rowFields.map(index => header[index] || 'Group'), ...columnPaths.flatMap(heading),
+  const rowHeadings = insertAxisItem(rowFields.map(index => header[index] || 'Group'), rowMeasurePosition, 'Values');
+  const output: Scalar[][] = [[...rowHeadings, ...columnPaths.flatMap(heading),
     ...(showRowTotal ? heading(['Grand total']) : [])]];
   const ordered = [...groups.values()];
   if (rowFields.length > 1) ordered.sort(comparePaths);
-  for (const group of ordered) {
-    output.push([...group.values.map(label), ...orderedColumns.flatMap(([key]) => renderValues(group.cells.get(key))),
-      ...(showRowTotal ? renderValues(group.totals) : [])]);
+  const rowItems = rowMeasureItems(ordered, rowMeasurePosition, measures.length);
+  for (const { group, measure } of rowItems) {
+    const headings = insertAxisItem(group.values.map(label), rowMeasurePosition, measureNames[measure ?? 0]);
+    output.push([...headings, ...orderedColumns.flatMap(([key]) => renderValues(group.cells.get(key), measure)),
+      ...(showRowTotal ? renderValues(group.totals, measure) : [])]);
   }
   if (columnTotals) {
-    output.push(['Grand total', ...Array<Scalar>(rowFields.length - 1).fill(null), ...orderedColumns.flatMap(([key]) => renderValues(columns.get(key)?.totals)),
-      ...(showRowTotal ? renderValues(grand) : [])]);
+    const labels: Scalar[] = ['Grand total', ...Array<null>(rowFields.length - 1).fill(null)];
+    const grandMeasures = valuesOnRows ? measures.map((_, index) => index) : [undefined];
+    for (const measure of grandMeasures) {
+      const headings = insertAxisItem(labels, rowMeasurePosition, measureNames[measure ?? 0]);
+      output.push([...headings, ...orderedColumns.flatMap(([key]) => renderValues(columns.get(key)?.totals, measure)),
+        ...(showRowTotal ? renderValues(grand, measure) : [])]);
+    }
   }
-  return { output, rowPaths: ordered.map(group => group.values), columnPaths, measures, measureNames, headerRows, rowTotals: showRowTotal, columnTotals };
+  return {
+    output, rowHeadings, rowItems: rowItems.map(({ group, measure }) => ({ path: group.values, measure })),
+    columnPaths, measures, measureNames, rowMeasurePosition, headerRows, rowTotals: showRowTotal, columnTotals,
+  };
 }

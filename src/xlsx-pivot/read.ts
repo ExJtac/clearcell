@@ -14,6 +14,7 @@ type PivotField = { items: PivotItem[]; multiple: boolean };
 type PageField = { field: number; selected?: number };
 type LayoutPart = {
   name: string; cacheId: string; ref?: string; rowTotals: boolean; columnTotals: boolean;
+  dataOnRows?: boolean; dataPosition?: number;
   rows: number[]; columns: number[]; data: PivotMeasure[];
   fields: PivotField[]; pages: PageField[]; pageRows: number; pageColumns: number; supported: boolean;
 };
@@ -36,7 +37,8 @@ function pivotLayout(xml: string): LayoutPart {
       result.cacheId = attr('cacheId') ?? '';
       result.rowTotals = !disabled(attr('rowGrandTotals'));
       result.columnTotals = !disabled(attr('colGrandTotals'));
-      if (enabled(attr('dataOnRows'))) result.supported = false;
+      if (attr('dataOnRows') !== undefined) result.dataOnRows = enabled(attr('dataOnRows'));
+      if (attr('dataPosition') !== undefined) result.dataPosition = index('dataPosition');
     }
     if (depth === 1) {
       lastSection = tag.local;
@@ -199,9 +201,15 @@ export async function readExcelPivots(zip: JSZip, book: IWorkbookData, tables: W
       const cacheLink = parts.relations.find(item => item.id === parts.caches.get(layout.cacheId) && relationType(item, 'pivotCacheDefinition'));
       const valuesOnColumns = layout.columns.at(-1) === -2;
       const columns = valuesOnColumns ? layout.columns.slice(0, -1) : layout.columns;
+      const rowMarker = layout.rows.indexOf(-2);
+      const rows = layout.rows.filter(field => field !== -2);
+      const valuesOnRows = rowMarker !== -1 || layout.dataOnRows && layout.data.length > 1;
+      const rowMeasurePosition = valuesOnRows ? rowMarker === -1 ? layout.dataPosition ?? rows.length : rowMarker : undefined;
       supported(layout.supported && layout.name && cacheLink && outputRange
-        && layout.rows.length >= 1 && layout.data.length >= 1 && layout.data.length <= maxPivotMeasures
-        && (layout.data.length === 1 || valuesOnColumns) && !columns.some(field => layout.rows.includes(field)));
+        && layout.rows.length - rows.length <= 1
+        && layout.data.length >= 1 && layout.data.length <= maxPivotMeasures
+        && !(valuesOnRows && valuesOnColumns) && (layout.data.length === 1 || valuesOnColumns || valuesOnRows)
+        && !columns.some(field => rows.includes(field)));
       const cachePath = target(workbookPart, cacheLink);
       const linkedCache = (await relationships(zip, path)).find(item => relationType(item, 'pivotCacheDefinition'));
       supported(!linkedCache || target(path, linkedCache) === cachePath);
@@ -211,16 +219,17 @@ export async function readExcelPivots(zip: JSZip, book: IWorkbookData, tables: W
         id: uid(), title: layout.name, sheetId: source.sheetId, range: source.range,
         destination: layout.pages.length && !filterRange(layout, outputRange) ? undefined
           : { sheetId: sheet.sheetId, range: outputRange, filterRange: filterRange(layout, outputRange) },
-        rowField: layout.rows[0], additionalRowFields: layout.rows.length > 1 ? layout.rows.slice(1) : undefined,
+        rowField: rows[0] ?? null, additionalRowFields: rows.length > 1 ? rows.slice(1) : undefined,
         columnField: columns[0] ?? null, additionalColumnFields: columns.length > 1 ? columns.slice(1) : undefined,
         valueField: layout.data[0].field, aggregate: layout.data[0].aggregate, valueName: layout.data[0].name,
         additionalMeasures: layout.data.length > 1 ? layout.data.slice(1) : undefined,
+        rowMeasurePosition,
         totals: layout.columnTotals && layout.rowTotals,
         rowTotals: layout.rowTotals, columnTotals: layout.columnTotals,
       };
       pivot.reportFilters = reportFilters(layout, source);
       supported(isPivotLayout(pivot, source.fields.length));
-      pivot.hiddenRows = hiddenValues(layout, source, pivot.rowField);
+      if (pivot.rowField !== null) pivot.hiddenRows = hiddenValues(layout, source, pivot.rowField);
       pivot.hiddenRowItems = pivot.additionalRowFields?.flatMap(field => {
         const items = hiddenValues(layout, source, field);
         return items?.length ? [{ field, items }] : [];
