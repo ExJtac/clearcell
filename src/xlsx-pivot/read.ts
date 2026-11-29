@@ -3,7 +3,7 @@ import { DateSystem, type IRange, type IWorkbookData } from '@univerjs/core';
 import type JSZip from 'jszip';
 import type { Scalar } from '../analytics';
 import { uid } from '../model';
-import { isPivotLayout, pivotCategory, type Aggregate, type PivotReportFilter, type PivotSpec } from '../pivot';
+import { aggregates, isPivotLayout, maxPivotMeasures, pivotCategory, type Aggregate, type PivotMeasure, type PivotReportFilter, type PivotSpec } from '../pivot';
 import { readPart, scanXml, workbookPart, type XmlTag } from '../xlsx-package';
 import { cellCount, isPartTag, parseRange, relationshipId, relationships, relationType, target, workbookStructure } from '../xlsx-package';
 import { maxPivotCells } from './package';
@@ -14,7 +14,7 @@ type PivotField = { items: PivotItem[]; multiple: boolean };
 type PageField = { field: number; selected?: number };
 type LayoutPart = {
   name: string; cacheId: string; ref?: string; rowTotals: boolean; columnTotals: boolean;
-  rows: number[]; columns: number[]; data: { index: number; aggregate: Aggregate }[];
+  rows: number[]; columns: number[]; data: PivotMeasure[];
   fields: PivotField[]; pages: PageField[]; pageRows: number; pageColumns: number; supported: boolean;
 };
 const enabled = (value: string | undefined) => value === '1' || value === 'true';
@@ -62,10 +62,10 @@ function pivotLayout(xml: string): LayoutPart {
     if (depth === 2 && ['filters', 'calculatedItems'].includes(lastSection)) result.supported = false;
     if (depth === 2 && lastSection === 'dataFields' && tag.local === 'dataField') {
       const aggregate = attr('subtotal') ?? 'sum';
-      if (!['sum', 'count', 'average', 'min', 'max'].includes(aggregate) || (attr('showDataAs') && attr('showDataAs') !== 'normal')) {
+      if (!Object.hasOwn(aggregates, aggregate) || attr('showDataAs') && attr('showDataAs') !== 'normal') {
         result.supported = false;
       }
-      result.data.push({ index: index('fld'), aggregate: aggregate as Aggregate });
+      result.data.push({ field: index('fld'), aggregate: aggregate as Aggregate, name: attr('name') });
     }
   });
   return result;
@@ -197,9 +197,11 @@ export async function readExcelPivots(zip: JSZip, book: IWorkbookData, tables: W
       const layout = pivotLayout(await readPart(zip, path));
       const outputRange = parseRange(layout.ref);
       const cacheLink = parts.relations.find(item => item.id === parts.caches.get(layout.cacheId) && relationType(item, 'pivotCacheDefinition'));
+      const valuesOnColumns = layout.columns.at(-1) === -2;
+      const columns = valuesOnColumns ? layout.columns.slice(0, -1) : layout.columns;
       supported(layout.supported && layout.name && cacheLink && outputRange
-        && layout.rows.length >= 1 && layout.data.length === 1
-        && !layout.columns.some(field => layout.rows.includes(field)));
+        && layout.rows.length >= 1 && layout.data.length >= 1 && layout.data.length <= maxPivotMeasures
+        && (layout.data.length === 1 || valuesOnColumns) && !columns.some(field => layout.rows.includes(field)));
       const cachePath = target(workbookPart, cacheLink);
       const linkedCache = (await relationships(zip, path)).find(item => relationType(item, 'pivotCacheDefinition'));
       supported(!linkedCache || target(path, linkedCache) === cachePath);
@@ -210,9 +212,10 @@ export async function readExcelPivots(zip: JSZip, book: IWorkbookData, tables: W
         destination: layout.pages.length && !filterRange(layout, outputRange) ? undefined
           : { sheetId: sheet.sheetId, range: outputRange, filterRange: filterRange(layout, outputRange) },
         rowField: layout.rows[0], additionalRowFields: layout.rows.length > 1 ? layout.rows.slice(1) : undefined,
-        columnField: layout.columns[0] ?? null, additionalColumnFields: layout.columns.length > 1 ? layout.columns.slice(1) : undefined,
-        valueField: layout.data[0].index,
-        aggregate: layout.data[0].aggregate, totals: layout.columnTotals && layout.rowTotals,
+        columnField: columns[0] ?? null, additionalColumnFields: columns.length > 1 ? columns.slice(1) : undefined,
+        valueField: layout.data[0].field, aggregate: layout.data[0].aggregate, valueName: layout.data[0].name,
+        additionalMeasures: layout.data.length > 1 ? layout.data.slice(1) : undefined,
+        totals: layout.columnTotals && layout.rowTotals,
         rowTotals: layout.rowTotals, columnTotals: layout.columnTotals,
       };
       pivot.reportFilters = reportFilters(layout, source);

@@ -209,9 +209,9 @@ app.once('browser-window-created', (_event, window) => {
       await testNote(window);
       stage = 'Power Query';
       await testPowerQuery(window);
-      stage = 'nested PivotTable rows and columns';
+      stage = 'nested PivotTable rows, columns, and measures';
       await testPivotAxes(window);
-      console.log(`Desktop startup, IndexedDB, Goal Seek, live data tables, scenario summaries, Solver, validation, charts, embedded images, conditional formatting, structured tables, worksheet PDF rendering, workbook protection, legacy Excel import, cell notes, Power Query, and nested PivotTable rows and columns passed on ${process.platform}.`);
+      console.log(`Desktop startup, IndexedDB, Goal Seek, live data tables, scenario summaries, Solver, validation, charts, embedded images, conditional formatting, structured tables, worksheet PDF rendering, workbook protection, legacy Excel import, cell notes, Power Query, and nested PivotTable rows, columns, and measures passed on ${process.platform}.`);
       clearTimeout(timeout);
       app.exit(0);
     } catch (error) {
@@ -569,15 +569,26 @@ async function testPowerQuery(window) {
 
 async function testPivotAxes(window) {
   const view = window.webContents;
+  const rows = [
+    ['Region', 'City', 'Department', 'Quarter', 'Amount'],
+    ['East', 'Metro', 'Retail', 'Q1', 10], ['East', 'River', 'Retail', 'Q2', 12], ['West', 'Coast', 'Trade', 'Q1', 14],
+  ];
+  const cellData = Object.fromEntries(rows.map((row, r) => [r, Object.fromEntries(row.map((v, c) => [c, { v, t: typeof v === 'number' ? 2 : 1 }]))]));
+  const fixture = {
+    format: 'clearcell', version: 1, updatedAt: new Date().toISOString(), warnings: [], charts: [],
+    workbook: {
+      id: 'pivot-smoke', name: 'Pivot smoke', appVersion: '1.6.2', locale: 'enUS', styles: {}, sheetOrder: ['source'],
+      sheets: { source: { id: 'source', name: 'Source', rowCount: 1000, columnCount: 52, cellData } },
+    },
+  };
   await view.executeJavaScript(`(async () => {
     const input = document.querySelector('#file');
     const transfer = new DataTransfer();
-    const data = ['Region,City,Department,Quarter,Amount', 'East,Metro,Retail,Q1,10', 'East,River,Retail,Q2,12', 'West,Coast,Trade,Q1,14'].join(String.fromCharCode(10));
-    transfer.items.add(new File([data], 'pivot-levels-smoke.csv'));
+    transfer.items.add(new File([${JSON.stringify(JSON.stringify(fixture))}], 'pivot-smoke.clearcell'));
     input.files = transfer.files;
     input.dispatchEvent(new Event('change'));
     for (let attempt = 0; attempt < 120; attempt++) {
-      if (document.querySelector('#toast')?.textContent === 'Opened pivot-levels-smoke.csv.') return;
+      if (document.querySelector('#toast')?.textContent === 'Opened pivot-smoke.clearcell.') return;
       await new Promise(resolve => setTimeout(resolve, 50));
     }
     throw new Error(document.querySelector('#toast')?.textContent || 'The pivot source did not open.');
@@ -621,13 +632,19 @@ async function testPivotAxes(window) {
     additional.dispatchEvent(new Event('change'));
     document.querySelector('#pivot-values').value = '4';
     document.querySelector('#pivot-aggregate').value = 'count';
+    document.querySelector('#pivot-add-value').click();
+    const label = await wait(() => document.querySelector('#pivot-extra-values input'));
+    label.value = 'Total amount';
+    label.dispatchEvent(new Event('input'));
     document.querySelector('#pivot-save').click();
     const table = await wait(() => document.querySelector('#pivot-preview table'));
     const header = [...table.rows[0].cells].map(cell => cell.textContent).join(',');
     const last = [...table.rows[table.rows.length - 1].cells].map(cell => cell.textContent).join(',');
     return { header, last };
   })()`, true);
-  if (values.header !== 'Region,City,Retail / Q1,Retail / Q2,Trade / Q1,Grand total' || values.last !== 'Grand total,,1,1,1,3') {
+  const expected = ['Region', 'City', ...['Retail / Q1', 'Retail / Q2', 'Trade / Q1', 'Grand total'].flatMap(group =>
+    [`${group} / Count nonempty of Amount`, `${group} / Total amount`])].join(',');
+  if (values.header !== expected || values.last !== 'Grand total,,1,10,1,12,1,14,3,36') {
     throw new Error(`Unexpected hierarchical PivotTable preview: ${JSON.stringify(values)}`);
   }
 }

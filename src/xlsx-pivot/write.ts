@@ -2,7 +2,7 @@ import JSZip from 'jszip';
 import { CellValueType, type ICellData, type IRange, type IWorkbookData } from '@univerjs/core';
 import type { Scalar } from '../analytics';
 import { cellText } from '../model';
-import { aggregates, hiddenPivotItems, pivotCategory, pivotColumnFields, pivotRowFields, selectedPivotItems, summarizePivot, type PivotSpec } from '../pivot';
+import { hiddenPivotItems, pivotCategory, pivotColumnFields, pivotRowFields, selectedPivotItems, summarizePivot, type PivotSpec } from '../pivot';
 import { addRootChildren, contentTypesPart, officeRelationshipNamespace, readPart, scanXml, workbookPart, xmlText, xstring } from '../xlsx-package';
 import {
   addRelationship, cellCount, isPartTag, maxColumns, maxRows, reference, relationType, spreadsheetNamespace, target,
@@ -186,29 +186,39 @@ export function prepareExcelPivots(book: IWorkbookData, pivots: PivotSpec[]) {
     }
     const summary = summarizePivot(source, pivot);
     const rows = summary.output.map(row => [...row]);
-    if (columnFields.length) {
+    if (summary.headerRows > 1) {
       const width = rows[0].length;
+      const measureCount = summary.measures.length;
+      const multiple = measureCount > 1;
       const caption = Array<Scalar>(width).fill(null);
-      caption[0] = `${aggregates[pivot.aggregate]} of ${headers[pivot.valueField]}`;
+      if (!multiple) caption[0] = summary.measureNames[0];
+      if (!columnFields.length) caption[rowFields.length] = 'Values';
       columnFields.forEach((field, level) => {
         if (rowFields.length + level < width) caption[rowFields.length + level] = headers[field];
       });
       const labels = columnFields.map((_, level) => {
-        const last = level === columnFields.length - 1;
+        const last = !multiple && level === columnFields.length - 1;
         const row = last ? rowFields.map(field => headers[field]) : Array<null>(rowFields.length).fill(null);
-        const values = summary.columnPaths.map((path, column) => {
-          if (last || column === 0) return path[level];
+        const values = summary.columnPaths.flatMap((path, column) => {
           const previous = summary.columnPaths[column - 1];
-          return path.slice(0, level + 1).every((value, index) => value === previous[index]) ? null : path[level];
+          const repeats = previous && path.slice(0, level + 1).every((value, index) => value === previous[index]);
+          return [last || !repeats ? path[level] : null, ...Array<null>(measureCount - 1).fill(null)];
         });
-        return [...row, ...values, ...(summary.rowTotals ? [last ? 'Grand Total' : null] : [])];
+        const totals = !summary.rowTotals ? [] : level !== columnFields.length - 1 ? Array<null>(measureCount).fill(null)
+          : multiple ? summary.measureNames.map(name => `Total ${name}`) : ['Grand Total'];
+        return [...row, ...values, ...totals];
       });
+      if (multiple) labels.push([
+        ...rowFields.map(field => headers[field]),
+        ...summary.columnPaths.flatMap(() => summary.measureNames),
+        ...(summary.rowTotals ? Array<null>(measureCount).fill(null) : []),
+      ]);
       rows.splice(0, 1, caption, ...labels);
     }
     if (rows[0].length > maxColumns || rows.length > maxRows) throw new Error(`"${pivot.title}" exceeds Excel worksheet dimensions.`);
     // A pivot's on-sheet cache needs raw axis values. Excel labels blanks through its pivot items.
     summary.rowPaths.forEach((path, index) => {
-      path.forEach((value, column) => { rows[index + columnFields.length + 1][column] = value; });
+      path.forEach((value, column) => { rows[index + summary.headerRows][column] = value; });
     });
 
     const pages = pivot.reportFilters ?? [];
@@ -297,14 +307,15 @@ function cacheXml(plan: PivotPlan, recordsId: string, formats: number[]) {
 
 function definitionXml(plan: PivotPlan, cacheId: number, items: Map<Scalar, number>[], formats: number[]) {
   const { pivot, summary } = plan;
-  const { rowField, columnField, valueField } = pivot;
+  const { rowField, columnField } = pivot;
   const rowFields = pivotRowFields(pivot);
   const columnFields = pivotColumnFields(pivot);
   const hiddenRows = hiddenPivotItems(rowField, pivot.hiddenRows, pivot.hiddenRowItems);
   const hiddenColumns = hiddenPivotItems(columnField, pivot.hiddenColumns, pivot.hiddenColumnItems);
   const pages = new Map((pivot.reportFilters ?? []).map(page => [page.field, page]));
+  const measureFields = new Set(summary.measures.map(measure => measure.field));
   const axes = plan.headers.map((_heading, index) => {
-    const measure = index === valueField ? ' dataField="1"' : '';
+    const measure = measureFields.has(index) ? ' dataField="1"' : '';
     const format = formats[index] ? ` numFmtId="${formats[index]}"` : '';
     const page = pages.get(index);
     const axis = rowFields.includes(index) ? 'axisRow' : columnFields.includes(index) ? 'axisCol' : page ? 'axisPage' : null;
@@ -319,26 +330,32 @@ function definitionXml(plan: PivotPlan, cacheId: number, items: Map<Scalar, numb
     return `<pivotField axis="${axis}"${format}${measure}${multi ? ' multipleItemSelectionAllowed="1"' : ''}
       ${tabular ? ' compact="0" outline="0" defaultSubtotal="0"' : ''} showAll="0"><items count="${nodes.length + Number(!tabular)}">${nodes.join('')}${tabular ? '' : '<item t="default"/>'}</items></pivotField>`;
   }).join('');
-  const axisNodes = (prefix: 'row' | 'col', fields: number[], keys: Scalar[][], grand: boolean) => {
-    const nodes = keys.map(path => `<i>${path.map((value, level) => `<x v="${items[fields[level]].get(value)}"/>`).join('')}</i>`);
-    if (grand) nodes.push('<i t="grand"><x/></i>');
-    return `<${prefix}Fields count="${fields.length}">${fields.map(field => `<field x="${field}"/>`).join('')}</${prefix}Fields>`
+  const axisNodes = (prefix: 'row' | 'col', fields: number[], keys: Scalar[][], grand: boolean, measureCount = 1) => {
+    const values = measureCount > 1;
+    const indices = Array.from({ length: measureCount }, (_, index) => index);
+    const nodes = keys.flatMap(path => {
+      const references = path.map((value, level) => `<x v="${items[fields[level]].get(value)}"/>`).join('');
+      return indices.map(index => `<i${index ? ` i="${index}"` : ''}>${references}${values ? `<x v="${index}"/>` : ''}</i>`);
+    });
+    if (grand) nodes.push(...indices.map(index => `<i t="grand"${index ? ` i="${index}"` : ''}><x/></i>`));
+    const layout = values ? [...fields, -2] : fields;
+    return `<${prefix}Fields count="${layout.length}">${layout.map(field => `<field x="${field}"/>`).join('')}</${prefix}Fields>`
       + (nodes.length ? `<${prefix}Items count="${nodes.length}">${nodes.join('')}</${prefix}Items>` : '');
   };
   const row = axisNodes('row', rowFields, summary.rowPaths, summary.columnTotals);
-  const column = columnFields.length ? axisNodes('col', columnFields, summary.columnPaths, summary.rowTotals)
+  const column = summary.headerRows > 1 ? axisNodes('col', columnFields, summary.columnPaths, summary.rowTotals, summary.measures.length)
     : '<colItems count="1"><i/></colItems>';
   const filterPart = pages.size ? `<pageFields count="${pages.size}">${[...pages.values()].map(page => {
     const selected = page.selection?.mode === 'one' ? ` item="${items[page.field].get(page.selection.value)}"` : '';
     return `<pageField fld="${page.field}" hier="-1"${selected}/>`;
   }).join('')}</pageFields>` : '';
   const pageCounts = pages.size ? ` rowPageCount="${pages.size}" colPageCount="1"` : '';
-  const title = xstring(String(summary.output[0][columnField === null ? rowFields.length : 0]));
-  const measure = columnField === null ? title : `${pivot.aggregate} of ${xstring(plan.headers[valueField])}`;
+  const measures = summary.measures.map(({ field, aggregate }, index) =>
+    `<dataField name="${xstring(summary.measureNames[index])}" fld="${field}" subtotal="${aggregate}" baseField="0" baseItem="0"/>`).join('');
   return xmlDeclaration + `<pivotTableDefinition ${xmlNamespace} name="${xstring(plan.name)}" cacheId="${cacheId}" dataCaption="Values" createdVersion="6" updatedVersion="6" minRefreshableVersion="3" useAutoFormatting="1" compact="0" compactData="0" rowGrandTotals="${xmlBool(pivot.rowTotals ?? pivot.totals)}" colGrandTotals="${xmlBool(summary.columnTotals)}">`
-    + `<location ref="${reference(plan.destination)}" firstHeaderRow="1" firstDataRow="${columnFields.length + 1}" firstDataCol="${rowFields.length}"${pageCounts}/>`
+    + `<location ref="${reference(plan.destination)}" firstHeaderRow="1" firstDataRow="${summary.headerRows}" firstDataCol="${rowFields.length}"${pageCounts}/>`
     + `<pivotFields count="${plan.headers.length}">${axes}</pivotFields>${row}${column}${filterPart}`
-    + `<dataFields count="1"><dataField name="${measure}" fld="${valueField}" subtotal="${pivot.aggregate}" baseField="0" baseItem="0"/></dataFields>`
+    + `<dataFields count="${summary.measures.length}">${measures}</dataFields>`
     + '<pivotTableStyleInfo name="PivotStyleMedium2" showRowHeaders="1" showColHeaders="1" showRowStripes="0" showColStripes="0" showLastColumn="1"/></pivotTableDefinition>';
 }
 

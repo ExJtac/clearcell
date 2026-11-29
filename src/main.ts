@@ -37,7 +37,7 @@ import { exportSnapshot } from './export-snapshot';
 import { watchDataTables } from './what-if/live';
 import { isTransform, parseAutomation, runQuery, transforms, type PowerQuery, type QuerySpec, type Scalar, type StepQuery } from './analytics';
 import { bindPivotFilters } from './pivot-filters-ui';
-import { aggregates, buildPivot, type Aggregate, type PivotSpec } from './pivot';
+import { aggregates, buildPivot, maxPivotMeasures, type Aggregate, type PivotMeasure, type PivotSpec } from './pivot';
 import { isProcedureName, parseVba } from './vba/parser';
 import type { EmbeddedModule } from './vba/project';
 import { ClearcellValidationPlugin } from './validation';
@@ -672,6 +672,7 @@ function editPivot(pivot: PivotSpec) {
   const data = typedRangeValues(pivot.sheetId, pivot.range);
   const labels = data[0].map((name, index) => name === null || name === '' ? `Column ${index + 1}` : String(name));
   const fieldOptions = labels.map((name, index) => `<option value="${index}">${escape(name)}</option>`).join('');
+  const aggregateOptions = Object.entries(aggregates).map(([key, title]) => `<option value="${key}">${title}</option>`).join('');
   modal('Pivot table fields', `
     <label>Name<input id="pivot-title" value="${escape(pivot.title)}" maxlength="100"></label>
     <label>Rows<select id="pivot-rows">${fieldOptions}</select></label>
@@ -681,9 +682,10 @@ function editPivot(pivot: PivotSpec) {
     <div id="pivot-extra-columns"></div>
     <button id="pivot-add-column" class="quiet">Add column field</button>
     <label>Values<select id="pivot-values">${fieldOptions}</select></label>
-    <label>Summarize by<select id="pivot-aggregate">${Object.entries(aggregates).map(([key, title]) =>
-      `<option value="${key}">${title}</option>`
-    ).join('')}</select></label>
+    <label>Summarize by<select id="pivot-aggregate">${aggregateOptions}</select></label>
+    <label>Value label (optional)<input id="pivot-value-label" maxlength="255" value="${escape(pivot.valueName ?? '')}"></label>
+    <div id="pivot-extra-values"></div>
+    <button id="pivot-add-value" class="quiet">Add value field</button>
     <label class="checkbox-label"><input type="checkbox" id="pivot-row-totals"> Show the grand total column</label>
     <label class="checkbox-label"><input type="checkbox" id="pivot-column-totals"> Show the grand total row</label>
     ${(pivot.hiddenRows?.length || pivot.hiddenRowItems?.length || pivot.hiddenColumns?.length || pivot.hiddenColumnItems?.length) ? '<label class="checkbox-label"><input type="checkbox" id="pivot-clear-filters"> Clear imported item filters</label>' : ''}
@@ -752,6 +754,42 @@ function editPivot(pivot: PivotSpec) {
   };
   bindAxis('row', extraRows, field('#pivot-rows'));
   bindAxis('column', extraColumns, columnField);
+  const measures: PivotMeasure[] = (pivot.additionalMeasures ?? []).map(measure => ({ ...measure }));
+  const extraValues = $('#pivot-extra-values');
+  const addValue = $<HTMLButtonElement>('#pivot-add-value');
+  const renderMeasures = () => {
+    extraValues.innerHTML = measures.map((measure, index) => `<section aria-label="Value field ${index + 2}">
+      <div class="pivot-extra-row">
+        <label>Value field ${index + 2}<select data-value-field>${fieldOptions}</select></label>
+        <button type="button" class="quiet" aria-label="Remove value field ${index + 2}">Remove</button>
+      </div>
+      <label>Summarize field ${index + 2} by<select data-value-aggregate>${aggregateOptions}</select></label>
+      <label>Value label ${index + 2} (optional)<input maxlength="255" value="${escape(measure.name ?? '')}"></label>
+    </section>`).join('');
+    extraValues.querySelectorAll('section').forEach((section, index) => {
+      const measure = measures[index];
+      const source = section.querySelector<HTMLSelectElement>('[data-value-field]')!;
+      const aggregate = section.querySelector<HTMLSelectElement>('[data-value-aggregate]')!;
+      const label = section.querySelector('input')!;
+      source.value = String(measure.field);
+      aggregate.value = measure.aggregate;
+      source.addEventListener('change', () => { measure.field = Number(source.value); });
+      aggregate.addEventListener('change', () => { measure.aggregate = aggregate.value as Aggregate; });
+      label.addEventListener('input', () => { measure.name = label.value.trim() || undefined; });
+      section.querySelector('button')!.addEventListener('click', () => {
+        measures.splice(index, 1);
+        renderMeasures();
+      });
+    });
+    addValue.disabled = measures.length + 1 >= maxPivotMeasures;
+  };
+  renderMeasures();
+  action('#pivot-add-value', () => {
+    const primary = field('#pivot-aggregate').value;
+    measures.push({ field: Number(field('#pivot-values').value), aggregate: primary === 'count' ? 'sum' : 'count' });
+    renderMeasures();
+    [...extraValues.querySelectorAll<HTMLSelectElement>('[data-value-field]')].at(-1)?.focus();
+  });
   action('#pivot-save', () => {
     const feedback = $('#pivot-form-error');
     feedback.hidden = true;
@@ -770,6 +808,8 @@ function editPivot(pivot: PivotSpec) {
         additionalColumnFields: columns.length ? columns : undefined,
         valueField: Number(field('#pivot-values').value),
         aggregate: field('#pivot-aggregate').value as Aggregate,
+        valueName: $<HTMLInputElement>('#pivot-value-label').value.trim() || undefined,
+        additionalMeasures: measures.length ? measures : undefined,
         rowTotals: $<HTMLInputElement>('#pivot-row-totals').checked,
         columnTotals: $<HTMLInputElement>('#pivot-column-totals').checked,
         reportFilters: reportFilters.read(),

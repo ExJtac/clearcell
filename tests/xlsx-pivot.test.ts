@@ -229,3 +229,50 @@ it('exports nested column groups with their own headers, cache vectors, and item
   expect(['B2', 'C2', 'D2', 'E2', 'D4', 'F6'].map(address => output.getCell(address).value))
     .toEqual(['Retail', null, 'Trade', 'Online', 90, 176]);
 });
+
+it('uses independent aggregations for repeated value fields inside each column group and grand total', async () => {
+  const { book, pivot } = fixture();
+  const spec: PivotSpec = {
+    ...pivot, aggregate: 'sum', rowTotals: true, valueName: 'Revenue', additionalMeasures: [
+      { field: 2, aggregate: 'count', name: 'Entries' },
+      { field: 2, aggregate: 'average', name: 'Mean sale' },
+    ],
+  };
+  const bytes = await exportXlsx(book, undefined, [spec]);
+  const zip = await JSZip.loadAsync(bytes);
+  const definition = await zip.file('xl/pivotTables/pivotTable1.xml')!.async('string');
+  expect(definition).toContain('<location ref="A1:J6" firstHeaderRow="1" firstDataRow="3" firstDataCol="1"/>');
+  expect(definition).toContain('<colFields count="2"><field x="1"/><field x="-2"/></colFields>');
+  expect(definition).toContain('<colItems count="9">');
+  expect(definition).toContain('<i i="2"><x v="0"/><x v="2"/></i>');
+  expect(definition).toContain('<i t="grand" i="2"><x/></i>');
+  expect(definition).toContain('<dataFields count="3">');
+  expect(definition).toContain('name="Entries" fld="2" subtotal="count"');
+  const excel = new ExcelJS.Workbook();
+  await excel.xlsx.load(bytes);
+  const output = excel.getWorksheet(spec.title)!;
+  expect(['B2', 'E2', 'H2', 'B3', 'C3', 'D3'].map(address => output.getCell(address).value))
+    .toEqual(['Q1', 'Q2', 'Total Revenue', 'Revenue', 'Entries', 'Mean sale']);
+  expect(['B4', 'C4', 'D4', 'H4', 'I4', 'J4', 'H6', 'I6', 'J6'].map(address => output.getCell(address).value))
+    .toEqual([30, 2, 15, 60, 3, 20, 180, 5, 36]);
+  const reopened = await importXlsx(bytes, 'multiple-measures.xlsx');
+  if (!reopened.ok) throw new Error(reopened.error);
+  expect(reopened.value.pivots).toMatchObject([{ columnField: 1, valueName: spec.valueName, additionalMeasures: spec.additionalMeasures }]);
+  expect(parseDocument(JSON.stringify(reopened.value)).ok).toBe(true);
+});
+
+it('places multiple measures on the Values axis when the layout has no column fields', async () => {
+  const { book, pivot } = fixture();
+  const spec: PivotSpec = { ...pivot, columnField: null, valueName: 'Typical sale', additionalMeasures: [{ field: 2, aggregate: 'max' }] };
+  const bytes = await exportXlsx(book, undefined, [spec]);
+  const zip = await JSZip.loadAsync(bytes);
+  const definition = await zip.file('xl/pivotTables/pivotTable1.xml')!.async('string');
+  expect(definition).toContain('<location ref="A1:C5" firstHeaderRow="1" firstDataRow="2" firstDataCol="1"/>');
+  expect(definition).toContain('<colFields count="1"><field x="-2"/></colFields><colItems count="2">');
+  const result = await importXlsx(bytes, 'values-axis.xlsx');
+  if (!result.ok) throw new Error(result.error);
+  const imported = result.value.pivots?.[0];
+  expect(imported).toMatchObject({ columnField: null, valueName: 'Typical sale', additionalMeasures: [{ field: 2, aggregate: 'max' }] });
+  const grid = result.value.workbook.sheets[imported!.destination!.sheetId].cellData!;
+  expect([grid[0][1].v, grid[1][1].v, grid[1][2].v, grid[4][1].v, grid[4][2].v]).toEqual(['Values', 'Typical sale', 'Maximum of Net', 36, 100]);
+});
