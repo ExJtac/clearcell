@@ -1,7 +1,7 @@
 import { createUniver, LocaleType, mergeLocales } from '@univerjs/presets';
 import { CellValueType, CommandType, DataValidationErrorStyle, ICommandService, IResourceManagerService, IUndoRedoService, Rectangle, type ICellData, type IRange, type IWorksheetData } from '@univerjs/core';
 import { CalculationMode } from '@univerjs/sheets-formula';
-import { deserializeRangeWithSheet, isReferenceStringWithEffectiveColumn } from '@univerjs/engine-formula';
+import { deserializeRangeWithSheet, FormulaDataModel, isReferenceStringWithEffectiveColumn } from '@univerjs/engine-formula';
 import { UniverSheetsCorePreset } from '@univerjs/preset-sheets-core';
 import CoreEn from '@univerjs/preset-sheets-core/locales/en-US';
 import { UniverSheetsFilterPreset } from '@univerjs/preset-sheets-filter';
@@ -37,6 +37,7 @@ import { isCompoundFile } from './compound-file';
 import { runExcelEncryption } from './excel-encryption-client';
 import type { WorkbookQuerySource } from './power-query';
 import { exportSnapshot } from './export-snapshot';
+import { ClearcellSpillPlugin } from './formulas/spill';
 import { watchDataTables } from './what-if/live';
 import { isTransform, parseAutomation, runQuery, transforms, type PowerQuery, type QuerySpec, type Scalar, type StepQuery } from './analytics';
 import { queryOutputMetadata, refreshQueryOutput } from './queries/load';
@@ -100,7 +101,7 @@ let toastTimer: ReturnType<typeof setTimeout>;
 const { univer, univerAPI } = createUniver({
   locale: LocaleType.EN_US,
   locales: { [LocaleType.EN_US]: mergeLocales(CoreEn, FilterEn, SortEn, ValidationEn, ConditionalEn, FindEn, LinkEn, DrawingEn, { clearcellValidation: { time: 'Time', timeCriterion: 'Enter a time, fractional day, or formula.' } }) },
-  plugins: [ClearcellValidationPlugin, ClearcellTablesPlugin],
+  plugins: [ClearcellValidationPlugin, ClearcellTablesPlugin, ClearcellSpillPlugin],
   presets: [UniverSheetsCorePreset({ container: 'editor', formula: { initialFormulaComputing: CalculationMode.FORCED } }), UniverSheetsFilterPreset(), UniverSheetsSortPreset(), UniverSheetsDataValidationPreset(), UniverSheetsConditionalFormattingPreset(), UniverSheetsFindReplacePreset(), UniverSheetsHyperLinkPreset(), UniverSheetsDrawingPreset()],
 });
 const workbook = () => { const book = univerAPI.getActiveWorkbook(); if (!book) throw new Error('No workbook is open.'); return book; };
@@ -465,7 +466,7 @@ action('#download', () => {
           ? current.pivots?.filter(pivot => workbook().getSheetBySheetId(pivot.sheetId)) : undefined;
         const savedQueries = $<HTMLInputElement>('#save-m-queries')?.checked ? queries : [];
         await liveTables?.settle();
-        const book = exportSnapshot(workbook());
+        const book = exportSnapshot(workbook(), univer.__getInjector().get(FormulaDataModel));
         const revision = version;
         const charts = current.charts.filter(chart => [...chartSheets(chart)].every(id => Object.hasOwn(book.sheets, id)));
         let bytes = await exportXlsx(book, format === 'xlsm' ? vba : undefined, pivots, charts, savedQueries);

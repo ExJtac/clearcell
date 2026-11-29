@@ -4,7 +4,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { LocaleType, Univer } from '@univerjs/core';
 import { FUniver } from '@univerjs/core/facade';
 import { UniverDocsPlugin } from '@univerjs/docs';
-import { UniverFormulaEnginePlugin } from '@univerjs/engine-formula';
+import { FormulaDataModel, UniverFormulaEnginePlugin } from '@univerjs/engine-formula';
 import { UniverRenderEnginePlugin } from '@univerjs/engine-render';
 import { SheetInterceptorService, UniverSheetsPlugin } from '@univerjs/sheets';
 import SheetsEn from '@univerjs/sheets/locale/en-US';
@@ -26,6 +26,9 @@ import { tableMarker, tableInputMarker, workbookDataTables, type DataTable } fro
 import { applyWorksheetWrites } from '../src/worksheet-writes';
 import { queryOutputMetadata, refreshQueryOutput } from '../src/queries/load';
 import { ClearcellTablesPlugin, WorkbookTableService } from '../src/workbook-tables';
+import { ClearcellSpillPlugin } from '../src/formulas/spill';
+import { decodeExcelFormula, encodeExcelFormula } from '../src/formulas/excel-syntax';
+import { excelArrayMarker } from '../src/xlsx-arrays';
 
 vi.mock('../src/what-if/client', async () => {
   const { analyzeWorkbook } = await import('../src/what-if/analysis');
@@ -44,8 +47,67 @@ function startEngine() {
   univer.registerPlugin(UniverSheetsFormulaPlugin);
   univer.registerPlugin(UniverSheetsNumfmtPlugin);
   univer.registerPlugin(ClearcellTablesPlugin);
+  univer.registerPlugin(ClearcellSpillPlugin);
   return FUniver.newAPI(univer);
 }
+
+it('normalizes Excel function prefixes and spill references without rewriting quoted text or table headers', () => {
+  const formula = `=IF(A1="_xlfn.SEQUENCE(2)",_xlfn._xlws.SORT('Sales Q1'!$B$2#),Table1[Unique(x)])`;
+  const decoded = `=IF(A1="_xlfn.SEQUENCE(2)",SORT(ANCHORARRAY('Sales Q1'!$B$2)),Table1[Unique(x)])`;
+  expect(decodeExcelFormula(formula)).toBe(decoded);
+  expect(encodeExcelFormula(decoded)).toBe(`=IF(A1="_xlfn.SEQUENCE(2)",_xlfn._xlws.SORT(_xlfn.ANCHORARRAY('Sales Q1'!$B$2)),Table1[Unique(x)])`);
+});
+
+it('tracks live spill ranges and preserves dynamic array formulas and results through Excel exchange', async () => {
+  const api = startEngine();
+  const workbook = api.createWorkbook(blankWorkbook());
+  const sheet = workbook.getActiveSheet();
+  sheet.getRange('D1').setValue(3);
+  sheet.getRange('A1').setFormula('=SEQUENCE(D1,2,10,2)');
+  sheet.getRange('E1').setFormula('=SUM(A1#)');
+  await expect.poll(() => sheet.getRange('E1').getValue()).toBe(90);
+  sheet.getRange('D1').setValue(2);
+  await expect.poll(() => sheet.getRange('E1').getValue()).toBe(52);
+  await expect.poll(() => sheet.getRange('A3:B3').getValues()).toEqual([[null, null]]);
+  sheet.getRange('A3').setValue(99);
+  sheet.getRange('D1').setValue(3);
+  await expect.poll(() => sheet.getRange('A1').getValue()).toBe('#SPILL!');
+  await expect.poll(() => sheet.getRange('E1').getValue()).toBe('#REF!');
+  applyWorksheetWrites(api, sheet, [{ row: 2, column: 0, kind: 'value', value: null }]);
+  await expect.poll(() => sheet.getRange('E1').getValue()).toBe(90);
+
+  const snapshot = exportSnapshot(workbook, univer!.__getInjector().get(FormulaDataModel));
+  const bytes = await exportXlsx(snapshot);
+  const zip = await JSZip.loadAsync(bytes);
+  const xml = await zip.file('xl/worksheets/sheet1.xml')!.async('string');
+  expect(xml).toMatch(/<c r="A1"[^>]* cm="1"><f t="array" ref="A1:B3">_xlfn\.SEQUENCE\(D1,2,10,2\)<\/f>/);
+  expect(xml).toContain('<f>SUM(_xlfn.ANCHORARRAY(A1))</f>');
+  expect(await zip.file('xl/metadata.xml')!.async('string')).toContain('dynamicArrayProperties fDynamic="1"');
+  const external = new ExcelJS.Workbook();
+  await external.xlsx.load(bytes);
+  expect(external.worksheets[0].getCell('B3').value).toBe(20);
+
+  const imported = await importXlsx(bytes, 'Spill return.xlsx');
+  if (!imported.ok) throw new Error(imported.error);
+  const raw = imported.value.workbook.sheets[imported.value.workbook.sheetOrder[0]].cellData;
+  expect(raw?.[2]?.[1]?.v).toBeUndefined();
+  expect(excelArrayMarker(raw?.[0]?.[0])).toMatchObject({ dynamic: true, range: { endRow: 2, endColumn: 1 } });
+  const reopened = api.createWorkbook(imported.value.workbook);
+  const restored = reopened.getActiveSheet();
+  api.getFormula().executeCalculation();
+  await expect.poll(() => restored.getRange('A3:B3').getValues()).toEqual([[18, 20]]);
+  await expect.poll(() => restored.getRange('E1').getValue()).toBe(90);
+  restored.getRange('D1').setValue(2);
+  await expect.poll(() => restored.getRange('E1').getValue()).toBe(52);
+  restored.getRange('A3').setValue(99);
+  restored.getRange('D1').setValue(3);
+  await expect.poll(() => restored.getRange('A1').getValue()).toBe('#SPILL!');
+  const blocked = exportSnapshot(reopened, univer!.__getInjector().get(FormulaDataModel));
+  const blockedBytes = await exportXlsx(blocked);
+  await external.xlsx.load(blockedBytes);
+  expect(external.worksheets[0].getCell('A3').value).toBe(99);
+  expect(external.worksheets[0].getCell('B3').value).toBeNull();
+}, 10000);
 
 it('calculates representative Excel formulas and propagates dependent edits through the real engine', async () => {
   const api = startEngine();

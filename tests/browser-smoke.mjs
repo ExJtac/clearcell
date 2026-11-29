@@ -20,6 +20,19 @@ async function macroWorkbook(projectBytes) {
   return zip.generateAsync({ type: 'nodebuffer' });
 }
 
+async function arrayWorkbook() {
+  const workbook = new ExcelJS.Workbook();
+  const sheet = workbook.addWorksheet('Spills');
+  sheet.getCell('A1').value = { formula: '_xlfn.SEQUENCE(3,2,10,2)', shareType: 'array', ref: 'A1:B3', result: 10 };
+  sheet.getCell('B1').value = 12;
+  sheet.getCell('A2').value = 14;
+  sheet.getCell('B2').value = 16;
+  sheet.getCell('A3').value = 18;
+  sheet.getCell('B3').value = 20;
+  sheet.getCell('D1').value = { formula: 'SUM(_xlfn.ANCHORARRAY(A1))', result: 0 };
+  return Buffer.from(await workbook.xlsx.writeBuffer());
+}
+
 async function waitForCell(page, row, column, value, name) {
   await page.waitForFunction(async ({ row, column, value, name }) => {
     const database = await new Promise((resolve, reject) => {
@@ -43,7 +56,7 @@ async function waitForCell(page, row, column, value, name) {
   }, { row, column, value, name });
 }
 
-async function testBrowser(browser, url, source, projectBytes) {
+async function testBrowser(browser, url, source, arraySource, projectBytes) {
   const page = await browser.newPage({ viewport: { width: 1440, height: 940 } });
   page.setDefaultTimeout(20_000);
   await page.goto(url);
@@ -51,6 +64,8 @@ async function testBrowser(browser, url, source, projectBytes) {
   await page.locator('#save-state').getByText('Saved on this device', { exact: true }).waitFor();
   await waitForCell(page, 7, 4, 144300);
 
+  await page.locator('#file').setInputFiles({ name: 'Dynamic arrays.xlsx', mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', buffer: arraySource });
+  await waitForCell(page, 0, 3, 90, 'Dynamic arrays');
   await page.locator('#file').setInputFiles({ name: 'VBA workbook.xlsm', mimeType: 'application/vnd.ms-excel.sheet.macroEnabled.12', buffer: source });
   await page.waitForFunction(() => document.querySelector('#document-name').value === 'VBA workbook');
   await page.locator('#macros').click();
@@ -83,15 +98,15 @@ for (const name of selected) {
 }
 
 const projectBytes = vbaFixture();
-const source = await macroWorkbook(projectBytes);
+const [source, arraySource] = await Promise.all([macroWorkbook(projectBytes), arrayWorkbook()]);
 const server = await preview({ preview: { port: 0, host: '127.0.0.1' } });
 try {
   const url = `http://127.0.0.1:${server.httpServer.address().port}/`;
   for (const name of selected) {
     const browser = await browsers[name].launch();
     try {
-      await testBrowser(browser, url, source, projectBytes);
-      console.log(`${name} ${browser.version()} passed formula calculation, autosave, XLSM import, embedded VBA and XLSM export.`);
+      await testBrowser(browser, url, source, arraySource, projectBytes);
+      console.log(`${name} ${browser.version()} passed formula calculation, spill references, autosave, XLSM import, embedded VBA and XLSM export.`);
     } finally {
       await browser.close();
     }

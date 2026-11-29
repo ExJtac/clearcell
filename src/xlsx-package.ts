@@ -59,13 +59,16 @@ export function scanXml(xml: string, visitor: (entry: XmlTag) => void, close?: (
   parser.write(xml).close();
 }
 
-export function patchTag(xml: string, entry: XmlTag, name: string, value: string): string {
+export function openingTagWithAttribute(entry: XmlTag, name: string, value: string): string {
   // Use the parsed attribute names and values, including namespace declarations.
   const attrs: Record<string, string> = Object.fromEntries(Object.values(entry.tag.attributes).map(attr => [attr.name, attr.value]));
   attrs[name] = value;
   const attributes = Object.entries(attrs).map(([key, content]) => ` ${key}="${xmlText(content)}"`).join('');
-  const openTag = `<${entry.tag.name}${attributes}${entry.tag.isSelfClosing ? '/' : ''}>`;
-  return xml.slice(0, entry.start) + openTag + xml.slice(entry.end);
+  return `<${entry.tag.name}${attributes}${entry.tag.isSelfClosing ? '/' : ''}>`;
+}
+
+export function patchTag(xml: string, entry: XmlTag, name: string, value: string): string {
+  return xml.slice(0, entry.start) + openingTagWithAttribute(entry, name, value) + xml.slice(entry.end);
 }
 
 export function relationshipPart(path: string): string {

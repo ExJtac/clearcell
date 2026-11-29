@@ -19,7 +19,8 @@ import { readExcelConditional, writeExcelConditional } from './xlsx-conditional'
 import { readExcelPivots } from './xlsx-pivot/read';
 import { prepareExcelPivots, writeExcelPivots } from './xlsx-pivot/write';
 import type { PivotSpec } from './pivot';
-import { readPart, sqrefRange, worksheetParts } from './xlsx-package';
+import { cellReference, readPart, sqrefRange, worksheetParts } from './xlsx-package';
+import { applyExcelArrayCaches, excelArrayMarker, extractExcelArrays, loadExcelArrays, readExcelArrayMetadata, writeExcelArrayMetadata, type ExcelArray } from './xlsx-arrays';
 import { extractExcelValidation, loadExcelValidation, prepareExcelValidation, writeExcelValidation } from './xlsx-validation';
 import { isPrintName, loadPageSetup, loadPrintNames, writePageSetup } from './xlsx-print';
 import { readExcelScenarios, writeExcelScenarios } from './xlsx-scenarios';
@@ -27,10 +28,11 @@ import { dataTablePlaceholder, extractDataTableFormulas, loadDataTables, writeDa
 import { tableBody, workbookDataTables } from './what-if/tables';
 import { extractDefinedNames, loadDefinedNames, writeWorkbookNamesAndPrintOptions } from './xlsx-names';
 import { blankWorkbook, cellText, documentFor, uid, type Document, type Result } from './model';
+import { decodeExcelFormula, encodeExcelFormula } from './formulas/excel-syntax';
 
 const borders = ['none', 'thin', 'hair', 'dotted', 'dashed', 'dashDot', 'dashDotDot', 'double', 'medium', 'mediumDashed', 'mediumDashDot', 'mediumDashDotDot', 'slantDashDot', 'thick'] as const;
 const importNotice = 'Excel compatibility is partial: cells, formulas, basic styles, merges, dimensions, hidden sheets, frozen panes, defined names, supported what-if data tables, scenarios, data validation rules, supported conditional formats, worksheet filters, structured tables, page setup, workbook and worksheet protection, hyperlinks, cell notes, embedded worksheet images, and supported charts are imported. Macro controls, unsupported query or connection data, external workbook links, and other metadata have compatibility limits. The original file is retained separately on this device.';
-export const exportNotice = 'XLSX exports include cells, formulas, basic styles, merges, dimensions, frozen panes, and defined names. Supported worksheet PivotTables and live what-if data tables export with their saved results. Scenarios, standard Excel validation rules, supported conditional formats, worksheet value and comparison filters, structured tables, page setup, workbook and worksheet protection, hyperlinks, cell notes, embedded PNG, JPEG, and GIF worksheet images, and supported charts are included. Power Query (M) definitions can be included as connections. Clearcell step queries, the data model, multi-select and checkbox rules, filter-by-color settings, other image types and groups, and other plugin data require the .clearcell format. Excel will recalculate formulas when opened.';
+export const exportNotice = 'XLSX exports include cells, formulas, basic styles, merges, dimensions, frozen panes, and defined names. Supported dynamic arrays, worksheet PivotTables, and live what-if data tables export with their saved results. Scenarios, standard Excel validation rules, supported conditional formats, worksheet value and comparison filters, structured tables, page setup, workbook and worksheet protection, hyperlinks, cell notes, embedded PNG, JPEG, and GIF worksheet images, and supported charts are included. Power Query (M) definitions can be exported with their connections and supported linked worksheet tables. Clearcell step queries, the data model, multi-select and checkbox rules, filter-by-color settings, other image types and groups, and other plugin data require the .clearcell format. Excel will recalculate formulas when opened.';
 
 function color(value: Partial<ExcelJS.Color> | undefined): string | undefined {
   return value?.argb ? `#${value.argb.slice(-6)}` : undefined;
@@ -97,6 +99,8 @@ export async function importXlsx(bytes: ArrayBuffer, name: string): Promise<Resu
   try {
     const excel = new ExcelJS.Workbook();
     const source = await extractDefinedNames(bytes);
+    const arrayMetadata = await readExcelArrayMetadata(source.zip).catch(() => new Set<number>());
+    const arrayFormulas = new Map<string, ExcelArray[]>();
     const dataTables = new Map<string, ExcelTable[]>();
     const scenarioParts: { name: string; xml: string }[] = [];
     const validation = new Map<string, ISheetDataValidationRule[]>();
@@ -106,6 +110,8 @@ export async function importXlsx(bytes: ArrayBuffer, name: string): Promise<Resu
     let patchedSheets = false;
     for (const { name, path } of await worksheetParts(source.zip)) {
       const original = await readPart(source.zip, path);
+      const arrays = extractExcelArrays(original, arrayMetadata);
+      if (arrays.length) arrayFormulas.set(name, arrays);
       if (/<(?:[\w.-]+:)?conditionalFormatting[\s/>]/.test(original)) conditionalParts.set(name, original);
       if (/<(?:[\w.-]+:)?autoFilter[\s/>]/.test(original)) filterParts.set(name, original);
       const { entries, xml } = extractDataTableFormulas(original);
@@ -151,7 +157,7 @@ export async function importXlsx(bytes: ArrayBuffer, name: string): Promise<Resu
           }
           const value = cell.value;
           if (cell.formula) {
-            data.f = '=' + cell.formula;
+            data.f = '=' + decodeExcelFormula(cell.formula);
             readScalar(data, cell.result, date1904);
           } else if (value && typeof value === 'object' && 'richText' in value) {
             readScalar(data, value.richText.map(run => run.text).join(''), date1904);
@@ -183,6 +189,7 @@ export async function importXlsx(bytes: ArrayBuffer, name: string): Promise<Resu
       const view = ws.views?.find(v => v.state === 'frozen');
       loadPageSetup(ws, sheet);
       if (view?.state === 'frozen') sheet.freeze = { startRow: view.ySplit || -1, startColumn: view.xSplit || -1, xSplit: view.xSplit ?? 0, ySplit: view.ySplit ?? 0 };
+      loadExcelArrays(sheet, arrayFormulas.get(ws.name) ?? []);
     });
     const chartTabs = await loadChartSheetTabs(source.zip, book);
     if (!book.sheetOrder.length) return { ok: false, error: 'This workbook has no worksheets or chart sheets.' };
@@ -240,13 +247,14 @@ function exportStyle(style: IStyleData, target: ExcelJS.Cell) {
 }
 
 export async function exportXlsx(workbook: IWorkbookData, vba?: VbaProject, pivots: PivotSpec[] = [], charts: ChartSpec[] = [], queries: PowerQuery[] = []): Promise<ArrayBuffer> {
-  const { book: pivotBook, plans } = prepareExcelPivots(workbook, pivots);
+  const { book: pivotBook, plans } = prepareExcelPivots(applyExcelArrayCaches(workbook), pivots);
   const book = prepareExcelValidation(pivotBook);
   const queryTools = queries.length ? await import('./xlsx-query-export') : undefined;
   const queryPlan = await queryTools?.prepareExcelQueries(book, queries);
   const excel = new ExcelJS.Workbook();
   const filters = workbookFilters(book);
   const anchors = new Map<string, Set<string>>();
+  const dynamicAnchors = new Map<string, Set<string>>();
   for (const { request } of workbookDataTables(book)) {
     const anchor = tableBody(request.range);
     const keys = anchors.get(request.sheetId) ?? new Set<string>();
@@ -262,9 +270,23 @@ export async function exportXlsx(workbook: IWorkbookData, vba?: VbaProject, pivo
       if (!data) continue;
       const target = ws.getCell(Number(r) + 1, Number(c) + 1);
       const value = data.p?.body?.dataStream ? cellText(data) : data.v ?? null;
-      const formula = anchors.get(id)?.has(`${r}:${c}`) ? dataTablePlaceholder : data.f?.replace(/^=/, '');
+      const dataTable = anchors.get(id)?.has(`${r}:${c}`);
+      const formula = dataTable ? dataTablePlaceholder : data.f && encodeExcelFormula(data.f.replace(/^=/, ''));
       const result = value !== null && data.t === CellValueType.BOOLEAN ? Boolean(value) : value;
-      target.value = formula ? { formula, result: result ?? undefined } : result;
+      if (formula) {
+        const array = dataTable ? undefined : excelArrayMarker(data);
+        const payload: ExcelJS.CellFormulaValue & { shareType?: 'array'; ref?: string } = { formula, result: result ?? undefined };
+        if (array && array.range.startRow === Number(r) && array.range.startColumn === Number(c)) {
+          payload.shareType = 'array';
+          payload.ref = sqrefRange(array.range);
+          if (array.dynamic) {
+            const cells = dynamicAnchors.get(ws.name) ?? new Set<string>();
+            cells.add(cellReference(Number(r), Number(c)));
+            dynamicAnchors.set(ws.name, cells);
+          }
+        }
+        target.value = payload;
+      } else target.value = result;
       const resolve = (s: IStyleData | string | null | undefined | void) => typeof s === 'string' ? book.styles[s] ?? {} : s ?? {};
       const style = { ...resolve(book.defaultStyle), ...resolve(source.defaultStyle), ...resolve(source.columnData?.[Number(c)]?.s), ...resolve(source.rowData?.[Number(r)]?.s), ...resolve(data.s) };
       exportStyle(style, target);
@@ -312,7 +334,8 @@ export async function exportXlsx(workbook: IWorkbookData, vba?: VbaProject, pivo
   const withProtection = await writeExcelProtection(withImages, book);
   const withLinks = await writeExcelLinks(withProtection, book);
   const bytes = await writeExcelNoteAuthors(withLinks, book);
-  const withMacros = vba ? await writeVbaProject(bytes, book, vba) : bytes;
+  const withArrayMetadata = await writeExcelArrayMetadata(bytes, dynamicAnchors);
+  const withMacros = vba ? await writeVbaProject(withArrayMetadata, book, vba) : withArrayMetadata;
   return queryTools && queryPlan ? queryTools.writeExcelQueries(withMacros, queryPlan) : withMacros;
 }
 

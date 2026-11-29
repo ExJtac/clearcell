@@ -2,6 +2,7 @@ import JSZip from 'jszip';
 import { SaxesParser } from 'saxes';
 import type { IWorkbookData } from '@univerjs/core';
 import { isReferenceStrings, type IDefinedNameMapItem } from '@univerjs/engine-formula';
+import { decodeExcelFormula, encodeExcelFormula } from './formulas/excel-syntax';
 import { SCOPE_WORKBOOK_VALUE_DEFINED_NAME } from '@univerjs/sheets';
 
 import { isPrintName, printNames, writePrintOptions } from './xlsx-print';
@@ -94,7 +95,7 @@ export function loadDefinedNames(book: IWorkbookData, entries: ExcelName[]): num
     const sheetIndex = entry.localSheetId;
     const localSheetId = sheetIndex === undefined ? SCOPE_WORKBOOK_VALUE_DEFINED_NAME
       : /^\d+$/.test(sheetIndex) ? book.sheetOrder[Number(sheetIndex)] : undefined;
-    const definition = entry.definition.replace(/^=/, '');
+    const definition = decodeExcelFormula(entry.definition.replace(/^=/, ''));
     const key = JSON.stringify([localSheetId, entry.name.toUpperCase()]);
     if (!entry.name || !definition.trim() || !localSheetId || seen.has(key)) {
       omitted++;
@@ -143,7 +144,7 @@ function serializedNames(book: IWorkbookData): string {
     const formula = typeof name.formulaOrRefStringWithPrefix === 'string' && name.formulaOrRefStringWithPrefix
       ? name.formulaOrRefStringWithPrefix : name.formulaOrRefString;
 
-    return `<definedName name="${xmlText(name.name)}"${scope}${hidden}${comment}>${xmlText(formula.replace(/^=/, ''))}</definedName>`;
+    return `<definedName name="${xmlText(name.name)}"${scope}${hidden}${comment}>${xmlText(encodeExcelFormula(formula.replace(/^=/, '')))}</definedName>`;
   }).join('');
 }
 

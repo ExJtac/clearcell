@@ -5,6 +5,7 @@ import { blankWorkbook, documentFor, uid, type Document, type Result } from './m
 import { loadDefinedNames, type ExcelName } from './xlsx-names';
 import { maxColumns, maxRows, parseRange } from './xlsx-package';
 import { isPrintName, loadPrintNames } from './xlsx-print';
+import { decodeExcelFormula } from './formulas/excel-syntax';
 
 const binaryMagic = [0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1];
 const supportedErrors = new Map([
@@ -19,7 +20,7 @@ function validMerge({ s, e }: Range): IRange | undefined {
 
 function readCell(source: CellObject): ICellData | undefined {
   const cell: ICellData = {};
-  if (typeof source.f === 'string' && source.f.trim()) cell.f = '=' + source.f.replace(/^=/, '');
+  if (typeof source.f === 'string' && source.f.trim()) cell.f = '=' + decodeExcelFormula(source.f.replace(/^=/, ''));
   if (source.t === 'e') {
     cell.v = supportedErrors.get(Number(source.v)) ?? source.w ?? '#VALUE!';
     cell.t = CellValueType.STRING;
