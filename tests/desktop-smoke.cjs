@@ -216,7 +216,7 @@ app.once('browser-window-created', (_event, window) => {
       await testPivotAxes(window);
       stage = 'encrypted Excel import, export, and session storage';
       await testEncryptedWorkbook(window);
-      console.log(`Desktop startup, IndexedDB, Goal Seek, live data tables, scenario summaries, Solver, validation, charts, embedded images, conditional formatting, structured tables, worksheet PDF rendering, workbook protection, legacy Excel import, cell notes, Power Query, PivotTable hierarchies, measures, label and value filters, and encrypted Excel workbooks passed on ${process.platform}.`);
+      console.log(`Desktop startup, IndexedDB, Goal Seek, live data tables, scenario summaries, Solver, validation, charts, embedded images, conditional formatting, structured tables, worksheet PDF rendering, workbook protection, legacy Excel import, cell notes, Power Query, PivotTable hierarchies, measures, label, date, and value filters, and encrypted Excel workbooks passed on ${process.platform}.`);
       clearTimeout(timeout);
       app.exit(0);
     } catch (error) {
@@ -787,14 +787,17 @@ async function testWebQuery(window) {
 async function testPivotAxes(window) {
   const view = window.webContents;
   const rows = [
-    ['Region', 'City', 'Department', 'Quarter', 'Amount'],
-    ['East', 'Metro', 'Retail', 'Q1', 10], ['East', 'River', 'Retail', 'Q2', 12], ['West', 'Coast', 'Trade', 'Q1', 14],
+    ['Region', 'City', 'Department', 'Quarter', 'Amount', 'Ordered'],
+    ['East', 'Metro', 'Retail', 'Q1', 10, 45351.75], ['East', 'River', 'Retail', 'Q2', 12, 45352], ['West', 'Coast', 'Trade', 'Q1', 14, 45351],
   ];
-  const cellData = Object.fromEntries(rows.map((row, r) => [r, Object.fromEntries(row.map((v, c) => [c, { v, t: typeof v === 'number' ? 2 : 1 }]))]));
+  const cellData = Object.fromEntries(rows.map((row, r) => [r, Object.fromEntries(row.map((v, c) => [c, {
+    v, t: typeof v === 'number' ? 2 : 1, ...(r && c === 5 ? { s: 'orderedDate' } : {}),
+  }]))]));
   const fixture = {
     format: 'clearcell', version: 1, updatedAt: new Date().toISOString(), warnings: [], charts: [],
     workbook: {
-      id: 'pivot-smoke', name: 'Pivot smoke', appVersion: '1.6.2', locale: 'enUS', styles: {}, sheetOrder: ['source'],
+      id: 'pivot-smoke', name: 'Pivot smoke', appVersion: '1.6.2', locale: 'enUS', sheetOrder: ['source'],
+      styles: { orderedDate: { n: { pattern: 'yyyy-mm-dd hh:mm:ss' } } },
       sheets: { source: { id: 'source', name: 'Source', rowCount: 1000, columnCount: 52, cellData } },
     },
   };
@@ -819,7 +822,7 @@ async function testPivotAxes(window) {
       field.focus();
       field.select();
     })()`, true);
-    await view.debugger.sendCommand('Input.insertText', { text: 'A1:E4' });
+    await view.debugger.sendCommand('Input.insertText', { text: 'A1:F4' });
     await view.debugger.sendCommand('Input.dispatchKeyEvent', { type: 'rawKeyDown', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 });
     await view.debugger.sendCommand('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 });
   } finally {
@@ -914,8 +917,24 @@ async function testPivotAxes(window) {
       const next = document.querySelector('#pivot-preview table');
       return next !== filtered && next;
     });
+    (await editFields('#pivot-add-row')).click();
+    const dateAxis = await wait(() => document.querySelector('[data-pivot-row="1"]'));
+    dateAxis.value = '5';
+    dateAxis.dispatchEvent(new Event('change'));
+    document.querySelector('#pivot-date-filters summary').click();
+    const dateRule = document.querySelector('[data-date-field="5"] select');
+    dateRule.value = 'dateEqual';
+    dateRule.dispatchEvent(new Event('change'));
+    const date = document.querySelector('[data-date-field="5"] [data-start]');
+    date.value = '2024-02-29';
+    date.dispatchEvent(new Event('input'));
+    document.querySelector('#pivot-save').click();
+    const dated = await wait(() => {
+      const next = document.querySelector('#pivot-preview table');
+      return next !== ranked && next;
+    });
     return { header, last, vertical: [...vertical.rows].map(text), subtotals: [...subtotals.rows].map(text),
-      filtered: [...filtered.rows].map(text), rule: saved.value, ranked: [...ranked.rows].map(text) };
+      filtered: [...filtered.rows].map(text), rule: saved.value, ranked: [...ranked.rows].map(text), dated: [...dated.rows].map(text) };
   })()`, true);
   const expected = ['Region', 'City', ...['Retail / Q1', 'Retail / Q2', 'Trade / Q1', 'Grand total'].flatMap(group =>
     [`${group} / Count nonempty of Amount`, `${group} / Total amount`])].join(',');
@@ -946,6 +965,10 @@ async function testPivotAxes(window) {
   if (values.ranked.some(row => row.includes('Metro')) || !values.ranked.some(row => row.includes('River'))
     || !values.ranked.at(-1).endsWith(',12')) {
     throw new Error(`Unexpected PivotTable value filter: ${JSON.stringify(values.ranked)}`);
+  }
+  if (!values.dated.some(row => row.includes('Metro,2024-02-29 18:00:00.000')) || values.dated.some(row => row.includes('River'))
+    || !values.dated.at(-1).endsWith(',10')) {
+    throw new Error(`Unexpected PivotTable date filter: ${JSON.stringify(values.dated)}`);
   }
 }
 

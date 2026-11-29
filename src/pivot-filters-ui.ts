@@ -1,5 +1,7 @@
+import { numfmt, type DateSystem } from '@univerjs/core';
 import type { Scalar } from './analytics';
 import { pivotItems, selectedPivotItems, type PivotReportFilter } from './pivot';
+import { isPivotDateOperator, isPivotDateRange, pivotCalendarFormat, pivotDateOperators, pivotTimestampFormat, validPivotDateCondition, type PivotDateFilter } from './pivot-dates';
 import { isPivotLabelOperator, isPivotLabelRange, pivotLabelOperators, type PivotLabelFilter } from './pivot-labels';
 import { isPivotRank, isPivotRankLimit, isPivotValueOperator, isPivotValueRange, pivotValueOperators, type PivotMeasureSort, type PivotValueFilter } from './pivot-values';
 
@@ -49,6 +51,87 @@ export function bindPivotLabelFilters({ host, labels, filters, axisFields, escap
     render,
     read() {
       const filters = [...new Set(axisFields())].flatMap(field => draft.get(field) ?? []);
+      return filters.length ? filters : undefined;
+    },
+  };
+}
+
+type DateOptions = Omit<LabelOptions, 'filters'> & {
+  filters: PivotDateFilter[];
+  dateSystem: DateSystem;
+};
+
+export function bindPivotDateFilters({ host, labels, filters, axisFields, escape, dateSystem }: DateOptions) {
+  const list = host.querySelector('div')!;
+  const rules = new Map(filters.map(rule => [rule.field, { ...rule }]));
+  const conditions = Object.entries(pivotDateOperators).map(([key, caption]) => `<option value="${key}">${caption}</option>`).join('');
+  const inputValue = (value: number | undefined, wholeDay: boolean) => !Number.isFinite(value) ? ''
+    : numfmt.format(wholeDay ? pivotCalendarFormat : pivotTimestampFormat, value, { dateSystem, throws: false }).replace(' ', 'T');
+  const serial = (input: HTMLInputElement) => numfmt.parseDate(input.value.replace('T', ' '), { dateSystem })?.v ?? NaN;
+  const render = () => {
+    const fields = [...new Set(axisFields())];
+    host.hidden = !fields.length;
+    list.innerHTML = fields.map(field => `<fieldset class="pivot-filter" data-date-field="${field}">
+      <legend>${escape(labels[field])}</legend>
+      <label>Condition<select><option value="">None</option>${conditions}</select></label>
+      <label class="checkbox-label" hidden><input data-whole-day type="checkbox"> Match whole days</label>
+      <label hidden>Date<input data-start step="0.001"></label>
+      <label hidden>End date<input data-end step="0.001"></label>
+      <label class="checkbox-label" hidden><input data-exclude-start type="checkbox"> Exclude the start</label>
+    </fieldset>`).join('');
+    list.querySelectorAll('fieldset').forEach((fieldset, index) => {
+      const field = fields[index];
+      const condition = fieldset.querySelector('select')!;
+      const wholeDay = fieldset.querySelector<HTMLInputElement>('[data-whole-day]')!;
+      const start = fieldset.querySelector<HTMLInputElement>('[data-start]')!;
+      const end = fieldset.querySelector<HTMLInputElement>('[data-end]')!;
+      const excludeStart = fieldset.querySelector<HTMLInputElement>('[data-exclude-start]')!;
+      const rule = rules.get(field);
+      wholeDay.checked = rule?.wholeDay ?? true;
+      excludeStart.checked = rule?.excludeStart ?? false;
+      condition.value = rule?.operator ?? '';
+      const display = () => {
+        const operator = condition.value;
+        const active = isPivotDateOperator(operator);
+        wholeDay.closest('label')!.hidden = start.closest('label')!.hidden = !active;
+        end.closest('label')!.hidden = !(active && isPivotDateRange(operator));
+        excludeStart.closest('label')!.hidden = operator !== 'dateBetween';
+      };
+      const writeInputs = (value: number | undefined, last: number | undefined) => {
+        start.type = end.type = wholeDay.checked ? 'date' : 'datetime-local';
+        start.value = inputValue(value, wholeDay.checked);
+        end.value = inputValue(last, wholeDay.checked);
+      };
+      const update = () => {
+        const operator = condition.value;
+        if (isPivotDateOperator(operator)) {
+          rules.set(field, { field, operator, value: serial(start), wholeDay: wholeDay.checked,
+            ...(isPivotDateRange(operator) ? { end: serial(end) } : {}),
+            ...(operator === 'dateBetween' && excludeStart.checked ? { excludeStart: true } : {}) });
+        } else rules.delete(field);
+        display();
+      };
+      wholeDay.addEventListener('change', () => {
+        writeInputs(serial(start), serial(end));
+        update();
+      });
+      condition.addEventListener('change', update);
+      excludeStart.addEventListener('change', update);
+      start.addEventListener('input', update);
+      end.addEventListener('input', update);
+      writeInputs(rule?.value, rule?.end);
+      display();
+    });
+  };
+  render();
+  return {
+    render,
+    read() {
+      const filters = [...new Set(axisFields())].flatMap(field => rules.get(field) ?? []);
+      for (const rule of filters) if (!validPivotDateCondition(rule)) {
+        host.open = true;
+        throw new Error(`Enter a valid date${isPivotDateRange(rule.operator) ? ' range' : ''} for ${labels[rule.field]}.`);
+      }
       return filters.length ? filters : undefined;
     },
   };

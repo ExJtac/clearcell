@@ -41,7 +41,8 @@ import { ClearcellSpillPlugin } from './formulas/spill';
 import { watchDataTables } from './what-if/live';
 import { isTransform, parseAutomation, runQuery, transforms, type PowerQuery, type QuerySpec, type Scalar, type StepQuery } from './analytics';
 import { queryNumberFormatKey, queryOutputMetadata, refreshQueryOutput, type QueryOutput } from './queries/load';
-import { bindPivotFilters, bindPivotLabelFilters, bindPivotValueFilters } from './pivot-filters-ui';
+import { bindPivotDateFilters, bindPivotFilters, bindPivotLabelFilters, bindPivotValueFilters } from './pivot-filters-ui';
+import { isPivotDateSerial } from './pivot-dates';
 import { aggregates, buildPivot, maxPivotMeasures, pivotMeasureNames, summarizePivot, type Aggregate, type PivotMeasure, type PivotSpec, type PivotSubtotal } from './pivot';
 import { isPivotValueDisplay, pivotValueDisplays } from './pivot-values';
 import { maxQueryFileBytes } from './queries/files';
@@ -760,11 +761,12 @@ function showPivots(activeId?: string) {
   const preview = $('#pivot-preview');
   try {
     const source = typedRangeValues(active.sheetId, active.range);
-    const { output: rows, numberFormat } = summarizePivot(source, active);
+    const dateSystem = workbook().getWorkbook().getDateSystem();
+    const { output: rows, numberFormat } = summarizePivot(source, active, dateSystem);
     const cell = (tag: 'th' | 'td', value: Scalar) => `<${tag}>${escape(value ?? '')}</${tag}>`;
     const display = (value: Scalar, row: number, column: number) => {
       const format = numberFormat(row, column);
-      return typeof value === 'number' && format ? numfmt.format(format, value, { throws: false }) : value;
+      return typeof value === 'number' && format ? numfmt.format(format, value, { dateSystem, throws: false }) : value;
     };
     preview.innerHTML = `
       ${active.reportFilters?.length ? `<p>Report filters: ${active.reportFilters.map(filter => escape(source[0][filter.field])).join(', ')}</p>` : ''}
@@ -776,7 +778,7 @@ function showPivots(activeId?: string) {
       <button id="pivot-copy" class="quiet full">Copy to new sheet</button>
     `;
     action('#pivot-copy', () => {
-      const { output, numberFormat } = summarizePivot(typedRangeValues(active.sheetId, active.range), active);
+      const { output, numberFormat } = summarizePivot(typedRangeValues(active.sheetId, active.range), active, dateSystem);
       addOutput('Pivot', output, { numberFormat });
       toast('Pivot results copied to a new worksheet.');
     });
@@ -803,6 +805,20 @@ function showPivots(activeId?: string) {
 
 function editPivot(pivot: PivotSpec) {
   const data = typedRangeValues(pivot.sheetId, pivot.range);
+  const dateSystem = workbook().getWorkbook().getDateSystem();
+  const dateFields = new Set(pivot.dateFilters?.map(rule => rule.field));
+  const numberFormats = sourceRange(pivot.sheetId, pivot.range).getNumberFormats();
+  const calendarFormats = new Map<string, boolean>();
+  for (let row = 1; row < data.length; row++) for (let column = 0; column < data[row].length; column++) {
+    if (dateFields.has(column) || !isPivotDateSerial(data[row][column])) continue;
+    const pattern = numberFormats[row]?.[column];
+    if (!pattern) continue;
+    if (!calendarFormats.has(pattern)) {
+      const parts = numfmt.getFormatDateInfo(pattern);
+      calendarFormats.set(pattern, !!(parts.year || parts.month || parts.day));
+    }
+    if (calendarFormats.get(pattern)) dateFields.add(column);
+  }
   const labels = data[0].map((name, index) => name === null || name === '' ? `Column ${index + 1}` : String(name));
   const fieldOptions = labels.map((name, index) => `<option value="${index}">${escape(name)}</option>`).join('');
   const aggregateOptions = Object.entries(aggregates).map(([key, title]) => `<option value="${key}">${title}</option>`).join('');
@@ -830,6 +846,10 @@ function editPivot(pivot: PivotSpec) {
     ${(pivot.hiddenRows?.length || pivot.hiddenRowItems?.length || pivot.hiddenColumns?.length || pivot.hiddenColumnItems?.length || pivot.hiddenSourceItems?.length) ? '<label class="checkbox-label"><input type="checkbox" id="pivot-clear-filters"> Clear imported item filters</label>' : ''}
     <details id="pivot-label-filters"${pivot.labelFilters?.length ? ' open' : ''}>
       <summary>Label filters</summary>
+      <div></div>
+    </details>
+    <details id="pivot-date-filters"${pivot.dateFilters?.length ? ' open' : ''}>
+      <summary>Date filters</summary>
       <div></div>
     </details>
     <details id="pivot-value-filters"${pivot.valueFilters?.length || pivot.measureSorts?.length ? ' open' : ''}>
@@ -894,6 +914,10 @@ function editPivot(pivot: PivotSpec) {
     host: $<HTMLDetailsElement>('#pivot-label-filters'), labels, filters: pivot.labelFilters ?? [], escape,
     axisFields,
   });
+  const dateFilters = bindPivotDateFilters({
+    host: $<HTMLDetailsElement>('#pivot-date-filters'), labels, filters: pivot.dateFilters ?? [], escape, dateSystem,
+    axisFields: () => axisFields().filter(field => dateFields.has(field)),
+  });
   const valueFilters = bindPivotValueFilters({
     host: $<HTMLDetailsElement>('#pivot-value-filters'), labels, filters: pivot.valueFilters ?? [], sorts: pivot.measureSorts ?? [], escape, axisFields,
     measureNames: () => pivotMeasureNames([primaryMeasure(), ...measures], data[0]),
@@ -903,6 +927,7 @@ function editPivot(pivot: PivotSpec) {
   const renderFilters = () => {
     reportFilters.render();
     labelFilters.render();
+    dateFilters.render();
     valueFilters.render();
   };
   const bindAxis = (axis: 'row' | 'column', fields: (number | undefined)[], primary: HTMLSelectElement, subtotals: PivotSubtotal[] = []) => {
@@ -1049,8 +1074,11 @@ function editPivot(pivot: PivotSpec) {
         columnTotals: $<HTMLInputElement>('#pivot-column-totals').checked,
         reportFilters: reportFilters.read(),
         labelFilters: labelFilters.read(),
+        dateFilters: dateFilters.read(),
         ...valueFilters.read(),
       };
+      const conflict = updated.dateFilters?.find(rule => updated.labelFilters?.some(label => label.field === rule.field));
+      if (conflict) throw new Error(`Choose either a label filter or a date filter for ${labels[conflict.field]}.`);
       const clearFilters = $<HTMLInputElement>('#pivot-clear-filters')?.checked;
       if (clearFilters || updated.rowField !== pivot.rowField) updated.hiddenRows = undefined;
       if (clearFilters || updated.columnField !== pivot.columnField) updated.hiddenColumns = undefined;

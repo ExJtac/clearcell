@@ -1,5 +1,6 @@
-import type { IRange } from '@univerjs/core';
+import { DateSystem, numfmt, type IRange } from '@univerjs/core';
 import type { Scalar } from './analytics';
+import { isPivotDateSerial, pivotCalendarFormat, pivotTimestampFormat, selectedPivotDate, validPivotDateCondition, type PivotDateFilter } from './pivot-dates';
 import { isPivotLabelOperator, isPivotLabelRange, selectedPivotLabel, type PivotLabelFilter } from './pivot-labels';
 import { isPivotRank, isPivotRankLimit, isPivotValueDisplay, isPivotValueOperand, isPivotValueOperator, isPivotValueRange, pivotPercentFormat, selectedPivotValue, selectionThreshold, type PivotMeasureSort, type PivotPercentFormat, type PivotValueDisplay, type PivotValueFilter } from './pivot-values';
 
@@ -44,6 +45,7 @@ export type PivotLayout = {
   axisItemOrder?: FieldItems[];
   reportFilters?: PivotReportFilter[];
   labelFilters?: PivotLabelFilter[];
+  dateFilters?: PivotDateFilter[];
   valueFilters?: PivotValueFilter[];
   measureSorts?: PivotMeasureSort[];
 };
@@ -158,6 +160,13 @@ export function isPivotLayout(value: Record<string, unknown>, width: number): bo
     if (!record(rule) || !occupied.has(rule.field) || labelFields.has(rule.field) || !isPivotLabelOperator(rule.operator)
       || typeof rule.text !== 'string' || (isPivotLabelRange(rule.operator) ? typeof rule.end !== 'string' : rule.end !== undefined)) return false;
     labelFields.add(rule.field);
+    return true;
+  }))) return false;
+  const dateFields = new Set<unknown>();
+  if (value.dateFilters !== undefined && (!Array.isArray(value.dateFilters) || !value.dateFilters.every(rule => {
+    if (!record(rule) || !occupied.has(rule.field) || dateFields.has(rule.field) || labelFields.has(rule.field)
+      || !validPivotDateCondition(rule)) return false;
+    dateFields.add(rule.field);
     return true;
   }))) return false;
   const pages = value.reportFilters;
@@ -374,7 +383,7 @@ function rowMeasureItems<T extends AxisGroup>(groups: T[], position: number | un
     members.map(group => ({ group, measure }))).flat());
 }
 
-export function summarizePivot(rows: readonly Scalar[][], layout: PivotLayout) {
+export function summarizePivot(rows: readonly Scalar[][], layout: PivotLayout, dateSystem = DateSystem.Date1900) {
   const header = rows[0];
   if (!header || !isPivotLayout(layout, header.length)) throw new Error('Choose valid pivot fields.');
   const measures = pivotMeasures(layout);
@@ -414,8 +423,11 @@ export function summarizePivot(rows: readonly Scalar[][], layout: PivotLayout) {
   const hidden = [...hiddenRows, ...hiddenColumns, ...hiddenPivotItems(null, undefined, layout.hiddenSourceItems)];
   const pages = (layout.reportFilters ?? []).map(filter => ({ field: filter.field, includes: selectedPivotItems(filter) }));
   const labels = (layout.labelFilters ?? []).map(filter => ({ field: filter.field, includes: selectedPivotLabel(filter) }));
+  const dates = (layout.dateFilters ?? []).map(filter => ({ field: filter.field, includes: selectedPivotDate(filter) }));
+  const dateFormats = new Map<number, string>(dates.map(({ field }) => [field, pivotCalendarFormat]));
   const visible = (row: Scalar[]) => !row.every(value => value === null || value === '')
     && !labels.some(rule => !rule.includes(row[rule.field]))
+    && !dates.some(rule => !rule.includes(row[rule.field]))
     && !pages.some(page => !page.includes(pivotCategory(row[page.field])))
     && !hidden.some(([field, items]) => items.has(pivotCategory(row[field])));
   const checkSize = (rows: number, columns: number) => {
@@ -435,6 +447,10 @@ export function summarizePivot(rows: readonly Scalar[][], layout: PivotLayout) {
   for (let index = valueFilters.length ? 0 : 1; index < input.length; index++) {
     const row = input[index];
     if (!valueFilters.length && !visible(row)) continue;
+    for (const { field } of dates) {
+      const value = row[field];
+      if (isPivotDateSerial(value) && !Number.isInteger(value)) dateFormats.set(field, pivotTimestampFormat);
+    }
     const rowPath = rowFields.map(field => pivotCategory(row[field]));
     const columnPath = columnFields.map(field => pivotCategory(row[field]));
     const rowKey = JSON.stringify(rowPath);
@@ -511,9 +527,13 @@ export function summarizePivot(rows: readonly Scalar[][], layout: PivotLayout) {
   if (!columnFields.length && !orderedColumns.length) orderedColumns.push(['[]', axisGroup([], columnOrder, [])]);
   const columnItems = orderedColumns.map(([, column]) => ({ path: column.values, subtotal: column.subtotal }));
   const measureNames = pivotMeasureNames(measures, header);
+  const axisCaption = (field: number, value: Scalar) => {
+    const format = dateFormats.get(field);
+    return typeof value === 'number' && format ? numfmt.format(format, value, { dateSystem, throws: false }) : label(value);
+  };
   const heading = (path: Scalar[], subtotal?: PivotSubtotal['position']): Scalar[] => {
     if (!path.length && valuesOnRows) return ['Result'];
-    const labels = path.map(label);
+    const labels = path.map((value, level) => axisCaption(columnFields[level], value));
     if (subtotal) labels[labels.length - 1] = `${labels.at(-1)} Total`;
     if (valueColumns > 1 || !path.length) return measureNames.map(name => path.length ? [...labels, name].join(' / ') : name);
     return [labels.length === 1 ? labels[0] : labels.join(' / ')];
@@ -527,7 +547,10 @@ export function summarizePivot(rows: readonly Scalar[][], layout: PivotLayout) {
   const rowItems = rowMeasureItems(ordered, rowMeasurePosition, measures.length);
   for (const { group, measure } of rowItems) {
     const labels: Scalar[] = group.values.map(label);
-    if (group.subtotal) labels[labels.length - 1] = `${labels.at(-1)} Total`;
+    if (group.subtotal) {
+      const level = labels.length - 1;
+      labels[level] = `${axisCaption(rowFields[level], group.values[level])} Total`;
+    }
     labels.push(...Array<null>(rowFields.length - labels.length).fill(null));
     const headings = labelOnlyMeasure ? [measureNames[0]] : insertAxisItem(labels, rowMeasurePosition, measureNames[measure ?? 0]);
     output.push([...headings, ...orderedColumns.flatMap(([key, column]) => renderValues(group.cells.get(key), measure, group.totals, column.totals)),
@@ -551,11 +574,16 @@ export function summarizePivot(rows: readonly Scalar[][], layout: PivotLayout) {
     return measures[measure];
   };
   const numberFormat = (row: number, column: number) => {
+    if (row > 0 && column < rowHeadings.length && typeof output[row]?.[column] === 'number') {
+      const level = column - Number(rowMeasurePosition !== undefined && column > rowMeasurePosition);
+      return dateFormats.get(rowFields[level]);
+    }
     const measure = measureAt(row, column);
     return measure?.percentFormat ?? (measure?.display ? pivotPercentFormat : undefined);
   };
   return {
     output, rowHeadings, rowItems: rowItems.map(({ group, measure }) => ({ path: group.values, measure, subtotal: group.subtotal })),
     columnItems, measures, measureNames, rowMeasurePosition, labelOnlyMeasure, headerRows, rowTotals: showRowTotal, columnTotals, numberFormat, measureAt,
+    axisCaption, dateFormats,
   };
 }

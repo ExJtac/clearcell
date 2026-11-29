@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import ExcelJS from 'exceljs';
 import JSZip from 'jszip';
+import { DateSystem } from '@univerjs/core';
 import { chromium, firefox, webkit } from 'playwright';
 import { preview } from 'vite';
 import { vbaFixture } from './fixtures/vba-project.ts';
@@ -62,17 +63,20 @@ async function waitForCell(page, row, column, value, name, anySheet = false, for
 }
 
 async function testPivotFilter(page) {
-  const rows = [['Area', 'Amount'], ['East', 10], ['West', 14], ['Northeast', 12]];
-  const cellData = Object.fromEntries(rows.map((row, r) => [r, Object.fromEntries(row.map((v, c) => [c, { v, t: typeof v === 'number' ? 2 : 1 }]))]));
+  const rows = [['Area', 'Amount', 'Ordered'], ['East', 10, 43889], ['West', 14, 43890], ['Northeast', 12, 43889.75]];
+  const cellData = Object.fromEntries(rows.map((row, r) => [r, Object.fromEntries(row.map((v, c) => [c, {
+    v, t: typeof v === 'number' ? 2 : 1, ...(r && c === 2 ? { s: 'orderedDate' } : {}),
+  }]))]));
   const source = {
     format: 'clearcell', version: 1, updatedAt: new Date().toISOString(), warnings: [], charts: [],
     workbook: {
-      id: 'pivot-browser', name: 'Pivot labels', appVersion: '1.6.2', locale: 'enUS', styles: {}, sheetOrder: ['sales'],
+      id: 'pivot-browser', name: 'Pivot labels', appVersion: '1.6.2', locale: 'enUS', dateSystem: DateSystem.Date1904,
+      styles: { orderedDate: { n: { pattern: 'yyyy-mm-dd hh:mm:ss' } } }, sheetOrder: ['sales'],
       sheets: { sales: { id: 'sales', name: 'Sales', rowCount: 1000, columnCount: 52, cellData } },
     },
     pivots: [{
       id: 'sales-pivot', title: 'Sales by area', sheetId: 'sales',
-      range: { startRow: 0, endRow: 3, startColumn: 0, endColumn: 1 },
+      range: { startRow: 0, endRow: 3, startColumn: 0, endColumn: 2 },
       rowField: 0, columnField: null, valueField: 1, aggregate: 'sum', totals: true,
     }],
   };
@@ -102,6 +106,30 @@ async function testPivotFilter(page) {
   await page.locator('#pivot-display').selectOption('percentOfTotal');
   await page.locator('#pivot-save').click();
   await preview.getByRole('row', { name: 'Grand total 100.00%' }).waitFor();
+
+  await page.locator('#pivot-edit').click();
+  await page.locator('#pivot-rows').selectOption('2');
+  await page.locator('#pivot-display').selectOption('');
+  await page.locator('#pivot-date-filters summary').click();
+  const dates = page.locator('[data-date-field="2"]');
+  await dates.locator('select').selectOption('dateBetween');
+  await dates.locator('[data-start]').fill('2024-02-29');
+  await page.locator('#pivot-save').click();
+  await page.getByText('Enter a valid date range for Ordered.', { exact: true }).waitFor();
+  await dates.locator('[data-end]').fill('2024-02-29');
+  await page.locator('#pivot-save').click();
+  await preview.getByRole('row', { name: 'Grand total 22' }).waitFor();
+  await preview.getByRole('cell', { name: '2024-02-29 18:00:00.000' }).waitFor();
+
+  await page.locator('#pivot-edit').click();
+  assert.equal(await dates.locator('[data-start]').inputValue(), '2024-02-29');
+  await dates.locator('select').selectOption('dateEqual');
+  await dates.locator('[data-whole-day]').uncheck();
+  await dates.locator('[data-start]').fill('2024-02-29T18:00');
+  await page.locator('#pivot-save').click();
+  await preview.getByRole('row', { name: 'Grand total 12' }).waitFor();
+  await page.locator('#pivot-copy').click();
+  await waitForCell(page, 1, 0, 43889.75, 'Pivot labels', true, 'yyyy-mm-dd hh:mm:ss.000');
 }
 
 async function openSpreadsheet(browser, url) {

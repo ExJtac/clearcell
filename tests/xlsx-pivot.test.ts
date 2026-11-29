@@ -1,9 +1,11 @@
+import { DateSystem } from '@univerjs/core';
 import ExcelJS from 'exceljs';
 import JSZip from 'jszip';
 import { expect, it } from 'vitest';
 import { exportXlsx, importXlsx } from '../src/exchange';
 import { blankWorkbook, parseDocument } from '../src/model';
 import { buildPivot, summarizePivot, type PivotSpec } from '../src/pivot';
+import { selectedPivotDate, type PivotDateOperator } from '../src/pivot-dates';
 import { selectedPivotLabel, type PivotLabelOperator } from '../src/pivot-labels';
 
 function fixture() {
@@ -97,6 +99,95 @@ it('applies case-insensitive label conditions, ranges, and Excel wildcard escape
   for (const [operator, text, caption, matches, end] of tests) {
     expect(selectedPivotLabel({ field: 0, operator, text, end })(caption), operator).toBe(matches);
   }
+});
+
+it('applies every absolute date condition to whole days or exact timestamps', () => {
+  const values = [45350.5, 45351, 45351.5, 45352, 45352.5, 45353, null, '2024-02-29', false];
+  const cases: [PivotDateOperator, number[], number[], number?][] = [
+    ['dateEqual', [1, 2], [1]],
+    ['dateNotEqual', [0, 3, 4, 5], [0, 2, 3, 4, 5]],
+    ['dateOlderThan', [0], [0]],
+    ['dateOlderThanOrEqual', [0, 1, 2], [0, 1]],
+    ['dateNewerThan', [3, 4, 5], [2, 3, 4, 5]],
+    ['dateNewerThanOrEqual', [1, 2, 3, 4, 5], [1, 2, 3, 4, 5]],
+    ['dateBetween', [1, 2, 3, 4], [1, 2, 3], 45352],
+    ['dateNotBetween', [0, 5], [0, 4, 5], 45352],
+  ];
+  for (const [operator, byDay, byTime, end] of cases) for (const wholeDay of [true, false]) {
+    const matches = selectedPivotDate({ field: 0, operator, value: 45351, end, wholeDay });
+    expect(values.map((value, index) => matches(value) ? index : -1).filter(index => index >= 0), operator)
+      .toEqual(wholeDay ? byDay : byTime);
+  }
+  const oneSecond = 45351 + 1 / 86400;
+  const match = selectedPivotDate({ field: 0, operator: 'dateEqual', value: oneSecond, wholeDay: false });
+  expect(match(oneSecond + 1e-10)).toBe(true);
+  expect(match(oneSecond + 1 / 86_400_000)).toBe(false);
+});
+
+it.each([DateSystem.Date1900, DateSystem.Date1904])('filters both axes before ranking and exchanges native PivotTable date criteria (%s)', async dateSystem => {
+  const book = blankWorkbook('Dated workbook');
+  book.dateSystem = dateSystem;
+  const [sheetId] = book.sheetOrder;
+  const february = dateSystem === DateSystem.Date1904 ? 43889 : 45351;
+  const march = february + 1;
+  const source = [
+    ['Ordered', 'Shipped', 'Amount'],
+    [february - 1, march + 0.5, 100],
+    [february, march + 0.5, 10],
+    [march + 0.75, march + 0.5, 20],
+    [march + 0.75, march + 0.75, 500],
+    [march + 1, march + 0.5, 1_000],
+    [null, march + 0.5, 2_000],
+  ];
+  const sheet = book.sheets[sheetId];
+  for (const [r, cells] of source.entries()) for (const [c, v] of cells.entries()) if (v !== null) {
+    (sheet.cellData![r] ??= {})[c] = { v, ...(r && c < 2 ? { s: { n: { pattern: 'yyyy-mm-dd hh:mm:ss' } } } : {}) };
+  }
+  const dateFilters: PivotSpec['dateFilters'] = [
+    { field: 0, operator: 'dateBetween', value: february, end: march, wholeDay: true },
+    { field: 1, operator: 'dateEqual', value: march + 0.5, wholeDay: false },
+  ];
+  const pivot: PivotSpec = {
+    id: 'dated', title: 'Filtered dates', sheetId, rowField: 0, columnField: 1, valueField: 2, aggregate: 'sum', totals: true,
+    range: { startRow: 0, endRow: source.length - 1, startColumn: 0, endColumn: 2 }, dateFilters,
+    valueFilters: [{ field: 0, operator: 'count', measure: 0, value: 1 }],
+  };
+  const { output, numberFormat } = summarizePivot(source, pivot, dateSystem);
+  expect(output).toEqual([['Ordered', '2024-03-01 12:00:00.000', 'Grand total'], [march + 0.75, 20, 20], ['Grand total', 20, 20]]);
+  expect(numberFormat(1, 0)).toBe('yyyy-mm-dd hh:mm:ss.000');
+  const bytes = await exportXlsx(book, undefined, [pivot]);
+  const zip = await JSZip.loadAsync(bytes);
+  const part = 'xl/pivotTables/pivotTable1.xml';
+  const definition = await zip.file(part)!.async('string');
+  expect(definition).toContain('multipleFieldFilters="1"');
+  expect(definition).toContain(`<customFilter operator="greaterThanOrEqual" val="${february}"/><customFilter operator="lessThanOrEqual" val="${march}"/>`);
+  expect(definition).toContain('useWholeDay="1"');
+  expect(definition).toContain(`<customFilter operator="equal" val="${march + 0.5}"/>`);
+  const cache = await zip.file('xl/pivotCache/pivotCacheDefinition1.xml')!.async('string');
+  expect(cache).toContain('containsDate="1" containsNonDate="0" minDate="2024-02-28T00:00:00" maxDate="2024-03-02T00:00:00"');
+  expect(cache).toContain('<d v="2024-03-01T18:00:00"/>');
+  expect(cache).toContain('<d v="2024-03-01T12:00:00"/>');
+  const excel = new ExcelJS.Workbook();
+  await excel.xlsx.load(bytes);
+  expect(excel.getWorksheet(pivot.title)?.getCell('B3').value).toBe(20);
+  const imported = await importXlsx(bytes, 'dates.xlsx');
+  if (!imported.ok) throw new Error(imported.error);
+  expect(imported.value.workbook.dateSystem).toBe(dateSystem);
+  expect(imported.value.pivots?.[0]).toMatchObject({ dateFilters, valueFilters: pivot.valueFilters });
+  expect(parseDocument(JSON.stringify(imported.value))).toMatchObject({ ok: true, value: { pivots: [{ dateFilters }] } });
+
+  // The other producer may store an exclusive lower comparison in dateBetween.
+  zip.file(part, definition.replace('operator="greaterThanOrEqual"', 'operator="greaterThan"'));
+  const exclusive = await importXlsx(await zip.generateAsync({ type: 'arraybuffer' }), 'exclusive.xlsx');
+  if (!exclusive.ok) throw new Error(exclusive.error);
+  expect(exclusive.value.pivots?.[0]?.dateFilters?.[0]).toMatchObject({ excludeStart: true });
+  const exclusiveLayout = { ...exclusive.value.pivots![0], valueFilters: undefined };
+  expect(buildPivot(source, exclusiveLayout).at(-1)?.at(-1)).toBe(20);
+  zip.file(part, definition.replace('useWholeDay="1"', 'useWholeDay="maybe"'));
+  const malformed = await importXlsx(await zip.generateAsync({ type: 'arraybuffer' }), 'malformed-date-filter.xlsx');
+  if (!malformed.ok) throw new Error(malformed.error);
+  expect(malformed.value.pivots).toBeUndefined();
+  expect(malformed.value.warnings).toContain('1 PivotTable(s) use an unsupported layout or source. Their saved results remain in the worksheet cells.');
 });
 
 it('round-trips editable Excel label filters on both axes together with item filters', async () => {

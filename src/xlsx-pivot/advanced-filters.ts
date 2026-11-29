@@ -1,10 +1,12 @@
+import { isPivotDateOperator, type PivotDateFilter } from '../pivot-dates';
 import type { PivotLabelFilter } from '../pivot-labels';
 import { isPivotRank, isPivotRankLimit, isPivotValueOperator, isPivotValueRange, type PivotValueFilter } from '../pivot-values';
 import { children, elements, sub, type XmlElement } from '../xlsx-elements';
 import { parseRange } from '../xlsx-package';
 import { readPivotLabelFilter, writePivotLabelFilter } from './label-filters';
+import { readPivotDateFilter, writePivotDateFilter } from './date-filters';
 
-type AdvancedFilters = { labelFilters?: PivotLabelFilter[]; valueFilters?: PivotValueFilter[] };
+type AdvancedFilters = { labelFilters?: PivotLabelFilter[]; dateFilters?: PivotDateFilter[]; valueFilters?: PivotValueFilter[] };
 const unsigned = (value: string | undefined) => value !== undefined && /^\d+$/.test(value) && Number(value) <= 0xffffffff;
 const sections = new Set(['filters']);
 const enabled = (value: string | undefined) => value === '1' || value === 'true';
@@ -49,7 +51,7 @@ export function readPivotFilters(xml: string): AdvancedFilters | undefined {
   if (groups?.length !== 1) return undefined;
   const [filters] = groups;
   const ids = new Set<number>();
-  const labels: PivotLabelFilter[] = [], values: PivotValueFilter[] = [];
+  const labels: PivotLabelFilter[] = [], dates: PivotDateFilter[] = [], values: PivotValueFilter[] = [];
   const entries = children(filters, 'filter');
   if (entries.length !== filters.children.length || filters.attributes.count !== undefined
     && (!unsigned(filters.attributes.count) || Number(filters.attributes.count) !== entries.length)) return undefined;
@@ -63,6 +65,11 @@ export function readPivotFilters(xml: string): AdvancedFilters | undefined {
     const field = Number(fld);
     const label = readPivotLabelFilter(filter, column, field);
     if (label) labels.push(label);
+    else if (isPivotDateOperator(filter.attributes.type)) {
+      const date = readPivotDateFilter(filter, column, field);
+      if (!date) return undefined;
+      dates.push(date);
+    }
     else {
       const value = readValueFilter(filter, column, field);
       if (!value) return undefined;
@@ -70,7 +77,7 @@ export function readPivotFilters(xml: string): AdvancedFilters | undefined {
     }
     ids.add(Number(id));
   }
-  return { labelFilters: labels.length ? labels : undefined, valueFilters: values.length ? values : undefined };
+  return { labelFilters: labels.length ? labels : undefined, dateFilters: dates.length ? dates : undefined, valueFilters: values.length ? values : undefined };
 }
 
 function writeValueFilter(rule: PivotValueFilter, id: number, order: number) {
@@ -87,10 +94,12 @@ function writeValueFilter(rule: PivotValueFilter, id: number, order: number) {
     + `<autoFilter ref="A1"><filterColumn colId="0">${criteria}</filterColumn></autoFilter></filter>`;
 }
 
-export function writePivotFilters({ labelFilters = [], valueFilters = [] }: AdvancedFilters) {
-  const count = labelFilters.length + valueFilters.length;
+export function writePivotFilters({ labelFilters = [], dateFilters = [], valueFilters = [] }: AdvancedFilters) {
+  const comparisons = labelFilters.length + dateFilters.length;
+  const count = comparisons + valueFilters.length;
   if (!count) return '';
   return `<filters count="${count}">${labelFilters.map((rule, index) => writePivotLabelFilter(rule, index + 1)).join('')}`
-    + valueFilters.map((rule, index) => writeValueFilter(rule, labelFilters.length + index + 1, valueFilters.length === 1 ? -1 : index)).join('')
+    + dateFilters.map((rule, index) => writePivotDateFilter(rule, labelFilters.length + index + 1)).join('')
+    + valueFilters.map((rule, index) => writeValueFilter(rule, comparisons + index + 1, valueFilters.length === 1 ? -1 : index)).join('')
     + '</filters>';
 }

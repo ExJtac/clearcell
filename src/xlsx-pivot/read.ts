@@ -1,5 +1,6 @@
 import type { WorkbookTable } from '../workbook-tables';
 import { DateSystem, type IRange, type IWorkbookData } from '@univerjs/core';
+import type { PivotDateFilter } from '../pivot-dates';
 import type JSZip from 'jszip';
 import type { Scalar } from '../analytics';
 import type { PivotLabelFilter } from '../pivot-labels';
@@ -23,6 +24,7 @@ type LayoutPart = {
   rowItems: AxisItems; colItems: AxisItems;
   fields: PivotField[]; pages: PageField[]; pageRows: number; pageColumns: number; supported: boolean;
   labelFilters?: PivotLabelFilter[];
+  dateFilters?: PivotDateFilter[];
   valueFilters?: PivotValueFilter[];
   measureSorts: PivotMeasureSort[];
 };
@@ -135,6 +137,7 @@ function pivotLayout(xml: string): LayoutPart {
   if (hasFilters) {
     const filters = readPivotFilters(xml);
     result.labelFilters = filters?.labelFilters;
+    result.dateFilters = filters?.dateFilters;
     result.valueFilters = filters?.valueFilters;
     if (!filters || result.labelFilters?.some(rule => result.fields[rule.field]?.items.some(item => item.customCaption))) {
       result.supported = false;
@@ -175,7 +178,7 @@ function sharedValue(entry: XmlTag, epoch: number): Scalar {
     }
     case 'd': {
       const serial = Date.parse(/(?:Z|[+-]\d\d:\d\d)$/i.test(value) ? value : value + 'Z') / 86_400_000 + epoch;
-      if (Number.isFinite(serial)) return serial;
+      if (Number.isFinite(serial)) return epoch === 25569 && serial < 61 ? serial - 1 : serial;
       break;
     }
   }
@@ -320,6 +323,7 @@ export async function readExcelPivots(zip: JSZip, book: IWorkbookData, tables: W
         rowSubtotals: axisSubtotals(layout, layout.rows, layout.rowItems),
         columnSubtotals: axisSubtotals(layout, layout.columns, layout.colItems),
         labelFilters: layout.labelFilters,
+        dateFilters: layout.dateFilters,
         valueFilters: layout.valueFilters,
         measureSorts: measureSorts.length ? measureSorts : undefined,
         totals: columnTotals && rowTotals, rowTotals, columnTotals,
