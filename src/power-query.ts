@@ -45,6 +45,26 @@ function list(value: Value): Value[] {
   return value;
 }
 
+function record(value: Value): MRecord {
+  if (!(value instanceof Map)) throw new Error('Expected a record.');
+  return value;
+}
+
+function parsedJson(value: unknown, tick: (count?: number) => void): Value {
+  tick();
+  if (value === null || typeof value === 'string' || typeof value === 'boolean') return value;
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value)) throw new Error('The JSON contains a number outside the supported range.');
+    return value;
+  }
+  if (Array.isArray(value)) return value.map(item => parsedJson(item, tick));
+  return new Map(Object.entries(value as Record<string, unknown>).map(([name, item]) => [name, () => parsedJson(item, tick)]));
+}
+
+function tableType(value: Value | undefined): MTableType | undefined {
+  return value && typeof value === 'object' && 'kind' in value && value.kind === 'tableType' ? value : undefined;
+}
+
 function text(value: Value): string {
   if (typeof value !== 'string') throw new Error('Expected text.');
   return value;
@@ -78,6 +98,30 @@ function makeTable(columns: string[], rows: Value[][]): MTable {
   checkTableSize(columns.length, rows.length);
   if (rows.some(row => row.length !== columns.length)) throw new Error('Table rows must match the column count.');
   return { kind: 'table', columns, rows };
+}
+
+function tableFromRows(
+  data: Value[][], declared: Value | undefined, fallback: Value, extra: Value,
+  tick: (count?: number) => void,
+): MTable {
+  const schema = tableType(declared)?.columns;
+  const names = schema?.map(column => column.name) ?? (Array.isArray(declared) ? declared.map(text) : undefined);
+  const width = names?.length ?? (typeof declared === 'number' ? declared : data.reduce((size, row) => Math.max(size, row.length), 0));
+  if (declared != null && !names && typeof declared !== 'number' || !Number.isSafeInteger(width) || width < 0) {
+    throw new Error('Expected a column count, list of names, or table type.');
+  }
+  const behavior = number(extra);
+  if (![0, 1, 2].includes(behavior)) throw new Error('Choose an ExtraValues setting.');
+  checkTableSize(width, data.length);
+  tick(Math.max(1, width) * data.length);
+  const columns = names ?? Array.from({ length: width }, (_, index) => `Column${index + 1}`);
+  return makeTable(columns, data.map(row => {
+    if (behavior === 1 && row.length > width) throw new Error(`A source row contains more than ${width} columns.`);
+    return columns.map((_, index) => {
+      const value = behavior === 0 && index === width - 1 && row.length > width ? row.slice(index) : index < row.length ? row[index] : fallback;
+      return schema ? convert(value, schema[index].type) : value;
+    });
+  }));
 }
 
 function fromGrid(rows: Scalar[][], header: boolean): MTable {
@@ -439,6 +483,7 @@ function evaluateParsedQuery(
   const csvStyles = {
     'CsvStyle.QuoteAfterDelimiter': 0, 'CsvStyle.QuoteAlways': 1, 'QuoteStyle.Csv': 0, 'QuoteStyle.None': 1,
     'ExtraValues.List': 0, 'ExtraValues.Error': 1, 'ExtraValues.Ignore': 2,
+    'MissingField.Error': 0, 'MissingField.Ignore': 1, 'MissingField.UseNull': 2,
   };
   for (const [name, value] of Object.entries({ ...queryTextEncodings, ...csvStyles })) env.set(name, () => value);
 
@@ -453,7 +498,14 @@ function evaluateParsedQuery(
       return fn(args);
     });
   };
-  bind('#table', 2, ([headers, data]) => makeTable(list(headers).map(text), list(data).map(list)));
+  bind('#table', 2, ([headers, data]) => {
+    const schema = tableType(headers)?.columns;
+    const rows = list(data).map(list);
+    const columns = schema?.map(column => column.name) ?? list(headers).map(text);
+    const result = makeTable(columns, rows);
+    if (schema) result.rows = rows.map(row => row.map((value, index) => convert(value, schema[index].type)));
+    return result;
+  });
   bind('File.Contents', [1, 2], ([path, options]) => {
     const name = text(path);
     if (options != null && !(options instanceof Map)) throw new Error('File.Contents options must be a record.');
@@ -504,7 +556,7 @@ function evaluateParsedQuery(
     if (csvStyle !== 0 || ![0, 1].includes(quoteStyle) || ![0, 1, 2].includes(extra)) {
       throw new Error('Csv.Document has an unsupported quote style or extra-values setting.');
     }
-    const schema = columns && typeof columns === 'object' && 'kind' in columns && columns.kind === 'tableType' ? columns.columns : undefined;
+    const schema = tableType(columns)?.columns;
     let declared: number | string[] | undefined;
     if (schema) declared = schema.map(column => column.name);
     else if (Array.isArray(columns)) declared = columns.map(text);
@@ -517,6 +569,13 @@ function evaluateParsedQuery(
     tick(Math.max(1, csv.names.length) * csv.data.length);
     const values = schema ? csv.data.map(row => row.map((value, index) => convert(value, schema[index].type))) : csv.data;
     return makeTable(csv.names, values);
+  });
+  bind('Json.Document', [1, 2], ([input, encoding]) => {
+    const content = typeof input === 'string' ? input : decodeQueryBinary(bytes(input), encoding == null ? 65001 : number(encoding));
+    let value: unknown;
+    try { value = JSON.parse(content.replace(/^\ufeff/, '')) as unknown; }
+    catch { throw new Error('Json.Document expected valid JSON.'); }
+    return parsedJson(value, tick);
   });
   bind('Excel.CurrentWorkbook', 0, () => {
     const sources = Array.from(workbookSources, ([name, source]) => {
@@ -742,9 +801,104 @@ function evaluateParsedQuery(
     }
     return makeTable(expanded, rows);
   });
+  bind('Table.FromRecords', [1, 3], ([input, columns, missing]) => {
+    const rows = list(input).map(record);
+    const schema = tableType(columns)?.columns;
+    const inferred = new Set<string>();
+    if (columns == null) for (const row of rows) {
+      tick(row.size);
+      for (const field of row.keys()) inferred.add(field);
+      checkTableSize(inferred.size, rows.length);
+    }
+    const names = schema?.map(column => column.name) ?? (columns == null ? [...inferred] : columnNames(columns));
+    const behavior = missing ?? 0;
+    if (behavior !== 0 && behavior !== 2) throw new Error('Table.FromRecords supports MissingField.Error and MissingField.UseNull.');
+    checkTableSize(names.length, rows.length);
+    tick(Math.max(1, names.length) * rows.length);
+    return makeTable(names, rows.map(row => names.map((name, index) => {
+      const get = row.get(name);
+      if (!get && behavior === 0) throw new Error(`Field "${name}" was not found in a source record.`);
+      const value = get?.() ?? null;
+      return schema ? convert(value, schema[index].type) : value;
+    })));
+  });
+  bind('Table.FromRows', [1, 2], ([input, columns]) => tableFromRows(list(input).map(list), columns, null, 1, tick));
+  bind('Splitter.SplitByNothing', 0, () => ([value]) => [value]);
+  bind('Table.FromList', [1, 5], ([input, splitter, columns, fallback, extra]) => {
+    const split = splitter == null ? ([value]: Value[]) => text(value).split(',') : callable(splitter);
+    const values = list(input);
+    tick(values.length);
+    return tableFromRows(values.map(value => list(split([value]))), columns, fallback ?? null, extra ?? 1, tick);
+  });
+  bind('Table.ExpandRecordColumn', [3, 4], ([input, nestedColumn, selected, renamed]) => {
+    const source = table(input);
+    const index = indexOf(source, text(nestedColumn));
+    const names = columnNames(selected);
+    const aliases = renamed == null ? names : columnNames(renamed);
+    if (aliases.length !== names.length) throw new Error('Every expanded field needs one output column name.');
+    const columns = [...source.columns.slice(0, index), ...aliases, ...source.columns.slice(index + 1)];
+    checkTableSize(columns.length, source.rows.length);
+    tick(Math.max(1, columns.length) * source.rows.length);
+    return makeTable(columns, source.rows.map(row => {
+      const value = row[index];
+      const object = value === null ? undefined : record(value);
+      return [...row.slice(0, index), ...names.map(name => object?.get(name)?.() ?? null), ...row.slice(index + 1)];
+    }));
+  });
+  bind('Table.ExpandListColumn', 2, ([input, column]) => {
+    const source = table(input);
+    const index = indexOf(source, text(column));
+    const rows: Value[][] = [];
+    for (const row of source.rows) {
+      const value = row[index];
+      const items = value === null ? [null] : Array.isArray(value) ? value : (() => {
+        const nested = table(value);
+        return nested.rows.map(child => rowRecord(nested, child));
+      })();
+      checkTableSize(source.columns.length, rows.length + items.length);
+      tick(source.columns.length * items.length);
+      const left = row.slice(0, index), right = row.slice(index + 1);
+      for (const item of items) rows.push([...left, item, ...right]);
+    }
+    return makeTable(source.columns, rows);
+  });
+  bind('Record.Field', 2, ([input, field]) => {
+    const name = text(field);
+    const get = record(input).get(name);
+    if (!get) throw new Error(`Field "${name}" was not found.`);
+    return get();
+  });
+  bind('Record.FieldOrDefault', [2, 3], ([input, field, fallback]) => {
+    const get = record(input).get(text(field));
+    return get ? get() : fallback ?? null;
+  });
+  bind('Record.FieldNames', 1, ([input]) => [...record(input).keys()]);
+  bind('Record.FieldValues', 1, ([input]) => [...record(input).values()].map(get => get()));
+  bind('Record.HasFields', 2, ([input, fields]) => {
+    const source = record(input);
+    return columnNames(fields).every(name => source.has(name));
+  });
+  bind('Record.ToTable', 1, ([input]) => makeTable(['Name', 'Value'], [...record(input)].map(([name, get]) => [name, get()])));
 
   bind('List.Count', 1, ([input]) => list(input).length);
   bind('List.NonNullCount', 1, ([input]) => list(input).filter(value => value !== null).length);
+  bind('List.RemoveNulls', 1, ([input]) => list(input).filter(value => value !== null));
+  bind('List.First', [1, 2], ([input, fallback]) => {
+    const values = list(input);
+    return values.length ? values[0] : fallback ?? null;
+  });
+  bind('List.Last', [1, 2], ([input, fallback]) => {
+    const values = list(input);
+    return values.length ? values.at(-1)! : fallback ?? null;
+  });
+  bind('List.Transform', 2, ([input, transform]) => {
+    const apply = callable(transform);
+    return list(input).map(value => { tick(); return apply([value]); });
+  });
+  bind('List.Select', 2, ([input, predicate]) => {
+    const test = callable(predicate);
+    return list(input).filter(value => { tick(); const match = test([value]); return match !== null && logical(match); });
+  });
   for (const name of ['List.Sum', 'List.Average'] as const) bind(name, 1, ([input]) => {
     const values = list(input).filter(value => value !== null);
     tick(values.length);
@@ -757,6 +911,14 @@ function evaluateParsedQuery(
   bind('Text.Upper', 1, ([value]) => value === null ? null : text(value).toUpperCase());
   bind('Text.Lower', 1, ([value]) => value === null ? null : text(value).toLowerCase());
   bind('Text.From', 1, ([value]) => convert(value, 'text'));
+  bind('Text.Combine', [1, 2], ([input, separator]) => {
+    const values = list(input).filter(value => value !== null).map(text);
+    tick(values.length);
+    const joiner = separator == null ? '' : text(separator);
+    const length = values.reduce((total, value) => total + value.length, Math.max(0, values.length - 1) * joiner.length);
+    if (length > maxQueryFileBytes) throw new Error('The resulting text exceeds the query size limit.');
+    return values.join(joiner);
+  });
   bind('Number.From', 1, ([value]) => toNumber(value));
 
   for (const [name, member] of members) {

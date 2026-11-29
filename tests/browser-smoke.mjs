@@ -151,6 +151,14 @@ async function testLocalQuery(page) {
   await page.locator('#query-load').click();
   await waitForCell(page, 1, 0, 'Hawthorn', undefined, true);
   await waitForCell(page, 1, 1, 27, undefined, true);
+
+  await page.locator('#m-query-new').click();
+  await page.locator('#m-query-source').fill('Table.FromRecords(Json.Document(File.Contents("exports/pick.json"))[items])');
+  await page.locator('#query-save').click();
+  await attach('exports/pick.json', '{"items":[{"Product":"Wisteria","Quantity":16}]}', 'pick.json', 'application/json');
+  await page.locator('#query-load').click();
+  await waitForCell(page, 1, 0, 'Wisteria', undefined, true);
+  await waitForCell(page, 1, 1, 16, undefined, true);
 }
 
 async function testBrowser(browser, url, source, arraySource, projectBytes) {

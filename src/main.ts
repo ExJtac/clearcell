@@ -1340,7 +1340,7 @@ function editMQuery(query: PowerQuery) {
     <label>Name<input id="query-title" value="${escape(query.title)}" maxlength="100"></label>
     <label class="checkbox-label"><input type="checkbox" id="query-header"> First row of Source is a header</label>
     <label>M code<textarea id="m-query-source" rows="12" maxlength="65536" spellcheck="false">${escape(query.source)}</textarea></label>
-    <p class="fineprint">Read attached files with <code>File.Contents</code>. Use <code>Csv.Document</code> for CSV data or <code>Excel.Workbook</code> for Excel data.</p>
+    <p class="fineprint">Read attached files with <code>File.Contents</code>. Use <code>Csv.Document</code>, <code>Excel.Workbook</code>, or <code>Json.Document</code> for the corresponding file format.</p>
     <button id="query-save" class="primary full">Save query</button>
   `);
   $<HTMLInputElement>('#query-header').checked = query.hasHeader;

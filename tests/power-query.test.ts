@@ -96,6 +96,45 @@ it.each(['xls', 'xlsb'] as const)('uses attached %s worksheets as Power Query so
     [], false, new Map(), undefined, new Map([['orders', data]]))).resolves.toEqual([['Region', 'Units'], ['North', 21]]);
 }, 20_000);
 
+it('flattens a locally attached JSON document using the Power Query list and record expansion workflow', async () => {
+  const json = {
+    runs: [
+      { job: 'R1', details: { city: 'Québec', units: 7 }, tags: ['cold', 'overnight'] },
+      { job: 'R2', details: { city: 'Victoria' }, tags: ['local'] },
+      { job: 'R3', details: null, tags: null },
+      { job: 'R4', details: { city: 'Ottawa', units: 2 }, tags: [] },
+    ],
+  };
+  const files = new Map([['reports/jobs.json', new TextEncoder().encode(JSON.stringify(json))]]);
+  const query = `let
+    Source = Json.Document(File.Contents("reports/jobs.json")),
+    ListTable = Table.FromList(Source[runs], Splitter.SplitByNothing(), null, null, ExtraValues.Error),
+    Jobs = Table.ExpandRecordColumn(ListTable, "Column1", {"job", "details", "tags"}),
+    Details = Table.ExpandRecordColumn(Jobs, "details", {"city", "units"}, {"City", "Units"})
+  in Table.ExpandListColumn(Details, "tags")`;
+  await expect(evaluatePowerQuery(query, [], false, new Map(), undefined, files)).resolves.toEqual([
+    ['job', 'City', 'Units', 'tags'],
+    ['R1', 'Québec', 7, 'cold'], ['R1', 'Québec', 7, 'overnight'],
+    ['R2', 'Victoria', null, 'local'], ['R3', null, null, null],
+  ]);
+});
+
+it('supports typed record tables, explicit missing fields and scalar record operations', async () => {
+  const query = `let
+    Records = Json.Document("[{""title"":""Early"",""amount"":4},{""title"":""Late""}]"),
+    Data = Table.FromRecords(Records, type table [title=text, amount=nullable number], MissingField.UseNull),
+    Labels = Table.AddColumn(Data, "Label", each Text.Combine({[title], Text.From([amount])}, "-"))
+  in Labels`;
+  await expect(evaluatePowerQuery(query, [], false)).resolves.toEqual([
+    ['title', 'amount', 'Label'], ['Early', 4, 'Early-4'], ['Late', null, 'Late'],
+  ]);
+  await expect(evaluatePowerQuery('Table.FromRecords({[Name="A"], [Other="B"]}, {"Name"})', [], false)).rejects.toThrow('source record');
+  await expect(evaluatePowerQuery('Record.ToTable([Present=Record.FieldOrDefault([X=null],"X",3), Missing=Record.FieldOrDefault([],"X",3)])',
+    [], false)).resolves.toEqual([['Name', 'Value'], ['Present', null], ['Missing', 3]]);
+  await expect(evaluatePowerQuery('Table.FromList({"A,1","B"}, null, {"Code","Units"}, "n/a")', [], false))
+    .resolves.toEqual([['Code', 'Units'], ['A', '1'], ['B', 'n/a']]);
+});
+
 it('runs Power Query M against a worksheet selection using quoted steps, types, filters, and a calculated column', async () => {
   const m = `let
     #"Changed Type" = Table.TransformColumnTypes(Source, {{"Amount", Int64.Type}}),
