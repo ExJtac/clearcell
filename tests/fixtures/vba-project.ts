@@ -12,9 +12,9 @@ function compressed(data: number[]) {
 }
 
 export const moduleName = 'Sales';
-export const source = 'Attribute VB_Name = "Sales"\r\nSub Update()\r\nCall Rates.Fill()\r\nRange("B2").Value = Range("B2").Value & "é"\r\nEnd Sub\r\n';
+export const source = 'Attribute VB_Name = "Sales"\r\nSub Update()\r\nCall Rates.Fill("Caf")\r\nRange("B2").Value = Range("B2").Value & "é"\r\nEnd Sub\r\n';
 export const objectSource = 'Attribute VB_Name = "Feuille"\r\n';
-const helperSource = 'Attribute VB_Name = "Rates"\r\nOption Private Module\r\nPublic Sub Fill()\r\nRange("B2").Value = "Caf"\r\nEnd Sub\r\n';
+const helperSource = 'Attribute VB_Name = "Rates"\r\nOption Private Module\r\nPublic Sub Fill(ByVal name As String)\r\nRange("B2").Value = Prefix(name)\r\nEnd Sub\r\nPrivate Function Prefix(ByVal name As String) As String\r\nPrefix = name\r\nEnd Function\r\n';
 
 function moduleRecord(name: string, stream: string, offset: number, type: number) {
   return [
@@ -42,7 +42,10 @@ export function vbaFixture(sourceOffset = 3) {
   ]);
   const moduleBytes = [0x41, 0x01, 0xb0, ...compressed(encoded(source))];
   const objectBytes = compressed(encoded(objectSource));
-  const bytes = Buffer.alloc(7 * 512);
+  const helperBytes = compressed(encoded(helperSource));
+  const miniBytes = [dir, moduleBytes, objectBytes, helperBytes].reduce((size, stream) => size + Math.ceil(stream.length / 64) * 64, 0);
+  const miniSectors = Math.ceil(miniBytes / 512);
+  const bytes = Buffer.alloc((5 + miniSectors) * 512);
   const sector = (id: number) => bytes.subarray((id + 1) * 512, (id + 2) * 512);
   const header = bytes.subarray(0, 512);
   Buffer.from('d0cf11e0a1b11ae1', 'hex').copy(header);
@@ -61,7 +64,10 @@ export function vbaFixture(sourceOffset = 3) {
   header.writeUInt32LE(0, 76); // FAT sector index in the DIFAT header
 
   const fat = sector(0).fill(0xff);
-  [0xfffffffd, 2, 0xfffffffe, 0xfffffffe, 5, 0xfffffffe].forEach((id, index) => fat.writeUInt32LE(id, index * 4));
+  [0xfffffffd, 2, 0xfffffffe, 0xfffffffe].forEach((id, index) => fat.writeUInt32LE(id, index * 4));
+  for (let index = 0; index < miniSectors; index++) {
+    fat.writeUInt32LE(index + 1 < miniSectors ? index + 5 : 0xfffffffe, (index + 4) * 4);
+  }
 
   function entry(id: number, name: string, type: number, options: { child?: number; right?: number; start?: number; size?: number }) {
     const dir = sector(id < 4 ? 1 : 2).subarray(id % 4 * 128, (id % 4 + 1) * 128);
@@ -78,7 +84,7 @@ export function vbaFixture(sourceOffset = 3) {
   }
 
   const miniFat = sector(3).fill(0xff);
-  const miniStream = bytes.subarray(5 * 512, 7 * 512);
+  const miniStream = bytes.subarray(5 * 512);
   let nextMiniId = 0;
   function miniStreamEntry(id: number, name: string, data: number[], right?: number) {
     const first = nextMiniId;
@@ -88,11 +94,11 @@ export function vbaFixture(sourceOffset = 3) {
     entry(id, name, 2, { start: first, size: data.length, right });
   }
 
-  entry(0, 'Root Entry', 5, { child: 1, start: 4, size: 1024 });
+  entry(0, 'Root Entry', 5, { child: 1, start: 4, size: miniStream.length });
   entry(1, 'VBA', 1, { child: 2 });
   miniStreamEntry(2, 'dir', dir, 3);
   miniStreamEntry(3, 'Ventes', moduleBytes, 4);
   miniStreamEntry(4, 'Feuille', objectBytes, 5);
-  miniStreamEntry(5, 'Rates', compressed(encoded(helperSource)));
+  miniStreamEntry(5, 'Rates', helperBytes);
   return bytes;
 }

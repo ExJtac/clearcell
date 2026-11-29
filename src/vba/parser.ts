@@ -5,11 +5,14 @@ export type CellRef = { kind: 'cell'; addressType: 'cells' | 'range' | 'activece
 type Variable = { kind: 'variable'; name: string };
 export type Expression = CellRef | Variable
   | { kind: 'literal'; value: Value }
+  | { kind: 'group'; value: Expression }
   | { kind: 'unary'; operator: string; value: Expression }
   | { kind: 'binary'; operator: string; left: Expression; right: Expression }
-  | { kind: 'function'; name: string; args: Expression[] };
+  | { kind: 'function'; name: string; module?: string; args: CallArgument[] };
 
 type Test = { mode: 'while' | 'until'; value: Expression };
+export type CallArgument = { name?: string; value?: Expression };
+export type Parameter = { name: string; type: ScalarType; byRef: boolean; optional: boolean; defaultValue?: Value };
 export type Statement = { line: number } & (
   | { kind: 'dim'; variables: { name: string; type: ScalarType }[] }
   | { kind: 'assign'; target: CellRef | Variable; value: Expression }
@@ -17,17 +20,18 @@ export type Statement = { line: number } & (
   | { kind: 'if'; branches: { test: Expression; body: Statement[] }[]; fallback: Statement[] }
   | { kind: 'for'; name: string; start: Expression; end: Expression; step?: Expression; body: Statement[] }
   | { kind: 'do'; before?: Test; after?: Test; body: Statement[] }
-  | { kind: 'exit'; scope: 'sub' | 'for' | 'do' }
-  | { kind: 'call'; name: string; module?: string }
+  | { kind: 'exit'; scope: 'sub' | 'function' | 'for' | 'do' }
+  | { kind: 'call'; name: string; module?: string; args: CallArgument[] }
 );
-type Procedure = { private: boolean; body: Statement[] };
+type Procedure = { private: boolean; parameters: Parameter[]; body: Statement[] }
+  & ({ kind: 'sub' } | { kind: 'function'; returnType: ScalarType });
 export type Program = { explicit: boolean; procedures: Map<string, Procedure> };
 
 type Token = { kind: 'word' | 'number' | 'text' | 'symbol' | 'end' | 'eof'; text: string; line: number };
 
 function tokenize(source: string): Token[] {
   const tokens: Token[] = [];
-  const pattern = /[ \t]+|\r\n|[\r\n]|_\s*\r?\n|"(?:""|[^"\r\n])*"|'[^\r\n]*|\d+(?:\.\d*)?(?:e[+-]?\d+)?|\.\d+(?:e[+-]?\d+)?|[a-z_][a-z\d_]*|<>|<=|>=|[=<>+\-*/\\^&:(),.]/iy;
+  const pattern = /[ \t]+|\r\n|[\r\n]|_\s*\r?\n|"(?:""|[^"\r\n])*"|'[^\r\n]*|\d+(?:\.\d*)?(?:e[+-]?\d+)?|\.\d+(?:e[+-]?\d+)?|[a-z_][a-z\d_]*|<>|<=|>=|:=|[=<>+\-*/\\^&:(),.]/iy;
   let line = 1;
   let position = 0;
   while (position < source.length) {
@@ -69,13 +73,13 @@ const precedence: Readonly<Record<string, number>> = {
   '&': 4, '+': 5, '-': 5, mod: 6, '\\': 7, '*': 8, '/': 8, '^': 10,
 };
 const scalarTypes = new Set<string>(['variant', 'string', 'integer', 'long', 'double', 'single', 'boolean']);
-const functions = new Set(['abs', 'cbool', 'cdbl', 'cint', 'clng', 'cstr', 'isempty', 'isnumeric', 'lcase', 'len', 'round', 'trim', 'ucase']);
 
 class Parser {
   private cursor = 0;
   private depth = 0;
   private readonly forVariables: string[] = [];
   private doDepth = 0;
+  private procedureScope: Procedure['kind'] = 'sub';
 
   constructor(private readonly tokens: Token[]) {}
 
@@ -94,19 +98,55 @@ class Parser {
       if (this.match('attribute')) { this.attribute(); continue; }
       const privateScope = this.match('private');
       if (!privateScope) this.match('public');
-      this.expect('sub');
+      const kind = this.match('function') ? 'function' : (this.expect('sub'), 'sub');
+      this.procedureScope = kind;
       const name = this.word();
-      if (this.match('(')) this.expect(')');
+      const parameters = this.parameters();
+      const declaration = kind === 'function' ? { kind, returnType: this.scalarType() } as const : { kind } as const;
       this.end();
       const body = this.block('end');
       this.expect('end');
-      this.expect('sub');
+      this.expect(kind);
       this.end();
       if (procedures.has(name)) this.fail(`Duplicate procedure "${name}".`);
-      procedures.set(name, { private: privateScope, body });
+      procedures.set(name, { ...declaration, private: privateScope, parameters, body });
     }
-    if (!procedures.size) this.fail('Enter a Sub procedure.');
+    if (!procedures.size) this.fail('Enter a Sub or Function procedure.');
     return { explicit, procedures };
+  }
+
+  private scalarType(): ScalarType {
+    const type = this.match('as') ? this.word() : 'variant';
+    if (!scalarTypes.has(type)) this.fail(`Unsupported variable type "${type}".`);
+    return type as ScalarType;
+  }
+
+  private parameters(): Parameter[] {
+    const parameters: Parameter[] = [];
+    if (!this.match('(') || this.match(')')) return parameters;
+    const names = new Set<string>();
+    do {
+      const optional = this.match('optional');
+      if (!optional && parameters.at(-1)?.optional) this.fail('Required parameters must come before optional parameters.');
+      const byRef = !this.match('byval');
+      if (byRef) this.match('byref');
+      const name = this.word();
+      if (names.has(name)) this.fail(`Duplicate parameter "${name}".`);
+      names.add(name);
+      const type = this.scalarType();
+      let defaultValue: Value | undefined;
+      if (optional && this.match('=')) {
+        const expression = this.expression();
+        if (expression.kind === 'literal') defaultValue = expression.value;
+        else if (expression.kind === 'unary' && ['+', '-'].includes(expression.operator)
+          && expression.value.kind === 'literal' && typeof expression.value.value === 'number') {
+          defaultValue = expression.value.value * (expression.operator === '-' ? -1 : 1);
+        } else this.fail('Use a constant value for an optional argument.');
+      }
+      parameters.push({ name, type, optional, byRef, defaultValue });
+    } while (this.match(','));
+    this.expect(')');
+    return parameters;
   }
 
   private attribute() {
@@ -177,9 +217,7 @@ class Parser {
       const variables: { name: string; type: ScalarType }[] = [];
       do {
         const name = this.word();
-        const type = this.match('as') ? this.word() : 'variant';
-        if (!scalarTypes.has(type)) this.fail(`Unsupported variable type "${type}".`);
-        variables.push({ name, type: type as ScalarType });
+        variables.push({ name, type: this.scalarType() });
       } while (this.match(','));
       return { line, kind: 'dim', variables };
     }
@@ -238,21 +276,21 @@ class Parser {
     const { line } = this.peek();
     if (this.match('exit')) {
       const scope = this.word();
-      if (scope === 'sub' || scope === 'for' && this.forVariables.length || scope === 'do' && this.doDepth) {
-        return { line, kind: 'exit', scope: scope as 'sub' | 'for' | 'do' };
+      if (scope === this.procedureScope || scope === 'for' || scope === 'do') {
+        if (scope === this.procedureScope || (scope === 'for' ? this.forVariables.length : this.doDepth)) return { line, kind: 'exit', scope };
       }
       this.fail(`Exit ${scope} has no matching block.`);
     }
-    if (this.match('call')) return this.call(line, this.word());
+    if (this.match('call')) return this.call(line, this.word(), true);
     this.match('let');
     const name = this.word();
     let target: Variable | CellRef = { kind: 'variable', name };
     if (name !== 'cells' && name !== 'range' && name !== 'activecell' && !this.at('=')) {
-      const call = this.call(line, name);
+      const call = this.call(line, name, false);
       if (this.peek().kind === 'end' || this.peek().kind === 'eof' || this.at('else')) {
         return call;
       }
-      this.fail('Expected an assignment or a parameterless Sub call.');
+      this.fail('Expected an assignment or a Sub call.');
     }
     if (name === 'cells' || name === 'range' || name === 'activecell') {
       target = this.cell(name);
@@ -267,11 +305,32 @@ class Parser {
     return { line, kind: 'assign', target, value: this.expression() };
   }
 
-  private call(line: number, first: string): Statement {
+  private call(line: number, first: string, keyword: boolean): Statement {
     const qualified = this.match('.');
     const name = qualified ? this.word() : first;
-    if (this.match('(')) this.expect(')');
-    return { line, kind: 'call', name, module: qualified ? first : undefined };
+    const parenthesized = keyword && this.match('(');
+    const atEnd = () => parenthesized ? this.at(')') : this.peek().kind === 'end' || this.peek().kind === 'eof' || this.at('else');
+    let args: CallArgument[] = [];
+    if (!keyword && this.at('(') && this.tokens[this.cursor + 1].text === ')') this.cursor += 2;
+    else if (parenthesized || !keyword) args = this.callArguments(atEnd);
+    if (parenthesized) this.expect(')');
+    return { line, kind: 'call', name, module: qualified ? first : undefined, args };
+  }
+
+  private callArguments(atEnd: () => boolean) {
+    const args: CallArgument[] = [];
+    if (!atEnd()) {
+      do {
+        if (atEnd() || this.at(',')) { args.push({}); continue; }
+        let name: string | undefined;
+        if (this.peek().kind === 'word' && this.tokens[this.cursor + 1].text === ':=') {
+          name = this.word();
+          this.expect(':=');
+        }
+        args.push({ name, value: this.expression() });
+      } while (this.match(','));
+    }
+    return args;
   }
 
   private arguments() {
@@ -319,7 +378,7 @@ class Parser {
     if (this.match('(')) {
       const value = this.expression();
       this.expect(')');
-      return value;
+      return { kind: 'group', value };
     }
     if (token.kind === 'text' || token.kind === 'number') {
       this.cursor++;
@@ -331,9 +390,13 @@ class Parser {
     if (name === 'true' || name === 'false') return { kind: 'literal', value: name === 'true' };
     if (name === 'empty') return { kind: 'literal', value: null };
     if (name === 'cells' || name === 'range' || name === 'activecell') return this.cell(name);
-    if (this.at('(')) {
-      if (!functions.has(name)) this.fail(`Unsupported VBA function "${name}".`);
-      return { kind: 'function', name, args: this.arguments() };
+    const module = this.match('.') ? name : undefined;
+    const member = module ? this.word() : name;
+    if (module || this.at('(')) {
+      this.expect('(');
+      const args = this.callArguments(() => this.at(')'));
+      this.expect(')');
+      return { kind: 'function', name: member, module, args };
     }
     return { kind: 'variable', name };
   }
@@ -344,9 +407,9 @@ export function parseVba(source: string): Program {
   return new Parser(tokenize(source)).parse();
 }
 
-export function publicSubNames(source: string): Set<string> {
+export function publicProcedureNames(source: string): Set<string> {
   // Discover declarations without parsing unrelated VBA statements.
-  const headers = /^[ \t]*(?:public[ \t]+)?(?:static[ \t]+)?sub[ \t]+([a-z_][a-z\d_]*)\b/gim;
+  const headers = /^[ \t]*(?:public[ \t]+)?(?:static[ \t]+)?(?:sub|function)[ \t]+([a-z_][a-z\d_]*)\b/gim;
   return new Set(Array.from(source.matchAll(headers), ([, name]) => name.toLowerCase()));
 }
 

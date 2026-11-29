@@ -1376,8 +1376,11 @@ function showEmbeddedModules(modules: EmbeddedModule[]) {
       status = 'This module exceeds the 65,536-character limit for running VBA in Clearcell.';
     } else {
       try {
-        procedures = [...parseVba(source).procedures.keys()];
-        status = `Runs against the active worksheet (${workbook().getActiveSheet().getSheetName()}). Use Undo to revert the cell changes.`;
+        procedures = [...parseVba(source).procedures].filter(([, procedure]) =>
+          procedure.kind === 'sub' && procedure.parameters.every(parameter => parameter.optional))
+          .map(([name]) => name);
+        status = procedures.length ? `Runs against the active worksheet (${workbook().getActiveSheet().getSheetName()}). Use Undo to revert the cell changes.`
+          : 'Choose an entry Sub in another module to call these procedures with arguments.';
       } catch (reason) {
         status = reason instanceof Error ? reason.message : String(reason);
       }
@@ -1427,15 +1430,17 @@ function editMacro(macro: Macro) {
     <label>Name<input id="macro-title" value="${escape(macro.title)}" maxlength="100"></label>
     <label>Sub to run<input id="macro-procedure" value="${escape(macro.procedure)}" maxlength="120"></label>
     <label>VBA source<textarea id="macro-source" rows="12" maxlength="65536" spellcheck="false">${escape(macro.source)}</textarea></label>
-    <p class="fineprint">Supports worksheet reads and writes, typed variables, conditions, loops, and calls between parameterless Subs. Runs against the active worksheet. Use Undo to revert the applied cell changes.</p>
+    <p class="fineprint">Supports worksheet reads and writes, typed variables, conditions, loops, and calls to Subs and Functions with scalar arguments. Runs against the active worksheet. Use Undo to revert the applied cell changes.</p>
     <button id="macro-save" class="primary full">Save macro</button>
   `);
   action('#macro-save', () => {
     const source = $<HTMLTextAreaElement>('#macro-source').value;
     const procedure = $<HTMLInputElement>('#macro-procedure').value.trim();
     if (!isProcedureName(procedure)) throw new Error('Enter a valid Sub name.');
-    if (!parseVba(source).procedures.has(procedure.toLowerCase())) {
-      throw new Error(`Sub "${procedure}" was not found.`);
+    const entry = parseVba(source).procedures.get(procedure.toLowerCase());
+    if (!entry || entry.kind !== 'sub') throw new Error(`Sub "${procedure}" was not found.`);
+    if (entry.parameters.some(parameter => !parameter.optional)) {
+      throw new Error('Choose a Sub that can run without supplying arguments.');
     }
     const updated = { ...macro, source, procedure, title: $<HTMLInputElement>('#macro-title').value.trim() || procedure };
     const macros = current.macros ?? [];

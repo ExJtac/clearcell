@@ -1,4 +1,4 @@
-import { parseVba, publicSubNames, type CellRef, type Expression, type Program, type ScalarType, type Statement, type Value } from './parser';
+import { parseVba, publicProcedureNames, type CallArgument, type CellRef, type Expression, type Parameter, type Program, type ScalarType, type Statement, type Value } from './parser';
 import { translateR1C1 } from './r1c1';
 
 import type { WorksheetWrite as MacroWrite } from '../worksheet-writes';
@@ -10,11 +10,11 @@ export type SheetInput = {
   activeCell?: Cell;
   read: (row: number, column: number) => { value: Value; formula?: string };
 };
-type Local = { type: ScalarType; value: Value };
+type Local = { type: ScalarType; value: Value; missing?: boolean };
 type MacroModule = { name: string; readSource: () => string };
 export type MacroSource = string | { entry: string; modules: readonly MacroModule[] };
-type LoadedModule = { definition: MacroModule; source?: string; publicSubs?: Set<string>; program?: Program };
-type Exit = 'sub' | 'for' | 'do';
+type LoadedModule = { definition: MacroModule; source?: string; publicProcedures?: Set<string>; program?: Program };
+type Exit = 'sub' | 'function' | 'for' | 'do';
 const maxWork = 30_000;
 const maxWrites = 10_000;
 const numberText = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i;
@@ -112,35 +112,28 @@ function binary(operator: string, a: Value, b: Value): Value {
   }
 }
 
-function invoke(name: string, args: Value[]): Value {
-  if (args.length !== 1 && !(name === 'round' && args.length === 2)) {
-    throw new Error(`Invalid number of arguments for "${name}".`);
-  }
-  const [value, digits] = args;
-  switch (name) {
-    case 'abs': return Math.abs(numeric(value));
-    case 'cbool': return logical(value);
-    case 'cdbl': return numeric(value);
-    case 'cint': return coerce('integer', value);
-    case 'clng': return coerce('long', value);
-    case 'cstr': return display(value);
-    case 'isempty': return value === null;
-    case 'isnumeric': {
-      if (value === null || typeof value === 'boolean') return false;
-      try { numeric(value); return true; } catch { return false; }
-    }
-    case 'lcase': return display(value).toLowerCase();
-    case 'len': return display(value).length;
-    case 'round': {
-      const places = digits === undefined ? 0 : checkedInteger(digits, 0, 15);
-      const exponent = 10 ** places;
-      return finite(roundEven(numeric(value) * exponent) / exponent);
-    }
-    case 'trim': return display(value).replace(/^ +| +$/g, '');
-    case 'ucase': return display(value).toUpperCase();
-    default: throw new Error(`Unsupported VBA function "${name}".`);
-  }
-}
+const builtins: Record<string, (value: Value, digits?: Value) => Value> = {
+  abs: value => Math.abs(numeric(value)),
+  cbool: logical,
+  cdbl: numeric,
+  cint: value => coerce('integer', value),
+  clng: value => coerce('long', value),
+  cstr: display,
+  isempty: value => value === null,
+  isnumeric(value) {
+    if (value === null || typeof value === 'boolean') return false;
+    try { numeric(value); return true; } catch { return false; }
+  },
+  lcase: value => display(value).toLowerCase(),
+  len: value => display(value).length,
+  round(value, digits) {
+    const places = digits === undefined ? 0 : checkedInteger(digits, 0, 15);
+    const exponent = 10 ** places;
+    return finite(roundEven(numeric(value) * exponent) / exponent);
+  },
+  trim: value => display(value).replace(/^ +| +$/g, ''),
+  ucase: value => display(value).toUpperCase(),
+};
 
 function parseAddress(address: string): Cell {
   const match = /^\$?([a-z]{1,3})\$?([1-9]\d{0,6})$/i.exec(address);
@@ -215,8 +208,20 @@ export function runVba(source: MacroSource, procedure: string, sheet: SheetInput
     tick();
     switch (expression.kind) {
       case 'literal': return expression.value;
+      case 'group': return evaluate(expression.value, locals);
       case 'variable': return localValue(locals, expression.name).value;
-      case 'function': return invoke(expression.name, expression.args.map(arg => evaluate(arg, locals)));
+      case 'function': {
+        const { name, module, args } = expression;
+        const localProcedure = callStack.at(-1)?.program.procedures.has(name);
+        if (module || localProcedure || !Object.hasOwn(builtins, name) && name !== 'ismissing') return run(name, module, args, locals, 'function');
+        if ((args.length !== 1 && !(name === 'round' && args.length === 2)) || args.some(arg => arg.name || !arg.value)) {
+          throw new Error(`Invalid arguments for "${name}".`);
+        }
+        const first = args[0].value!;
+        if (name === 'ismissing') return first.kind === 'variable' && localValue(locals, first.name).missing === true;
+        const second = args[1]?.value;
+        return builtins[name](evaluate(first, locals), second === undefined ? undefined : evaluate(second, locals));
+      }
       case 'binary': return binary(expression.operator, evaluate(expression.left, locals), evaluate(expression.right, locals));
       case 'unary': {
         const value = evaluate(expression.value, locals);
@@ -290,13 +295,14 @@ export function runVba(source: MacroSource, procedure: string, sheet: SheetInput
         else {
           const local = localValue(locals, statement.target.name);
           local.value = coerce(local.type, evaluated);
+          local.missing = false;
         }
         return;
       }
       case 'clear': write(statement.target, null, locals); return;
       case 'select': selection = cells(statement.target, locals); return;
       case 'exit': return statement.scope;
-      case 'call': run(statement.name, statement.module); return;
+      case 'call': run(statement.name, statement.module, statement.args, locals); return;
       case 'if': {
         const chosen = statement.branches.find(branch => logical(value(branch.test)));
         return execute(chosen?.body ?? statement.fallback, locals);
@@ -308,6 +314,7 @@ export function runVba(source: MacroSource, procedure: string, sheet: SheetInput
         const step = statement.step === undefined ? 1 : numeric(value(statement.step));
         if (!step) throw new Error('For Step must be nonzero.');
         counter.value = coerce(counter.type, start);
+        counter.missing = false;
         const within = () => step > 0 ? numeric(counter.value) <= end : numeric(counter.value) >= end;
         while (within()) {
           tick();
@@ -359,37 +366,81 @@ export function runVba(source: MacroSource, procedure: string, sheet: SheetInput
     return module.program ??= parseVba(read(module));
   }
 
-  function resolve(name: string, caller: LoadedModule, qualifier?: string): LoadedModule {
+  function resolve(name: string, caller: LoadedModule, qualifier: string | undefined, kind: 'sub' | 'function'): LoadedModule {
     if (qualifier) return requireModule(qualifier);
     if (compile(caller).procedures.has(name)) return caller;
     let match: LoadedModule | undefined;
     for (const candidate of modules.values()) {
       if (candidate === caller) continue;
-      const publicSubs = candidate.publicSubs ??= publicSubNames(read(candidate));
-      if (!publicSubs.has(name)) continue;
-      if (match) throw new Error(`Sub "${name}" is ambiguous. Specify its module name.`);
+      const exported = candidate.publicProcedures ??= publicProcedureNames(read(candidate));
+      if (!exported.has(name)) continue;
+      if (match) throw new Error(`${kind === 'function' ? 'Function' : 'Sub'} "${name}" is ambiguous. Specify its module name.`);
       match = candidate;
     }
     return match ?? caller;
   }
 
-  function run(name: string, qualifier?: string) {
+  function bindParameters(heading: string, parameters: Parameter[], args: CallArgument[], callerLocals: Map<string, Local>) {
+    const bound = new Map<string, Local>();
+    const supplied = new Set<string>();
+    let named = false;
+    let position = 0;
+    for (const argument of args) {
+      if (!argument.name && named) throw new Error('Positional arguments must come before named arguments.');
+      const parameter = argument.name
+        ? parameters.find(param => param.name === argument.name)
+        : parameters[position++];
+      if (!parameter) throw new Error(argument.name ? `${heading} has no parameter "${argument.name}".` : `${heading} received too many arguments.`);
+      if (supplied.has(parameter.name)) throw new Error(`Parameter "${parameter.name}" was supplied more than once.`);
+      supplied.add(parameter.name);
+      named ||= Boolean(argument.name);
+      const expression = argument.value;
+      if (!expression) continue;
+      if (parameter.byRef && expression.kind === 'variable') {
+        const local = localValue(callerLocals, expression.name);
+        if (local.type !== parameter.type) throw new Error(`ByRef argument "${parameter.name}" must have type ${parameter.type}.`);
+        bound.set(parameter.name, local);
+      } else {
+        bound.set(parameter.name, { type: parameter.type, value: coerce(parameter.type, evaluate(expression, callerLocals)) });
+      }
+    }
+    for (const parameter of parameters) {
+      if (bound.has(parameter.name)) continue;
+      if (!parameter.optional) throw new Error(`${heading} requires argument "${parameter.name}".`);
+      bound.set(parameter.name, {
+        type: parameter.type, value: coerce(parameter.type, parameter.defaultValue ?? null),
+        missing: parameter.type === 'variant' && parameter.defaultValue === undefined,
+      });
+    }
+    return bound;
+  }
+
+  function run(name: string, qualifier?: string, args: CallArgument[] = [], callerLocals = new Map<string, Local>(), kind: 'sub' | 'function' = 'sub'): Value {
     const key = name.toLowerCase();
     const caller = callStack.at(-1)?.module;
-    const module = caller ? resolve(key, caller, qualifier) : entry;
+    const module = caller ? resolve(key, caller, qualifier, kind) : entry;
     try {
       const program = compile(module);
       const procedure = program.procedures.get(key);
-      if (!procedure) throw new Error(`Sub "${name}" was not found.`);
-      if (procedure.private && caller && module !== caller) throw new Error(`Sub "${name}" is private to its module.`);
+      if (!procedure) throw new Error(kind === 'function' ? `Unsupported VBA function "${name}".` : `Sub "${name}" was not found.`);
+      const heading = `${procedure.kind === 'function' ? 'Function' : 'Sub'} "${name}"`;
+      if (kind === 'function' && procedure.kind !== 'function') throw new Error(`${heading} has no return value.`);
+      if (!caller && procedure.kind !== 'sub') throw new Error('Choose a Sub as the macro entry point.');
+      if (procedure.private && caller && module !== caller) throw new Error(`${heading} is private to its module.`);
       if (callStack.length >= 50 || callStack.some(frame => frame.module === module && frame.name === key)) {
         throw new Error('Recursive or excessively nested VBA calls are unsupported.');
       }
+      const locals = bindParameters(heading, procedure.parameters, args, callerLocals);
+      const result = procedure.kind === 'function' ? { type: procedure.returnType, value: coerce(procedure.returnType, null) } : undefined;
+      if (result) {
+        if (locals.has(key)) throw new Error(`The return variable "${name}" duplicates a parameter name.`);
+        locals.set(key, result);
+      }
       callStack.push({ name: key, module, program });
       try {
-        const locals = new Map<string, Local>();
         declare(procedure.body, locals);
         execute(procedure.body, locals);
+        return result?.value ?? null;
       } finally {
         callStack.pop();
       }

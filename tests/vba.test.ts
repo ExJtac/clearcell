@@ -61,6 +61,92 @@ End Sub`;
 
 const moduleWith = (name: string, source: string) => ({ name, readSource: () => source });
 
+it('passes typed arguments by reference or value and resolves named and optional arguments', () => {
+  const modules = [
+    moduleWith('Main', `Option Explicit
+Sub Update()
+Dim amount As Long, increment As Long, decimalValue As Variant
+amount = 10
+increment = 3
+decimalValue = 2.6
+Rates.Add amount, increment
+Call Rates.Add(amount, , scale:=4)
+Call Rates.Add((decimalValue), 7)
+Call Rates.PrintValue(text:="Ready", destination:="D1")
+Range("A1").Value = amount
+Range("B1").Value = increment
+Range("C1").Value = decimalValue
+End Sub`),
+    moduleWith('Rates', `Option Explicit
+Public Sub Add(ByRef amount As Long, Optional ByVal increment As Long = -2, Optional ByVal scale As Long = 1)
+amount = amount + increment * scale
+increment = 99
+End Sub
+Public Sub PrintValue(ByVal destination As String, ByVal text As String)
+Range(destination).Value = text
+End Sub`),
+  ];
+  expect(runVba({ entry: 'Main', modules }, 'Update', sheet).writes).toEqual([
+    { row: 0, column: 3, kind: 'value', value: 'Ready' },
+    { row: 0, column: 0, kind: 'value', value: 5 },
+    { row: 0, column: 1, kind: 'value', value: 3 },
+    { row: 0, column: 2, kind: 'value', value: 2.6 },
+  ]);
+});
+
+it('evaluates VBA functions across modules with typed returns and optional Variant arguments', () => {
+  const modules = [
+    moduleWith('Main', `Option Explicit
+Sub Run()
+Dim amount As Long
+amount = 4
+Range("A1").Value = Calculations.Add(amount, increment:=3)
+Range("A2").Value = amount
+Range("B1").Value = Calculations.Text()
+Range("B2").Value = Calculations.Text(Empty)
+End Sub`),
+    moduleWith('Calculations', `Option Explicit
+Public Function Add(ByRef amount As Long, ByVal increment As Long) As Long
+amount = amount + increment
+Add = DoubleAmount(amount)
+End Function
+Private Function DoubleAmount(ByVal amount As Long) As Long
+DoubleAmount = amount * 2
+End Function
+Public Function Text(Optional value As Variant) As String
+If IsMissing(value) Then
+    Text = "missing"
+    Exit Function
+End If
+If IsEmpty(value) Then Text = "empty" Else Text = CStr(value)
+End Function`),
+  ];
+  expect(runVba({ entry: 'Main', modules }, 'Run', sheet).writes).toEqual([
+    { row: 0, column: 0, kind: 'value', value: 14 },
+    { row: 1, column: 0, kind: 'value', value: 7 },
+    { row: 0, column: 1, kind: 'value', value: 'missing' },
+    { row: 1, column: 1, kind: 'value', value: 'empty' },
+  ]);
+  expect(() => runVba({ entry: 'Calculations', modules }, 'Text', sheet)).toThrow('Choose a Sub as the macro entry point');
+});
+
+it.each([
+  ['Dim value As Integer\nCall Adjust(value)', 'ByRef argument "count" must have type long'],
+  ['Call Adjust()', 'requires argument "count"'],
+  ['Call Adjust(count:=2, count:=3)', 'supplied more than once'],
+  ['Call Adjust(count:=2, 3)', 'Positional arguments must come before named arguments'],
+  ['Call Adjust(other:=2)', 'has no parameter "other"'],
+])('reports invalid VBA calls without applying a partial result', (statement, error) => {
+  const source = `Sub Run()
+Range("B1").Value = 5
+${statement}
+End Sub
+Sub Adjust(ByRef count As Long, Optional ByVal increment As Long = 1)
+count = count + increment
+End Sub`;
+  expect(() => runVba(source, 'Run', sheet)).toThrow(error);
+});
+
 it('runs qualified and local calls with separate module options and shared staged writes', () => {
   const modules = [
     moduleWith('Start', `Option Explicit
