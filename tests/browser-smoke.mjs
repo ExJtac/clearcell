@@ -252,6 +252,26 @@ async function testPivotFilter(page) {
   await preview.getByRole('columnheader', { name: 'Sum of Squared sales / 2024-02-29 00:00:00', exact: true }).waitFor();
   const east = preview.getByRole('row').filter({ has: page.getByRole('cell', { name: 'East', exact: true }) });
   assert.equal(await east.getByRole('cell').nth(1).textContent(), '100');
+
+  await page.locator('#pivot-edit').click();
+  await page.getByText('Group dates', { exact: true }).click();
+  await page.locator('#pivot-group-unit').selectOption('years');
+  await page.locator('#pivot-add-date-group').click();
+  await page.getByRole('status').filter({ hasText: 'Years (Ordered) added.' }).waitFor();
+  await page.locator('#pivot-group-unit').selectOption('months');
+  await page.locator('#pivot-add-date-group').click();
+  await page.locator('#pivot-rows').selectOption({ label: 'Years (Ordered)' });
+  await page.locator('#pivot-columns').selectOption({ label: 'Months (Ordered)' });
+  await page.locator('#pivot-save').click();
+  await preview.getByRole('columnheader', { name: 'Sum of Squared sales / Feb', exact: true }).waitFor();
+  const year = preview.getByRole('row').filter({ has: page.getByRole('cell', { name: '2024', exact: true }) });
+  assert.equal(await year.getByRole('cell').nth(1).textContent(), '484');
+  await page.locator('#pivot-edit').click();
+  assert.equal(await page.locator('#pivot-rows option:checked').textContent(), 'Years (Ordered)');
+  assert.equal(await page.locator('#pivot-columns option:checked').textContent(), 'Months (Ordered)');
+  await page.locator('#pivot-columns').selectOption({ label: 'Ordered' });
+  await page.locator('#pivot-save').click();
+  await preview.getByRole('columnheader', { name: 'Sum of Squared sales / 2024-02-29 00:00:00', exact: true }).waitFor();
 }
 
 async function testPivotSourceErrors(page) {

@@ -46,6 +46,7 @@ import { maxPivotFormulaLength } from './pivot-calculations';
 import { pivotDateFieldFormats } from './pivot-dates';
 import { excelCellError, excelTextCellType, setExcelCellError } from './formulas/xlsx-errors';
 import { aggregates, buildPivot, maxPivotMeasures, pivotColumnFields, pivotItems, pivotMeasureNames, pivotRowFields, pivotSubtotalFunctions, summarizePivot, type Aggregate, type PivotMeasure, type PivotSpec, type PivotSubtotal } from './pivot';
+import { groupedPivotRows, isPivotDateGroupUnit, pivotDateGroupName, pivotDateGroupUnits, preparePivotDateGroups, type PivotDateGroup } from './pivot-date-groups';
 import { hasPivotDisplayBaseField, isPivotComparisonDisplay, isPivotResultError, isPivotValueDisplay, pivotDisplayNumberFormat, pivotValueDisplays, type PivotBaseItem } from './pivot-values';
 import { maxQueryFileBytes } from './queries/files';
 import { isProcedureName, parseVba } from './vba/parser';
@@ -810,7 +811,7 @@ function showPivots(activeId?: string) {
       return typeof value === 'number' && format ? numfmt.format(format, value, { dateSystem, throws: false }) : value;
     };
     preview.innerHTML = `
-      ${active.reportFilters?.length ? `<p>Report filters: ${active.reportFilters.map(filter => escape(source[0][filter.field])).join(', ')}</p>` : ''}
+      ${active.reportFilters?.length ? `<p>Report filters: ${active.reportFilters.map(({ field }) => escape(source[0][field] ?? active.dateGroups?.[field - source[0].length]?.name)).join(', ')}</p>` : ''}
       <div class="pivot-scroll"><table aria-label="${escape(active.title)}">
         <thead><tr>${rows[0].slice(0, 12).map(value => cell('th', value)).join('')}</tr></thead>
         <tbody>${rows.slice(1, 31).map((row, r) => `<tr>${row.slice(0, 12).map((value, c) => cell('td', display(value, r + 1, c))).join('')}</tr>`).join('')}</tbody>
@@ -855,23 +856,37 @@ function editPivot(pivot: PivotSpec) {
   const { rows: data, displayed: sourceDateFormats, dateFields } = pivotSourceData(pivot);
   const dateSystem = workbook().getWorkbook().getDateSystem();
   for (const rule of pivot.dateFilters ?? []) dateFields.add(rule.field);
-  const labels = data[0].map((name, index) => name === null || name === '' ? `Column ${index + 1}` : String(name));
-  const fieldOptions = labels.map((name, index) => `<option value="${index}">${escape(name)}</option>`).join('');
+  const sourceLabels = data[0].map((name, index) => name === null || name === '' ? `Column ${index + 1}` : String(name));
+  const dateGroups = [...(pivot.dateGroups ?? [])];
+  const labels = [...sourceLabels, ...dateGroups.map(group => group.name)];
+  const dateGroupPlans = preparePivotDateGroups(data, dateGroups, dateSystem);
+  let categories = groupedPivotRows(data, dateGroups, dateGroupPlans);
+  const optionsFor = (names: string[]) => names.map((name, index) => `<option value="${index}">${escape(name)}</option>`).join('');
+  const valueFields = optionsFor(sourceLabels);
+  const axisFieldOptions = () => optionsFor(labels);
   const calculations = (pivot.calculatedFields ?? []).map(field => ({ ...field }));
-  const valueOptions = () => fieldOptions + calculations.map(({ name }, index) =>
-    `<option value="${labels.length + index}">${escape(name || 'Calculated field')}</option>`).join('');
-  const calculated = (field: number) => field >= labels.length;
+  const valueOptions = () => valueFields + calculations.map(({ name }, index) =>
+    `<option value="${sourceLabels.length + index}">${escape(name || 'Calculated field')}</option>`).join('');
+  const calculated = (field: number) => field >= sourceLabels.length;
   const aggregateOptions = Object.entries(aggregates).map(([key, title]) => `<option value="${key}">${title}</option>`).join('');
   const displayOptions = '<option value="">No calculation</option>'
     + Object.entries(pivotValueDisplays).map(([key, title]) => `<option value="${key}">${title}</option>`).join('');
-  const baseFieldOptions = '<option value="">Choose a field</option>' + fieldOptions;
+  const baseFieldOptions = () => '<option value="">Choose a field</option>' + axisFieldOptions();
+  const groupable = [...sourceDateFormats.keys()];
   modal('Pivot table fields', `
     <label>Name<input id="pivot-title" value="${escape(pivot.title)}" maxlength="100"></label>
-    <label>Rows<select id="pivot-rows"><option value="">None</option>${fieldOptions}</select></label>
+    <details${groupable.length ? '' : ' hidden'}>
+      <summary>Group dates</summary>
+      <label>Date field<select id="pivot-group-source">${groupable.map(index => `<option value="${index}">${escape(sourceLabels[index])}</option>`).join('')}</select></label>
+      <label>Group by<select id="pivot-group-unit">${Object.entries(pivotDateGroupUnits).map(([unit, title]) => `<option value="${unit}">${title}</option>`).join('')}</select></label>
+      <button type="button" id="pivot-add-date-group" class="quiet">Add grouped field</button>
+      <p id="pivot-date-group-status" role="status" hidden></p>
+    </details>
+    <label>Rows<select id="pivot-rows"><option value="">None</option>${axisFieldOptions()}</select></label>
     <div id="pivot-extra-rows"></div>
     <button id="pivot-add-row" class="quiet">Add row field</button>
     <div id="pivot-row-subtotals"></div>
-    <label>Columns<select id="pivot-columns"><option value="">None</option>${fieldOptions}</select></label>
+    <label>Columns<select id="pivot-columns"><option value="">None</option>${axisFieldOptions()}</select></label>
     <div id="pivot-extra-columns"></div>
     <button id="pivot-add-column" class="quiet">Add column field</button>
     <div id="pivot-column-subtotals"></div>
@@ -883,7 +898,7 @@ function editPivot(pivot: PivotSpec) {
     <label>Values<select id="pivot-values">${valueOptions()}</select></label>
     <label>Summarize by<select id="pivot-aggregate">${aggregateOptions}</select></label>
     <label>Show values as<select id="pivot-display">${displayOptions}</select></label>
-    <label hidden>Base field<select id="pivot-base-field">${baseFieldOptions}</select></label>
+    <label hidden>Base field<select id="pivot-base-field">${baseFieldOptions()}</select></label>
     <label hidden>Base item<select id="pivot-base-item"></select></label>
     <label>Value label (optional)<input id="pivot-value-label" maxlength="255" value="${escape(pivot.valueName ?? '')}"></label>
     <div id="pivot-extra-values"></div>
@@ -959,7 +974,7 @@ function editPivot(pivot: PivotSpec) {
       if (needsBase && base.value === '') base.value = String(axisFields()[0] ?? '');
       if (!needsItem) return;
       const index = baseChoice(display, base);
-      if (index !== undefined && !baseItemsByField.has(index)) baseItemsByField.set(index, pivotItems(data, index));
+      if (index !== undefined && !baseItemsByField.has(index)) baseItemsByField.set(index, pivotItems(categories, index));
       values = baseItemsByField.get(index ?? -1) ?? [];
       if (typeof selection === 'object' && !values.includes(selection.value)) values = [...values, selection.value];
       const format = sourceDateFormats.get(index ?? -1);
@@ -1022,9 +1037,10 @@ function editPivot(pivot: PivotSpec) {
     columnMeasurePosition = onColumns ? Number(position.slice('column:'.length)) : undefined;
   });
   const reportFilters = bindPivotFilters({
-    host: $('#pivot-report-filters'), data, labels, filters: pivot.reportFilters ?? [], escape,
+    host: $('#pivot-report-filters'), data: () => categories, labels, filters: pivot.reportFilters ?? [], escape,
     occupiedFields: axisFields,
     displayNames: index => {
+      if (index >= sourceLabels.length) return [];
       const column = pivot.range.startColumn + index;
       return sourceRange(pivot.sheetId, { ...pivot.range, startColumn: column, endColumn: column }).getDisplayValues();
     },
@@ -1096,7 +1112,7 @@ function editPivot(pivot: PivotSpec) {
     const render = () => {
       extra.innerHTML = fields.map((_, index) => `<div class="pivot-extra-row">
         <label>${axis === 'row' ? 'Row' : 'Column'} field ${index + 2}<select data-pivot-${axis}="${index}">
-          <option value="">Select field</option>${fieldOptions}
+          <option value="">Select field</option>${axisFieldOptions()}
         </select></label>
         <button type="button" class="quiet" aria-label="Remove ${axis} field ${index + 2}">Remove</button>
       </div>`).join('');
@@ -1132,7 +1148,7 @@ function editPivot(pivot: PivotSpec) {
       render();
       [...extra.querySelectorAll<HTMLSelectElement>('select')].at(-1)?.focus();
     });
-    return () => {
+    const read = () => {
       const fields = subtotalFields();
       const selected = fields.flatMap(field => {
         const subtotal = settings.get(field);
@@ -1140,9 +1156,10 @@ function editPivot(pivot: PivotSpec) {
       });
       return selected.length ? selected : undefined;
     };
+    return { render, read };
   };
-  const readRowSubtotals = bindAxis('row', extraRows, rowField, pivot.rowSubtotals);
-  const readColumnSubtotals = bindAxis('column', extraColumns, columnField, pivot.columnSubtotals);
+  const rowAxis = bindAxis('row', extraRows, rowField, pivot.rowSubtotals);
+  const columnAxis = bindAxis('column', extraColumns, columnField, pivot.columnSubtotals);
   const extraValues = $('#pivot-extra-values');
   const addValue = $<HTMLButtonElement>('#pivot-add-value');
   const renderMeasures = () => {
@@ -1153,7 +1170,7 @@ function editPivot(pivot: PivotSpec) {
       </div>
       <label>Summarize field ${index + 2} by<select data-value-aggregate>${aggregateOptions}</select></label>
       <label>Show field ${index + 2} values as<select data-value-display>${displayOptions}</select></label>
-      <label hidden>Base field for value ${index + 2}<select data-value-base>${baseFieldOptions}</select></label>
+      <label hidden>Base field for value ${index + 2}<select data-value-base>${baseFieldOptions()}</select></label>
       <label hidden>Base item for value ${index + 2}<select data-value-base-item></select></label>
       <label>Value label ${index + 2} (optional)<input maxlength="255" value="${escape(measure.name ?? '')}"></label>
     </section>`).join('');
@@ -1194,6 +1211,35 @@ function editPivot(pivot: PivotSpec) {
     valueFilters.render();
   };
   renderMeasures();
+  action('#pivot-add-date-group', () => {
+    const source = Number(field('#pivot-group-source').value);
+    const unit = field('#pivot-group-unit').value;
+    if (!groupable.includes(source) || !isPivotDateGroupUnit(unit)) return;
+    const feedback = $('#pivot-date-group-status');
+    feedback.hidden = false;
+    const existing = dateGroups.find(group => group.field === source && group.unit === unit);
+    if (existing) {
+      feedback.textContent = `${existing.name} is already available in the field lists.`;
+      return;
+    }
+    if (dateGroups.length >= maxPivotMeasures) throw new Error(`A PivotTable can have up to ${maxPivotMeasures} grouped date fields.`);
+    const used = new Set([...labels, ...calculations.map(group => group.name)].map(name => name.toLowerCase()));
+    const name = pivotDateGroupName(`${pivotDateGroupUnits[unit]} (${sourceLabels[source]})`, used);
+    const group: PivotDateGroup = { field: source, name, unit };
+    const [plan] = preparePivotDateGroups(data, [group], dateSystem);
+    const { start, end } = plan;
+    dateGroups.push({ ...group, range: { start, end } });
+    dateGroupPlans.push(plan);
+    labels.push(name);
+    categories = groupedPivotRows(data, dateGroups, dateGroupPlans);
+    for (const select of [rowField, columnField, field('#pivot-base-field'), ...extraValues.querySelectorAll<HTMLSelectElement>('[data-value-base]')]) {
+      select.add(new Option(name, String(labels.length - 1)));
+    }
+    rowAxis.render();
+    columnAxis.render();
+    renderFilters();
+    feedback.textContent = `${name} added. Choose it in Rows, Columns, or Report filters.`;
+  });
   action('#pivot-add-value', () => {
     const { field: source, aggregate } = primaryMeasure();
     measures.push({ field: source, aggregate: calculated(source) || aggregate === 'count' ? 'sum' : 'count' });
@@ -1225,8 +1271,8 @@ function editPivot(pivot: PivotSpec) {
       name.addEventListener('input', () => { calculations[index].name = name.value; updateValueSources(); });
       formula.addEventListener('input', () => { calculations[index].formula = formula.value; });
       section.querySelector('button')!.addEventListener('click', () => {
-        const removed = labels.length + index;
-        const fallback = Math.min(1, labels.length - 1);
+        const removed = sourceLabels.length + index;
+        const fallback = Math.min(1, sourceLabels.length - 1);
         const adjust = (field: number) => field === removed ? fallback : field > removed ? field - 1 : field;
         const primary = adjust(Number(valueField.value));
         calculations.splice(index, 1);
@@ -1279,11 +1325,12 @@ function editPivot(pivot: PivotSpec) {
         valuePercentFormat: primary.percentFormat,
         additionalMeasures: measures.length ? measures : undefined,
         calculatedFields: calculations.length ? calculations.map(field => ({ name: field.name.trim(), formula: field.formula.trim() })) : undefined,
+        dateGroups: dateGroups.length ? dateGroups : undefined,
         rowMeasurePosition: measures.length && rowMeasurePosition !== undefined ? Math.min(rowMeasurePosition, rowAxes().length) : undefined,
         columnMeasurePosition: measures.length && columnMeasurePosition !== undefined && columnMeasurePosition < columnAxes().length
           ? columnMeasurePosition : undefined,
-        rowSubtotals: readRowSubtotals(),
-        columnSubtotals: readColumnSubtotals(),
+        rowSubtotals: rowAxis.read(),
+        columnSubtotals: columnAxis.read(),
         rowTotals: $<HTMLInputElement>('#pivot-row-totals').checked,
         columnTotals: $<HTMLInputElement>('#pivot-column-totals').checked,
         errorCaption: showErrorCaption.checked ? errorCaption.value : undefined,

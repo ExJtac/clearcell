@@ -1,6 +1,7 @@
 import type { WorkbookTable } from '../workbook-tables';
 import { DateSystem, type IRange, type IWorkbookData } from '@univerjs/core';
 import { compilePivotCalculations, type PivotCalculatedField } from '../pivot-calculations';
+import { isPivotDateGroup, isPivotDateGroupUnit, pivotDateGroupName, pivotDateGroupUnits, type PivotDateGroup } from '../pivot-date-groups';
 import type { PivotDateFilter } from '../pivot-dates';
 import type JSZip from 'jszip';
 import type { Scalar } from '../analytics';
@@ -14,7 +15,10 @@ import { maxPivotCells, pivotDataFieldExtension, pivotRelativeBaseItems } from '
 import { readPivotFilters } from './advanced-filters';
 import { excelPivotSubtotals } from './subtotals';
 
-type Source = { sheetId: string; range: IRange; fields: Scalar[][]; calculatedFields?: PivotCalculatedField[] };
+type Source = { sheetId: string; range: IRange; fields: Scalar[][]; calculatedFields?: PivotCalculatedField[];
+  dateGroups?: PivotDateGroup[]; axisFields: Map<number, number>; valueFields: Map<number, number> };
+type CacheDateGroup = { base: number; parent?: number; unit?: string; start?: string; end?: string;
+  fixedStart?: true; fixedEnd?: true; labels: (string | null)[] };
 type PivotItem = { cacheIndex: number; hidden: boolean; customCaption: boolean };
 type PivotField = { items: PivotItem[]; multiple: boolean; outline?: boolean; subtotalTop: boolean; defaultSubtotal?: boolean; subtotals: Aggregate[] };
 type PageField = { field: number; selected?: number };
@@ -194,6 +198,11 @@ function axisSubtotals(layout: LayoutPart, fields: number[], items: AxisItems): 
   return subtotals.length ? subtotals : undefined;
 }
 
+function cacheDateSerial(value: string, epoch: number) {
+  const serial = Date.parse(/(?:Z|[+-]\d\d:\d\d)$/i.test(value) ? value : value + 'Z') / 86_400_000 + epoch;
+  return epoch === 25569 && serial < 61 ? serial - 1 : serial;
+}
+
 function sharedValue(entry: XmlTag, epoch: number): Scalar {
   const { tag } = entry;
   const value = tag.attributes.v?.value;
@@ -208,8 +217,8 @@ function sharedValue(entry: XmlTag, epoch: number): Scalar {
       break;
     }
     case 'd': {
-      const serial = Date.parse(/(?:Z|[+-]\d\d:\d\d)$/i.test(value) ? value : value + 'Z') / 86_400_000 + epoch;
-      if (Number.isFinite(serial)) return epoch === 25569 && serial < 61 ? serial - 1 : serial;
+      const serial = cacheDateSerial(value, epoch);
+      if (Number.isFinite(serial)) return serial;
       break;
     }
   }
@@ -223,10 +232,16 @@ async function cacheSource(
   let type: string | undefined;
   let section = '';
   let fieldSection = '';
+  let groupSection = '';
   let unsupported = false;
   const fields: Scalar[][] = [];
   const sourceNames: string[] = [];
   const calculatedFields: PivotCalculatedField[] = [];
+  const fieldNames: string[] = [];
+  const axisFields = new Map<number, number>();
+  const valueFields = new Map<number, number>();
+  const dateFields = new Map<number, CacheDateGroup>();
+  const derived = new Set<number>();
   scanXml(await readPart(zip, path), entry => {
     if (!isPartTag(entry)) return;
     const { tag, depth } = entry;
@@ -242,28 +257,80 @@ async function cacheSource(
     if (depth === 2 && section === 'cacheFields' && tag.local === 'cacheField') {
       const name = decodeXstring(attr('name') ?? '');
       const formula = attr('formula');
-      if (formula !== undefined && disabled(attr('databaseField'))) calculatedFields.push({ name, formula: decodeXstring(formula) });
-      else {
-        if (formula !== undefined || disabled(attr('databaseField')) || calculatedFields.length) unsupported = true;
+      const index = fields.length;
+      fieldNames.push(name);
+      if (disabled(attr('databaseField'))) {
+        if (formula === undefined) derived.add(index);
+        else {
+          valueFields.set(index, sourceNames.length + calculatedFields.length);
+          calculatedFields.push({ name, formula: decodeXstring(formula) });
+        }
+      } else {
+        if (formula !== undefined || calculatedFields.length || derived.size) unsupported = true;
+        axisFields.set(index, sourceNames.length);
+        valueFields.set(index, sourceNames.length);
         sourceNames.push(name);
       }
       fields.push([]);
     }
     if (depth === 3 && section === 'cacheFields') {
       fieldSection = tag.local;
-      if (tag.local === 'fieldGroup') unsupported = true;
+      if (tag.local === 'fieldGroup') dateFields.set(fields.length - 1, {
+        base: Number(attr('base') ?? NaN), parent: attr('par') === undefined ? undefined : Number(attr('par')), labels: [],
+      });
     }
     if (depth === 4 && section === 'cacheFields' && fieldSection === 'sharedItems') fields.at(-1)?.push(sharedValue(entry, epoch));
+    if (section !== 'cacheFields' || fieldSection !== 'fieldGroup') return;
+    const group = dateFields.get(fields.length - 1);
+    if (depth === 4 && group) {
+      groupSection = tag.local;
+      if (tag.local === 'rangePr') {
+        if (group.unit !== undefined || Number(attr('groupInterval') ?? 1) !== 1) unsupported = true;
+        group.unit = attr('groupBy') ?? '';
+        group.start = attr('startDate');
+        group.end = attr('endDate');
+        group.fixedStart = disabled(attr('autoStart')) || undefined;
+        group.fixedEnd = disabled(attr('autoEnd')) || undefined;
+      } else if (tag.local !== 'groupItems') unsupported = true;
+    }
+    if (depth === 5 && group && groupSection === 'groupItems') {
+      const value = attr('v');
+      if (tag.local === 's' && value !== undefined) group.labels.push(decodeXstring(value));
+      else if (tag.local === 'm') group.labels.push(null);
+      else unsupported = true;
+    }
   });
-  supported(type === 'worksheet' && worksheet && !unsupported);
+  supported(type === 'worksheet' && worksheet && !unsupported && [...derived].every(field => dateFields.has(field)));
   const directSheet = worksheet.sheet ? sheetIds.get(worksheet.sheet) : undefined;
   const directRange = parseRange(worksheet.ref);
   const source = directSheet && directRange ? { sheetId: directSheet, range: directRange }
     : worksheet.name ? await tableSource(worksheet.name) : undefined;
   supported(source && source.range.endColumn - source.range.startColumn + 1 === sourceNames.length
-    && calculatedFields.length <= maxPivotMeasures && cellCount(source.range) <= maxPivotCells);
+    && calculatedFields.length <= maxPivotMeasures && dateFields.size <= maxPivotMeasures && cellCount(source.range) <= maxPivotCells);
   compilePivotCalculations(calculatedFields, sourceNames);
-  return { ...source, fields, calculatedFields: calculatedFields.length ? calculatedFields : undefined };
+  const groups: PivotDateGroup[] = [];
+  const taken = new Set([...sourceNames, ...calculatedFields.map(field => field.name)].map(name => name.toLowerCase()));
+  for (const [index, saved] of dateFields) {
+    const { base, parent, unit, start, end, fixedStart, fixedEnd, labels } = saved;
+    if (unit === undefined && !derived.has(index) && Number.isNaN(base) && !labels.length) {
+      supported(parent !== undefined && dateFields.get(parent)?.base === index);
+      continue;
+    }
+    supported(isPivotDateGroupUnit(unit) && start && end && base >= 0 && base < sourceNames.length
+      && Number.isSafeInteger(base) && (derived.has(index) || index === base)
+      && (parent === undefined || parent !== index && dateFields.get(parent)?.base === base));
+    const label = derived.has(index) ? fieldNames[index] : `${pivotDateGroupUnits[unit]} (${sourceNames[base]})`;
+    const name = pivotDateGroupName(label, taken);
+    taken.add(name.toLowerCase());
+    const group = { field: base, name, unit, range: { start: cacheDateSerial(start, epoch), end: cacheDateSerial(end, epoch),
+      fixedStart, fixedEnd, labels: labels.filter(label => label !== null) } };
+    supported(isPivotDateGroup(group, sourceNames.length));
+    axisFields.set(index, sourceNames.length + groups.length);
+    groups.push(group);
+    fields[index] = labels;
+  }
+  return { ...source, fields, axisFields, valueFields,
+    calculatedFields: calculatedFields.length ? calculatedFields : undefined, dateGroups: groups.length ? groups : undefined };
 }
 
 function cacheValue(source: Source, field: number, index: number): Scalar {
@@ -348,26 +415,36 @@ export async function readExcelPivots(zip: JSZip, book: IWorkbookData, tables: W
       supported(!linkedCache || target(path, linkedCache) === cachePath);
       if (!sources.has(cachePath)) sources.set(cachePath, cacheSource(zip, cachePath, sheetIds, tableSource, epoch));
       const source = await sources.get(cachePath)!;
+      const axisField = (field: number) => {
+        const index = source.axisFields.get(field);
+        supported(index !== undefined);
+        return index;
+      };
+      const axisRules = <T extends { field: number }>(rules: T[] | undefined) =>
+        rules?.map(rule => ({ ...rule, field: axisField(rule.field) }));
       const rowTotals = columns.length && layout.colItems.count ? layout.colItems.grand : layout.rowTotals;
       const columnTotals = rows.length && layout.rowItems.count ? layout.rowItems.grand : layout.columnTotals;
       const measureSorts = layout.measureSorts.filter(rule => rule.measure >= 0 && rule.measure < layout.data.length
         && Number.isInteger(rule.measure) && (rows.includes(rule.field) || columns.includes(rule.field)));
       const measures = layout.data.map<PivotMeasure>(({ baseItemIndex, ...measure }) => {
-        if (baseItemIndex === undefined) return measure;
-        if (baseItemIndex === pivotRelativeBaseItems.previous) return { ...measure, baseItem: 'previous' };
-        if (baseItemIndex === pivotRelativeBaseItems.next) return { ...measure, baseItem: 'next' };
-        const field = measure.baseField!;
-        const item = layout.fields[field]?.items[baseItemIndex];
-        const value = item && source.fields[field]?.[item.cacheIndex];
+        const field = source.valueFields.get(measure.field);
+        supported(field !== undefined);
+        const mapped = { ...measure, field, baseField: measure.baseField === undefined ? undefined : axisField(measure.baseField) };
+        if (baseItemIndex === undefined) return mapped;
+        if (baseItemIndex === pivotRelativeBaseItems.previous) return { ...mapped, baseItem: 'previous' };
+        if (baseItemIndex === pivotRelativeBaseItems.next) return { ...mapped, baseItem: 'next' };
+        const native = measure.baseField!;
+        const item = layout.fields[native]?.items[baseItemIndex];
+        const value = item && source.fields[native]?.[item.cacheIndex];
         supported(value !== undefined && !item?.customCaption);
-        return { ...measure, baseItem: { value } };
+        return { ...mapped, baseItem: { value } };
       });
       const pivot: PivotSpec = {
         id: uid(), title: layout.name, sheetId: source.sheetId, range: source.range,
         destination: layout.pages.length && !filterRange(layout, outputRange) ? undefined
           : { sheetId: sheet.sheetId, range: outputRange, filterRange: filterRange(layout, outputRange) },
-        rowField: rows[0] ?? null, additionalRowFields: rows.length > 1 ? rows.slice(1) : undefined,
-        columnField: columns[0] ?? null, additionalColumnFields: columns.length > 1 ? columns.slice(1) : undefined,
+        rowField: rows.length ? axisField(rows[0]) : null, additionalRowFields: rows.length > 1 ? rows.slice(1).map(axisField) : undefined,
+        columnField: columns.length ? axisField(columns[0]) : null, additionalColumnFields: columns.length > 1 ? columns.slice(1).map(axisField) : undefined,
         valueField: measures[0].field, aggregate: measures[0].aggregate, valueName: measures[0].name,
         valueDisplay: measures[0].display,
         valueBaseField: measures[0].baseField,
@@ -375,42 +452,43 @@ export async function readExcelPivots(zip: JSZip, book: IWorkbookData, tables: W
         valuePercentFormat: measures[0].percentFormat,
         additionalMeasures: measures.length > 1 ? measures.slice(1) : undefined,
         calculatedFields: source.calculatedFields,
+        dateGroups: source.dateGroups,
         errorCaption: layout.errorCaption,
         rowMeasurePosition, columnMeasurePosition,
-        rowSubtotals: axisSubtotals(layout, layout.rows, layout.rowItems),
-        columnSubtotals: axisSubtotals(layout, layout.columns, layout.colItems),
-        labelFilters: layout.labelFilters,
-        dateFilters: layout.dateFilters,
-        valueFilters: layout.valueFilters,
-        measureSorts: measureSorts.length ? measureSorts : undefined,
+        rowSubtotals: axisRules(axisSubtotals(layout, layout.rows, layout.rowItems)),
+        columnSubtotals: axisRules(axisSubtotals(layout, layout.columns, layout.colItems)),
+        labelFilters: axisRules(layout.labelFilters),
+        dateFilters: axisRules(layout.dateFilters),
+        valueFilters: axisRules(layout.valueFilters),
+        measureSorts: measureSorts.length ? axisRules(measureSorts) : undefined,
         totals: columnTotals && rowTotals, rowTotals, columnTotals,
       };
-      pivot.reportFilters = reportFilters(layout, source);
-      const pageFields = new Set(pivot.reportFilters?.map(page => page.field));
+      pivot.reportFilters = axisRules(reportFilters(layout, source));
+      const pageFields = new Set(layout.pages.map(page => page.field));
       const axisFields = new Set([...rows, ...columns]);
       const hiddenSourceItems = layout.fields.flatMap((_definition, field) => {
         if (axisFields.has(field) || pageFields.has(field)) return [];
         const items = hiddenValues(layout, source, field);
-        return items?.length ? [{ field, items }] : [];
+        return items?.length ? [{ field: axisField(field), items }] : [];
       });
       if (hiddenSourceItems.length) pivot.hiddenSourceItems = hiddenSourceItems;
       const axisItemOrder = [...axisFields].flatMap(field => {
         const items = layout.fields[field]?.items.filter(item => Number.isSafeInteger(item.cacheIndex) && item.cacheIndex >= 0);
         if (!items?.length || !source.fields[field] || items.some(item => item.cacheIndex >= source.fields[field].length)) return [];
-        return [{ field, items: [...new Set(items.map(item => cacheValue(source, field, item.cacheIndex)))] }];
+        return [{ field: axisField(field), items: [...new Set(items.map(item => cacheValue(source, field, item.cacheIndex)))] }];
       });
       if (axisItemOrder.length) pivot.axisItemOrder = axisItemOrder;
       supported(isPivotLayout(pivot, source.range.endColumn - source.range.startColumn + 1));
-      if (pivot.rowField !== null) pivot.hiddenRows = hiddenValues(layout, source, pivot.rowField);
-      pivot.hiddenRowItems = pivot.additionalRowFields?.flatMap(field => {
+      if (rows.length) pivot.hiddenRows = hiddenValues(layout, source, rows[0]);
+      pivot.hiddenRowItems = rows.length > 1 ? rows.slice(1).flatMap(field => {
         const items = hiddenValues(layout, source, field);
-        return items?.length ? [{ field, items }] : [];
-      });
-      if (pivot.columnField !== null) pivot.hiddenColumns = hiddenValues(layout, source, pivot.columnField);
-      pivot.hiddenColumnItems = pivot.additionalColumnFields?.flatMap(field => {
+        return items?.length ? [{ field: axisField(field), items }] : [];
+      }) : undefined;
+      if (columns.length) pivot.hiddenColumns = hiddenValues(layout, source, columns[0]);
+      pivot.hiddenColumnItems = columns.length > 1 ? columns.slice(1).flatMap(field => {
         const items = hiddenValues(layout, source, field);
-        return items?.length ? [{ field, items }] : [];
-      });
+        return items?.length ? [{ field: axisField(field), items }] : [];
+      }) : undefined;
       pivots.push(pivot);
     } catch {
       omitted++;

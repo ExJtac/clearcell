@@ -247,7 +247,7 @@ export function bindPivotValueFilters({ host, labels, filters, sorts, axisFields
 
 type Options = {
   host: HTMLElement;
-  data: Scalar[][];
+  data: () => readonly Scalar[][];
   labels: string[];
   filters: PivotReportFilter[];
   occupiedFields: () => number[];
@@ -264,7 +264,7 @@ export function bindPivotFilters({ host, data, labels, filters, occupiedFields, 
     if (!textByColumn.has(field)) {
       const formatted = displayNames(field);
       const labels = new Map<Scalar, string>();
-      data.forEach((row, r) => {
+      data().forEach((row, r) => {
         const cell = row[field];
         if (r && cell !== null && cell !== '' && !labels.has(cell)) labels.set(cell, formatted[r]?.[0] || String(cell));
       });
@@ -274,7 +274,7 @@ export function bindPivotFilters({ host, data, labels, filters, occupiedFields, 
   };
   const available = new Map<number, Scalar[]>();
   const values = (filter: PivotReportFilter) => {
-    if (!available.has(filter.field)) available.set(filter.field, pivotItems(data, filter.field));
+    if (!available.has(filter.field)) available.set(filter.field, pivotItems(data(), filter.field));
     const items = available.get(filter.field)!;
     const selection = filter.selection;
     const retained = selection?.mode === 'one' ? [selection.value] : selection?.hidden ?? [];

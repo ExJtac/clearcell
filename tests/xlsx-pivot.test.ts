@@ -1,4 +1,4 @@
-import { CellValueType, DateSystem, numfmt } from '@univerjs/core';
+import { CellValueType, DateSystem, excelDateSerial, numfmt } from '@univerjs/core';
 import ExcelJS from 'exceljs';
 import JSZip from 'jszip';
 import { expect, it, vi } from 'vitest';
@@ -31,6 +31,62 @@ function fixture() {
   };
   return { book, pivot, second, grid };
 }
+
+it('groups native PivotTables into calendar periods without changing the raw dates or calculated measures', async () => {
+  const book = blankWorkbook('Grouped sales');
+  book.dateSystem = DateSystem.Date1904;
+  const [sheetId] = book.sheetOrder;
+  const sheet = book.sheets[sheetId];
+  const date = (year: number, month: number, day: number) => excelDateSerial(new Date(Date.UTC(year, month - 1, day)), book.dateSystem);
+  const start = date(2024, 1, 1);
+  const end = date(2025, 12, 31);
+  const grid = [['Ordered', 'Amount'], [date(2025, 12, 31), 7], [date(2024, 4, 1), 5], [date(2024, 2, 29), 6],
+    [date(2026, 1, 1), 11], [date(2023, 12, 31), 3], [null, 4]];
+  grid.forEach((row, r) => row.forEach((v, c) => {
+    (sheet.cellData![r] ??= {})[c] = { v, ...(r && c === 0 && v !== null ? { s: { n: { pattern: 'yyyy-mm-dd' } } } : {}) };
+  }));
+  const range = { start, end, fixedStart: true, fixedEnd: true } as const;
+  const pivot: PivotSpec = {
+    id: 'periods', title: 'Sales by month and year', sheetId,
+    range: { startRow: 0, endRow: grid.length - 1, startColumn: 0, endColumn: 1 },
+    rowField: 2, columnField: 3, valueField: 2, aggregate: 'sum', totals: true,
+    dateGroups: [
+      { field: 0, name: 'Months', unit: 'months', range },
+      { field: 0, name: 'Years', unit: 'years', range },
+      { field: 0, name: 'Quarters', unit: 'quarters', range },
+    ],
+    calculatedFields: [{ name: 'Double Amount', formula: '=Amount*2' }],
+    reportFilters: [{ field: 4, selection: { mode: 'many', hidden: ['Qtr2'] } }],
+  };
+  const result = buildPivot(grid, pivot, book.dateSystem);
+  expect(result).toEqual([
+    ['Months', '<1/1/2024', '2024', '2025', '>12/31/2025', '(blank)', 'Grand total'],
+    ['<1/1/2024', 6, null, null, null, null, 6],
+    ['Feb', null, 12, null, null, null, 12],
+    ['Dec', null, null, 14, null, null, 14],
+    ['>12/31/2025', null, null, null, 22, null, 22],
+    ['(blank)', null, null, null, null, 8, 8],
+    ['Grand total', 6, 12, 14, 22, 8, 62],
+  ]);
+  const bytes = await exportXlsx(book, undefined, [pivot]);
+  const zip = await JSZip.loadAsync(bytes);
+  const definition = await zip.file('xl/pivotCache/pivotCacheDefinition1.xml')!.async('string');
+  expect(definition).toContain('<fieldGroup par="4"/>');
+  expect(definition).toContain('<rangePr groupBy="months" startDate="2024-01-01T00:00:00" endDate="2025-12-31T00:00:00" autoStart="0" autoEnd="0"/>');
+  expect(definition).toContain('<d v="2024-02-29T00:00:00"/>');
+  const layout = await zip.file('xl/pivotTables/pivotTable1.xml')!.async('string');
+  expect(layout).toContain('<rowFields count="1"><field x="3"/></rowFields>');
+  expect(layout).toContain('<colFields count="1"><field x="4"/></colFields>');
+  expect(layout).toContain('<pageField fld="5"');
+  expect(layout).toContain('name="Sum of Double Amount" fld="2"');
+  const imported = await importXlsx(bytes, 'grouped-dates.xlsx');
+  if (!imported.ok) throw new Error(imported.error);
+  expect(imported.value.pivots).toHaveLength(1);
+  const copy = imported.value.pivots![0];
+  expect(copy).toMatchObject({ rowField: 2, columnField: 3, valueField: 2, reportFilters: pivot.reportFilters, dateGroups: pivot.dateGroups });
+  expect(buildPivot(grid, copy, book.dateSystem)).toEqual(result);
+  expect(parseDocument(JSON.stringify(imported.value))).toMatchObject({ ok: true });
+});
 
 it('writes more than one editable PivotTable with source references, cache records, and actual worksheet values', async () => {
   const { book, pivot, second } = fixture();
