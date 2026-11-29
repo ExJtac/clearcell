@@ -17,8 +17,9 @@ function compressed(data: number[]) {
 }
 
 const moduleName = 'Sales';
-const source = 'Attribute VB_Name = "Sales"\r\nSub Update()\r\nRange("B2").Value = "Café"\r\nEnd Sub\r\n';
+const source = 'Attribute VB_Name = "Sales"\r\nSub Update()\r\nCall Rates.Fill()\r\nRange("B2").Value = Range("B2").Value & "é"\r\nEnd Sub\r\n';
 const objectSource = 'Attribute VB_Name = "Feuille"\r\n';
+const helperSource = 'Attribute VB_Name = "Rates"\r\nOption Private Module\r\nPublic Sub Fill()\r\nRange("B2").Value = "Caf"\r\nEnd Sub\r\n';
 
 function moduleRecord(name: string, stream: string, offset: number, type: number) {
   return [
@@ -38,9 +39,10 @@ function fixture(sourceOffset = 3) {
     ...record(0x0003, word(1252)), ...record(0x0004, encoded('VBAProject')),
     ...record(0x0005), ...record(0x0040), ...record(0x0006), ...record(0x003d),
     ...record(0x0007, long(0)), ...record(0x0008, long(0)), ...record(0x0009, long(1)), ...word(0),
-    ...record(0x000f, word(2)), ...record(0x0013, word(0)),
+    ...record(0x000f, word(3)), ...record(0x0013, word(0)),
     ...moduleRecord(moduleName, 'Ventes', sourceOffset, 0x0021),
     ...moduleRecord('Feuille', 'Feuille', 0, 0x0022),
+    ...moduleRecord('Rates', 'Rates', 0, 0x0021),
     ...record(0x0010),
   ]);
   const moduleBytes = [0x41, 0x01, 0xb0, ...compressed(encoded(source))];
@@ -95,7 +97,8 @@ function fixture(sourceOffset = 3) {
   entry(1, 'VBA', 1, { child: 2 });
   miniStreamEntry(2, 'dir', dir, 3);
   miniStreamEntry(3, 'Ventes', moduleBytes, 4);
-  miniStreamEntry(4, 'Feuille', objectBytes);
+  miniStreamEntry(4, 'Feuille', objectBytes, 5);
+  miniStreamEntry(5, 'Rates', compressed(encoded(helperSource)));
   return bytes;
 }
 
@@ -103,14 +106,15 @@ function project(bytes: Buffer): VbaProject {
   return { project: bytes.toString('base64'), signatures: [], workbookCodeName: 'ThisWorkbook', sheetCodeNames: {} };
 }
 
-it('reads mini streams by module offset and declared code page, then runs a standard module', () => {
+it('reads embedded modules and executes a qualified call using the project’s declared code page', () => {
   const modules = readEmbeddedModules(project(fixture()));
   expect(modules.map(({ name, kind }) => ({ name, kind }))).toEqual([
-    { name: moduleName, kind: 'standard' }, { name: 'Feuille', kind: 'object' },
+    { name: moduleName, kind: 'standard' }, { name: 'Feuille', kind: 'object' }, { name: 'Rates', kind: 'standard' },
   ]);
   expect(modules[1].readSource()).toBe(objectSource);
   expect(modules[0].readSource()).toBe(source);
-  const { writes } = runVba(modules[0].readSource(), 'Update', { rows: 10, columns: 10, read: () => ({ value: null }) });
+  const { writes } = runVba({ entry: moduleName, modules: modules.filter(module => module.kind === 'standard') },
+    'Update', { rows: 10, columns: 10, read: () => ({ value: null }) });
   expect(writes).toEqual([{ row: 1, column: 1, kind: 'value', value: 'Café' }]);
 });
 

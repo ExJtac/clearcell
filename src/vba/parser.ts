@@ -18,9 +18,10 @@ export type Statement = { line: number } & (
   | { kind: 'for'; name: string; start: Expression; end: Expression; step?: Expression; body: Statement[] }
   | { kind: 'do'; before?: Test; after?: Test; body: Statement[] }
   | { kind: 'exit'; scope: 'sub' | 'for' | 'do' }
-  | { kind: 'call'; name: string }
+  | { kind: 'call'; name: string; module?: string }
 );
-export type Program = { explicit: boolean; procedures: Map<string, Statement[]> };
+type Procedure = { private: boolean; body: Statement[] };
+export type Program = { explicit: boolean; procedures: Map<string, Procedure> };
 
 type Token = { kind: 'word' | 'number' | 'text' | 'symbol' | 'end' | 'eof'; text: string; line: number };
 
@@ -79,28 +80,30 @@ class Parser {
   constructor(private readonly tokens: Token[]) {}
 
   parse(): Program {
-    const procedures = new Map<string, Statement[]>();
+    const procedures = new Map<string, Procedure>();
     this.separators();
-    while (this.match('attribute')) this.attribute();
-    const explicit = this.match('option');
-    if (explicit) {
-      this.expect('explicit');
+    let explicit = false;
+    while (this.at('attribute', 'option')) {
+      if (this.match('attribute')) { this.attribute(); continue; }
+      this.expect('option');
+      if (this.match('explicit')) explicit = true;
+      else { this.expect('private'); this.expect('module'); }
       this.end();
     }
     while (this.peek().kind !== 'eof') {
       if (this.match('attribute')) { this.attribute(); continue; }
-      this.match('public', 'private');
+      const privateScope = this.match('private');
+      if (!privateScope) this.match('public');
       this.expect('sub');
       const name = this.word();
-      this.expect('(');
-      this.expect(')');
+      if (this.match('(')) this.expect(')');
       this.end();
       const body = this.block('end');
       this.expect('end');
       this.expect('sub');
       this.end();
       if (procedures.has(name)) this.fail(`Duplicate procedure "${name}".`);
-      procedures.set(name, body);
+      procedures.set(name, { private: privateScope, body });
     }
     if (!procedures.size) this.fail('Enter a Sub procedure.');
     return { explicit, procedures };
@@ -240,18 +243,14 @@ class Parser {
       }
       this.fail(`Exit ${scope} has no matching block.`);
     }
-    if (this.match('call')) {
-      const name = this.word();
-      if (this.match('(')) this.expect(')');
-      return { line, kind: 'call', name };
-    }
+    if (this.match('call')) return this.call(line, this.word());
     this.match('let');
     const name = this.word();
     let target: Variable | CellRef = { kind: 'variable', name };
     if (name !== 'cells' && name !== 'range' && name !== 'activecell' && !this.at('=')) {
-      if (this.match('(')) this.expect(')');
+      const call = this.call(line, name);
       if (this.peek().kind === 'end' || this.peek().kind === 'eof' || this.at('else')) {
-        return { line, kind: 'call', name };
+        return call;
       }
       this.fail('Expected an assignment or a parameterless Sub call.');
     }
@@ -266,6 +265,13 @@ class Parser {
     }
     this.expect('=');
     return { line, kind: 'assign', target, value: this.expression() };
+  }
+
+  private call(line: number, first: string): Statement {
+    const qualified = this.match('.');
+    const name = qualified ? this.word() : first;
+    if (this.match('(')) this.expect(')');
+    return { line, kind: 'call', name, module: qualified ? first : undefined };
   }
 
   private arguments() {
@@ -336,6 +342,12 @@ class Parser {
 export function parseVba(source: string): Program {
   if (source.length > 65_536) throw new Error('VBA source must be at most 65,536 characters.');
   return new Parser(tokenize(source)).parse();
+}
+
+export function publicSubNames(source: string): Set<string> {
+  // Discover declarations without parsing unrelated VBA statements.
+  const headers = /^[ \t]*(?:public[ \t]+)?(?:static[ \t]+)?sub[ \t]+([a-z_][a-z\d_]*)\b/gim;
+  return new Set(Array.from(source.matchAll(headers), ([, name]) => name.toLowerCase()));
 }
 
 export function isProcedureName(name: string): boolean {

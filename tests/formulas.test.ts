@@ -124,12 +124,17 @@ it('applies VBA results as one undoable editor command and leaves the sheet unto
   const book = api.createWorkbook(blankWorkbook());
   const sheet = book.getActiveSheet();
   sheet.getRange('A1:A2').setValues([[10], [20]]);
-  const macro = `Sub AddTotal()
+  const macro = { entry: 'Totals', modules: [
+    { name: 'Totals', readSource: () => `Sub AddTotal()
 Range("A1").Value2 = 12
 Range("B1").Formula = "=SUM(A1:A2)"
+Call Output.Labels()
+End Sub` },
+    { name: 'Output', readSource: () => `Sub Labels()
 Range("C1").Value = "=literal"
 Range("D1").Value = True
-End Sub`;
+End Sub` },
+  ] };
   expect(runWorksheetMacro(api, sheet, macro, 'AddTotal')).toBe(4);
   await expect.poll(() => sheet.getRange('B1').getValue()).toBe(32);
   expect(sheet.getRange('C1').getValue()).toBe('=literal');
@@ -141,7 +146,11 @@ End Sub`;
   await expect.poll(() => sheet.getRange('A1').getValue()).toBe(10);
   expect(sheet.getRange('B1').getFormula()).toBe('');
   expect(sheet.getRange('C1').getValue()).toBeNull();
-  expect(() => runWorksheetMacro(api, sheet, 'Sub Broken()\nRange("A1").Value = 8\nRange("A2").Value = 1 / 0\nEnd Sub', 'Broken'))
+  const broken = { entry: 'Totals', modules: [
+    { name: 'Totals', readSource: () => 'Sub Broken()\nRange("A1").Value = 8\nOutput.Fail\nEnd Sub' },
+    { name: 'Output', readSource: () => 'Sub Fail()\nRange("A2").Value = 1 / 0\nEnd Sub' },
+  ] };
+  expect(() => runWorksheetMacro(api, sheet, broken, 'Broken'))
     .toThrow('Division by zero');
   expect(sheet.getRange('A1:A2').getValues()).toEqual([[10], [20]]);
   await book.getWorkbookPermission().setReadOnly();

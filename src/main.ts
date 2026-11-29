@@ -43,6 +43,7 @@ import { bindPivotFilters } from './pivot-filters-ui';
 import { aggregates, buildPivot, maxPivotMeasures, type Aggregate, type PivotMeasure, type PivotSpec } from './pivot';
 import { isProcedureName, parseVba } from './vba/parser';
 import type { EmbeddedModule } from './vba/project';
+import type { MacroSource } from './vba/runtime';
 import { ClearcellValidationPlugin } from './validation';
 import { ChangeWorkbookTables, ClearcellTablesPlugin, WorkbookTableService, type WorkbookTable } from './workbook-tables';
 import { showPrintSetup } from './print-ui';
@@ -1237,7 +1238,7 @@ function downloadVbaSource(name: string, source: string, extension: 'bas' | 'txt
   download(source.replace(/\r\n|[\r\n]/g, '\r\n'), `${safeName}.${extension}`, 'text/plain;charset=utf-8');
 }
 
-async function runMacro(button: HTMLButtonElement, source: string, procedure: string) {
+async function runMacro(button: HTMLButtonElement, source: MacroSource, procedure: string) {
   const book = workbook();
   const sheet = book.getActiveSheet();
   button.disabled = true;
@@ -1313,7 +1314,12 @@ function showEmbeddedModules(modules: EmbeddedModule[]) {
       const status = $('#embedded-run-error');
       status.hidden = true;
       try {
-        const count = await runMacro($('#embedded-run'), source, $<HTMLSelectElement>('#embedded-procedure').value);
+        const project = {
+          entry: module.name,
+          modules: modules.filter(item => item.kind === 'standard')
+            .map(item => item === module ? { name: item.name, readSource: () => source } : item),
+        };
+        const count = await runMacro($('#embedded-run'), project, $<HTMLSelectElement>('#embedded-procedure').value);
         if (count !== undefined && status.isConnected) dialog.close();
       } catch (reason) {
         status.textContent = reason instanceof Error ? reason.message : String(reason);

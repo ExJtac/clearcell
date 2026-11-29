@@ -1,4 +1,4 @@
-import { parseVba, type CellRef, type Expression, type ScalarType, type Statement, type Value } from './parser';
+import { parseVba, publicSubNames, type CellRef, type Expression, type Program, type ScalarType, type Statement, type Value } from './parser';
 import { translateR1C1 } from './r1c1';
 
 import type { WorksheetWrite as MacroWrite } from '../worksheet-writes';
@@ -11,6 +11,9 @@ export type SheetInput = {
   read: (row: number, column: number) => { value: Value; formula?: string };
 };
 type Local = { type: ScalarType; value: Value };
+type MacroModule = { name: string; readSource: () => string };
+export type MacroSource = string | { entry: string; modules: readonly MacroModule[] };
+type LoadedModule = { definition: MacroModule; source?: string; publicSubs?: Set<string>; program?: Program };
 type Exit = 'sub' | 'for' | 'do';
 const maxWork = 30_000;
 const maxWrites = 10_000;
@@ -146,10 +149,23 @@ function parseAddress(address: string): Cell {
   return { row: Number(match[2]) - 1, column: column - 1 };
 }
 
-export function runVba(source: string, procedure: string, sheet: SheetInput) {
-  const program = parseVba(source);
+export function runVba(source: MacroSource, procedure: string, sheet: SheetInput) {
+  const definitions = typeof source === 'string' ? [{ name: '', readSource: () => source }] : source.modules;
+  const modules = new Map<string, LoadedModule>();
+  for (const definition of definitions) {
+    const key = definition.name.toLowerCase();
+    if (modules.has(key)) throw new Error(`Duplicate VBA module "${definition.name}".`);
+    modules.set(key, { definition });
+  }
+  function requireModule(name: string): LoadedModule {
+    const module = modules.get(name.toLowerCase());
+    if (!module) throw new Error(`VBA module "${name}" was not found.`);
+    return module;
+  }
+  const entry = requireModule(typeof source === 'string' ? '' : source.entry);
+
   const writes = new Map<string, MacroWrite>();
-  const callStack = new Set<string>();
+  const callStack: { name: string; module: LoadedModule; program: Program }[] = [];
   let remaining = maxWork;
   let selection: [Cell, Cell] | undefined;
 
@@ -189,7 +205,7 @@ export function runVba(source: string, procedure: string, sheet: SheetInput) {
   function localValue(locals: Map<string, Local>, name: string): Local {
     const found = locals.get(name);
     if (found) return found;
-    if (program.explicit) throw new Error(`Variable "${name}" is undeclared.`);
+    if (callStack.at(-1)?.program.explicit) throw new Error(`Variable "${name}" is undeclared.`);
     const local: Local = { type: 'variant', value: null };
     locals.set(name, local);
     return local;
@@ -280,7 +296,7 @@ export function runVba(source: string, procedure: string, sheet: SheetInput) {
       case 'clear': write(statement.target, null, locals); return;
       case 'select': selection = cells(statement.target, locals); return;
       case 'exit': return statement.scope;
-      case 'call': run(statement.name); return;
+      case 'call': run(statement.name, statement.module); return;
       case 'if': {
         const chosen = statement.branches.find(branch => logical(value(branch.test)));
         return execute(chosen?.body ?? statement.fallback, locals);
@@ -335,18 +351,52 @@ export function runVba(source: string, procedure: string, sheet: SheetInput) {
     }
   }
 
-  function run(name: string) {
+  function read(module: LoadedModule): string {
+    return module.source ??= module.definition.readSource();
+  }
+
+  function compile(module: LoadedModule): Program {
+    return module.program ??= parseVba(read(module));
+  }
+
+  function resolve(name: string, caller: LoadedModule, qualifier?: string): LoadedModule {
+    if (qualifier) return requireModule(qualifier);
+    if (compile(caller).procedures.has(name)) return caller;
+    let match: LoadedModule | undefined;
+    for (const candidate of modules.values()) {
+      if (candidate === caller) continue;
+      const publicSubs = candidate.publicSubs ??= publicSubNames(read(candidate));
+      if (!publicSubs.has(name)) continue;
+      if (match) throw new Error(`Sub "${name}" is ambiguous. Specify its module name.`);
+      match = candidate;
+    }
+    return match ?? caller;
+  }
+
+  function run(name: string, qualifier?: string) {
     const key = name.toLowerCase();
-    const body = program.procedures.get(key);
-    if (!body) throw new Error(`Sub "${name}" was not found.`);
-    if (callStack.has(key) || callStack.size >= 50) throw new Error('Recursive or excessively nested VBA calls are unsupported.');
-    callStack.add(key);
-    const locals = new Map<string, Local>();
+    const caller = callStack.at(-1)?.module;
+    const module = caller ? resolve(key, caller, qualifier) : entry;
     try {
-      declare(body, locals);
-      execute(body, locals);
-    } finally {
-      callStack.delete(key);
+      const program = compile(module);
+      const procedure = program.procedures.get(key);
+      if (!procedure) throw new Error(`Sub "${name}" was not found.`);
+      if (procedure.private && caller && module !== caller) throw new Error(`Sub "${name}" is private to its module.`);
+      if (callStack.length >= 50 || callStack.some(frame => frame.module === module && frame.name === key)) {
+        throw new Error('Recursive or excessively nested VBA calls are unsupported.');
+      }
+      callStack.push({ name: key, module, program });
+      try {
+        const locals = new Map<string, Local>();
+        declare(procedure.body, locals);
+        execute(procedure.body, locals);
+      } finally {
+        callStack.pop();
+      }
+    } catch (reason) {
+      if (module === caller || !module.definition.name || !(reason instanceof Error)) throw reason;
+      if (reason.message.includes(' [VBA module ')) throw reason;
+      throw new Error(`${reason.message} [VBA module ${module.definition.name}]`, { cause: reason });
     }
   }
 

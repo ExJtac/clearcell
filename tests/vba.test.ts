@@ -59,6 +59,61 @@ End Sub`;
   ]);
 });
 
+const moduleWith = (name: string, source: string) => ({ name, readSource: () => source });
+
+it('runs qualified and local calls with separate module options and shared staged writes', () => {
+  const modules = [
+    moduleWith('Start', `Option Explicit
+Sub Adjust()
+Dim subtotal As Long
+Call rates.Fill()
+subtotal = Range("B1").Value
+LocalCopy
+Range("B3").Value = subtotal + Range("B2").Value
+End Sub
+Private Sub LocalCopy
+Range("B2").Value = Range("B1").Value + 1
+End Sub`),
+    moduleWith('Rates', `Option Private Module
+Public Sub Fill()
+factor = 5
+Range("B1").Value = 3 * factor
+End Sub`),
+    { name: 'Unused', readSource: () => { throw new Error('This module should stay unread.'); } },
+  ];
+  expect(runVba({ entry: 'START', modules }, 'Adjust', sheet).writes).toEqual([
+    { row: 0, column: 1, kind: 'value', value: 15 },
+    { row: 1, column: 1, kind: 'value', value: 16 },
+    { row: 2, column: 1, kind: 'value', value: 31 },
+  ]);
+  expect(() => runVba({ entry: 'Start', modules: [moduleWith('Start',
+    'Option Explicit\nSub Adjust()\nRates.Fill\nundeclared = 1\nEnd Sub'), modules[1]] }, 'Adjust', sheet))
+    .toThrow(/Line 4: Variable "undeclared" is undeclared/);
+});
+
+it('resolves unqualified public calls while ignoring unrelated unsupported code', () => {
+  const modules = [
+    moduleWith('Start', 'Sub Adjust()\nUpdate\nEnd Sub'),
+    moduleWith('Old', 'Private Sub Update()\nRange("B1").Value = 8\nEnd Sub\nPublic Function Unsupported(ByRef arg, ParamArray extra())'),
+    moduleWith('Rates', 'Sub Update()\nRange("B1").Value = 17\nEnd Sub'),
+  ];
+  expect(runVba({ entry: 'Start', modules }, 'Adjust', sheet).writes).toEqual([
+    { row: 0, column: 1, kind: 'value', value: 17 },
+  ]);
+  expect(() => runVba({
+    entry: 'Start', modules: [...modules, moduleWith('New', 'Public Sub Update()\nEnd Sub')],
+  }, 'Adjust', sheet)).toThrow('Sub "update" is ambiguous');
+});
+
+it.each([
+  ['Call Helpers.Hidden()', 'Private Sub Hidden()\nEnd Sub', 'is private'],
+  ['Helpers.Work', 'Public Sub Work()\nStart.Adjust\nEnd Sub', 'Recursive'],
+  ['Helpers.Work', 'Public Sub Work()\nRange("B1").Value = 1 / 0\nEnd Sub', 'Line 2: Division by zero. [VBA module Helpers]'],
+])('rejects embedded macro call %s when it should fail', (call, helper, error) => {
+  const modules = [moduleWith('Start', `Sub Adjust()\n${call}\nEnd Sub`), moduleWith('Helpers', helper)];
+  expect(() => runVba({ entry: 'Start', modules }, 'Adjust', sheet)).toThrow(error);
+});
+
 it.each([
   ['Range("A1").Value = 1 / 0', 'Division by zero'],
   ['Range("A501").Value = 1', 'outside the active worksheet'],

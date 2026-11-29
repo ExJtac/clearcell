@@ -2,9 +2,9 @@ import { CellValueType } from '@univerjs/core';
 import type { FUniver } from '@univerjs/core/facade';
 import { applyWorksheetWrites } from '../worksheet-writes';
 import type { FWorksheet } from '@univerjs/sheets/facade';
-import { runVba } from './runtime';
+import { runVba, type MacroSource } from './runtime';
 
-export function runWorksheetMacro(api: FUniver, sheet: FWorksheet, source: string, procedure: string): number {
+export function runWorksheetMacro(api: FUniver, sheet: FWorksheet, source: MacroSource, procedure: string): number {
   const active = sheet.getActiveCell();
   const { writes, selection } = runVba(source, procedure, {
     activeCell: active ? { row: active.getRow(), column: active.getColumn() } : undefined,

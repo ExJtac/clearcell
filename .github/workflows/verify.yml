@@ -27,7 +27,7 @@ jobs:
       - name: Test desktop renderer in a virtual display
         if: runner.os == 'Linux'
         run: |
-          electron_dir="$(node -p 'require("node:path").dirname(require("electron"))')"
+          electron_dir="$(node -e 'console.log = console.error; process.stdout.write(require("node:path").dirname(require("electron")))')"
           sudo chown root:root "$electron_dir/chrome-sandbox"
           sudo chmod 4755 "$electron_dir/chrome-sandbox"
           xvfb-run --auto-servernum npm run test:desktop
