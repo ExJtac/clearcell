@@ -1,5 +1,5 @@
 import { createUniver, LocaleType, mergeLocales } from '@univerjs/presets';
-import { CellValueType, CommandType, DataValidationErrorStyle, type ICellData, type IRange, type IWorksheetData } from '@univerjs/core';
+import { CellValueType, CommandType, DataValidationErrorStyle, IResourceManagerService, type ICellData, type IRange, type IWorksheetData } from '@univerjs/core';
 import { CalculationMode } from '@univerjs/sheets-formula';
 import { deserializeRangeWithSheet, isReferenceStringWithEffectiveColumn } from '@univerjs/engine-formula';
 import { UniverSheetsCorePreset } from '@univerjs/preset-sheets-core';
@@ -10,7 +10,7 @@ import { UniverSheetsSortPreset } from '@univerjs/preset-sheets-sort';
 import SortEn from '@univerjs/preset-sheets-sort/locales/en-US';
 import { SheetDataValidationModel, UniverSheetsDataValidationPreset } from '@univerjs/preset-sheets-data-validation';
 import ValidationEn from '@univerjs/preset-sheets-data-validation/locales/en-US';
-import { UniverSheetsConditionalFormattingPreset } from '@univerjs/preset-sheets-conditional-formatting';
+import { SHEET_CONDITIONAL_FORMATTING_PLUGIN, UniverSheetsConditionalFormattingPreset } from '@univerjs/preset-sheets-conditional-formatting';
 import ConditionalEn from '@univerjs/preset-sheets-conditional-formatting/locales/en-US';
 import { UniverSheetsFindReplacePreset } from '@univerjs/preset-sheets-find-replace';
 import FindEn from '@univerjs/preset-sheets-find-replace/locales/en-US';
@@ -126,13 +126,20 @@ async function openDocument(document: Document) {
   const old = univerAPI.getActiveWorkbook();
   if (old?.getId() === document.workbook.id) { closePanel(); return; }
   loading = true;
+  const data = document.workbook;
+  // Univer clears its conditional-formatting calculation cache when any workbook closes.
+  // Load these rules after closing the previous workbook so its cleanup keeps the new rules intact.
+  const deferred = old ? data.resources?.find(item => item.name === SHEET_CONDITIONAL_FORMATTING_PLUGIN) : undefined;
   let book;
-  try { book = univerAPI.createWorkbook(document.workbook); }
+  try {
+    book = univerAPI.createWorkbook(deferred ? { ...data, resources: data.resources?.filter(item => item !== deferred) } : data);
+  }
   catch (reason) { loading = false; throw reason; }
   subscription?.dispose();
   liveTables?.dispose();
   validationSelection?.dispose();
   if (old) univerAPI.disposeUnit(old.getId());
+  if (deferred) univer.__getInjector().get(IResourceManagerService).loadResources(book.getId(), [deferred]);
   current = document; version++; dirty = false;
   nameInput.value = document.workbook.name;
   $('#notice').hidden = !document.warnings.length;

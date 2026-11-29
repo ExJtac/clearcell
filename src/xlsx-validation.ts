@@ -1,7 +1,7 @@
-import { CellValueType, numfmt, DataValidationErrorStyle, DataValidationImeMode, DataValidationOperator, DataValidationRenderMode, DataValidationType, RANGE_TYPE, type IRange, type ISheetDataValidationRule, type IWorkbookData } from '@univerjs/core';
+import { CellValueType, numfmt, DataValidationErrorStyle, DataValidationImeMode, DataValidationOperator, DataValidationRenderMode, DataValidationType, type ISheetDataValidationRule, type IWorkbookData } from '@univerjs/core';
 import { deserializeListOptions, serializeListOptions } from '@univerjs/sheets';
 import JSZip from 'jszip';
-import { addRootChildren, cellReference, decodeXstring, isPartTag, maxColumns, maxRows, parseRange, readPart, reference, scanXml, worksheetParts, xmlText, xstring, type XmlTag } from './xlsx-package';
+import { addRootChildren, cellReference, decodeXstring, isPartTag, maxColumns, maxRows, parseSqref, readPart, scanXml, sqrefRange, worksheetParts, xmlText, xstring, type XmlTag } from './xlsx-package';
 
 const resourceName = 'SHEET_DATA_VALIDATION_PLUGIN';
 const x14 = 'http://schemas.microsoft.com/office/spreadsheetml/2009/9/main';
@@ -24,15 +24,6 @@ const between = (operator: string | undefined) => operator === DataValidationOpe
 type Rules = Record<string, ISheetDataValidationRule[]>;
 type ExcelRule = { attributes: Record<string, string>; formula1?: string; formula2?: string; sqref?: string; list?: string };
 
-function validationRange(token: string): IRange | undefined {
-  const range = parseRange(token);
-  if (!range) return undefined;
-  const allRows = range.startRow === 0 && range.endRow === maxRows - 1;
-  const allColumns = range.startColumn === 0 && range.endColumn === maxColumns - 1;
-  if (allRows || allColumns) range.rangeType = allRows && allColumns ? RANGE_TYPE.ALL : allRows ? RANGE_TYPE.COLUMN : RANGE_TYPE.ROW;
-  return range;
-}
-
 function editorFormula(formula: string | undefined, type: string) {
   const content = formula?.trim();
   if (!content) return undefined;
@@ -48,15 +39,15 @@ function editorRule({ attributes, sqref, formula1, formula2, list }: ExcelRule):
   const operator = attributes.operator ?? DataValidationOperator.BETWEEN;
   const usesOperator = type !== NONE && type !== LIST && type !== CUSTOM;
   if (!excelTypes.has(type) || (usesOperator && !operators.has(operator))) return undefined;
-  const ranges = sqref?.trim().split(/\s+/).map(validationRange);
-  if (!ranges?.length || ranges.some(range => !range)) return undefined;
+  const ranges = parseSqref(sqref);
+  if (!ranges) return undefined;
   const flag = (name: string) => attributes[name] === '1' || attributes[name] === 'true';
   const first = type === LIST && list !== undefined ? editorFormula(list, type) ?? editorFormula(formula1, type) : editorFormula(formula1, type);
   const second = usesOperator && between(operator) ? editorFormula(formula2, type) : undefined;
   if ((type !== NONE && !first) || (usesOperator && between(operator) && !second)) return undefined;
   const mode = Object.hasOwn(imeModes, attributes.imeMode) ? imeModes[attributes.imeMode as keyof typeof imeModes] : undefined;
   return {
-    uid: crypto.randomUUID(), type: type === NONE ? ANY : type, ranges: ranges as IRange[],
+    uid: crypto.randomUUID(), type: type === NONE ? ANY : type, ranges,
     ...(usesOperator ? { operator: operator as DataValidationOperator } : {}),
     ...(first && type !== NONE ? { formula1: first } : {}), ...(second ? { formula2: second } : {}),
     allowBlank: flag('allowBlank'), showInputMessage: flag('showInputMessage'), showErrorMessage: flag('showErrorMessage'),
@@ -173,22 +164,6 @@ export function prepareExcelValidation(book: IWorkbookData): IWorkbookData {
   return { ...book, sheets, sheetOrder, resources: book.resources?.map(item => item.name === resourceName ? { ...item, data: JSON.stringify(rules) } : item) };
 }
 
-function excelRange(range: IRange) {
-  const cols = range.rangeType === RANGE_TYPE.COLUMN || range.rangeType === RANGE_TYPE.ALL;
-  const rows = range.rangeType === RANGE_TYPE.ROW || range.rangeType === RANGE_TYPE.ALL;
-  const startRow = cols ? 0 : range.startRow;
-  const endRow = cols ? maxRows - 1 : range.endRow;
-  const startColumn = rows ? 0 : range.startColumn;
-  const endColumn = rows ? maxColumns - 1 : range.endColumn;
-  if (![startRow, endRow, startColumn, endColumn].every(Number.isInteger)
-    || startRow < 0 || startColumn < 0 || endRow < startRow || endColumn < startColumn
-    || endRow >= maxRows || endColumn >= maxColumns) {
-    throw new Error('A data validation rule uses a range outside Excel’s worksheet limits.');
-  }
-  const addresses = reference({ startRow, endRow, startColumn, endColumn }).split(':');
-  return addresses[0] === addresses[1] ? addresses[0] : addresses.join(':');
-}
-
 function excelFormula(value: string | undefined, type: string, dateSystem: IWorkbookData['dateSystem']) {
   if (!value) return undefined;
   if (value.startsWith('=')) return value.slice(1);
@@ -210,7 +185,7 @@ function serializeRule(rule: ISheetDataValidationRule, dateSystem: IWorkbookData
     ? type === WHOLE || type === DECIMAL ? '-9.99999999999999E+307' : '0'
     : excelFormula(rule.formula1, type, dateSystem);
   const f2 = between(operator) ? excelFormula(rule.formula2, type, dateSystem) : undefined;
-  const sqref = rule.ranges.map(excelRange).join(' ');
+  const sqref = rule.ranges.map(sqrefRange).join(' ');
   if ((type !== NONE && !f1) || (between(operator) && !f2)) {
     throw new Error(`Complete the validation criteria for ${sqref} before exporting to Excel.`);
   }

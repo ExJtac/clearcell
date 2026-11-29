@@ -190,7 +190,7 @@ app.once('browser-window-created', (_event, window) => {
       })()`, true);
       if (solver !== 'Optimal solution · Objective 24') throw new Error(`Unexpected Solver result: ${solver}`);
       await testValidation(window);
-      console.log(`Desktop startup, IndexedDB, Goal Seek, live data tables, scenario summaries, Solver, validation, and charts passed on ${process.platform}.`);
+      console.log(`Desktop startup, IndexedDB, Goal Seek, live data tables, scenario summaries, Solver, validation, charts, and conditional formatting passed on ${process.platform}.`);
       clearTimeout(timeout);
       app.exit(0);
     } catch (error) {
@@ -230,10 +230,16 @@ async function testValidation(window) {
     workbook: {
       id: 'validation-smoke', name: 'Validation smoke', appVersion: '1.6.2', locale: 'enUS', styles: {}, sheetOrder: ['orders', 'options'],
       sheets: {
-        orders: { id: 'orders', name: 'Orders', rowCount: 1000, columnCount: 52, cellData: { 0: { 0: { v: 'Quantity' }, 1: { v: 'Time' }, 2: { v: 'Plan' } } } },
+        orders: { id: 'orders', name: 'Orders', rowCount: 1000, columnCount: 52, cellData: { 0: { 0: { v: 'Quantity' }, 1: { v: 'Time' }, 2: { v: 'Plan' }, 3: { v: 'Score' } } } },
         options: { id: 'options', name: 'Options', rowCount: 1000, columnCount: 52, cellData: { 0: { 0: { v: 'Basic' } }, 1: { 0: { v: 'Premium' } } } },
       },
-      resources: [{ name: 'SHEET_DATA_VALIDATION_PLUGIN', data: JSON.stringify({ orders: rules }) }],
+      resources: [
+        { name: 'SHEET_DATA_VALIDATION_PLUGIN', data: JSON.stringify({ orders: rules }) },
+        { name: 'SHEET_CONDITIONAL_FORMATTING_PLUGIN', data: JSON.stringify({ orders: [{
+          cfId: 'score-highlight', ranges: cell(3), stopIfTrue: false,
+          rule: { type: 'highlightCell', subType: 'number', operator: 'greaterThan', value: 12, style: { bg: { rgb: '#EF00FF' } } },
+        }] }) },
+      ],
     },
   };
   await evaluate(`(() => {
@@ -276,9 +282,7 @@ async function testValidation(window) {
   await wait(hasAlert('Outside hours'), 'The formula-based time rule did not warn for a morning entry.');
   await evaluate("document.querySelector('.validation-alert button[value=accept]').click()");
   await wait("() => !document.querySelector('.validation-alert')", 'The Warning alert did not close.');
-  await select('C2');
-  await enter('Premium');
-  const values = await evaluate(`(async () => {
+  const readValidationValues = (includePlan) => evaluate(`(async () => {
     const database = await new Promise((resolve, reject) => {
       const open = indexedDB.open('clearcell');
       open.onsuccess = () => resolve(open.result);
@@ -292,16 +296,38 @@ async function testValidation(window) {
           request.onerror = () => reject(request.error);
         });
         const cells = documents.find(item => item.workbook.name === 'Validation smoke')?.workbook.sheets.orders.cellData[1];
-        if (cells?.[2]?.v === 'Premium') return { quantity: cells[0]?.v ?? null, time: cells[1]?.v, plan: cells[2].v };
+        if (typeof cells?.[1]?.v === 'number' && (!${includePlan} || cells?.[2]?.v === 'Premium')) {
+          return { quantity: cells[0]?.v ?? null, time: cells[1].v, plan: cells[2]?.v };
+        }
         await new Promise(resolve => setTimeout(resolve, 50));
       }
-      throw new Error('The value picked from the cross-sheet list did not save.');
+      throw new Error(${JSON.stringify(includePlan ? 'The value picked from the cross-sheet list did not save.' : 'The accepted time did not save.')});
     } finally { database.close(); }
   })()`);
+  await readValidationValues(false);
+  await select('C2');
+  await key('F2', 113);
+  const premium = `() => [...document.querySelectorAll('div')].find(element => !element.children.length
+    && element.textContent === 'Premium' && element.getBoundingClientRect().width > 0)`;
+  await wait(`() => Boolean((${premium})())`, 'The cross-sheet dropdown did not show Premium.');
+  await evaluate(`(${premium})().click()`);
+  const values = await readValidationValues(true);
   if (values.quantity !== null || Math.abs(values.time - 9.5 / 24) > 1e-10 || values.plan !== 'Premium') {
     throw new Error(`Unexpected validated cells: ${JSON.stringify(values)}`);
   }
+  await select('D2');
+  await enter('16');
   view.debugger.detach();
+  await wait(`() => [...document.querySelectorAll('#editor canvas')].some(canvas => {
+    if (canvas.width < 300 || canvas.height < 180) return false;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return false;
+    const data = ctx.getImageData(0, 0, Math.min(canvas.width, 650), Math.min(canvas.height, 500)).data;
+    for (let i = 0; i < data.length; i += 4) {
+      if (data[i] === 239 && data[i + 1] === 0 && data[i + 2] === 255 && data[i + 3] === 255) return true;
+    }
+    return false;
+  })`, 'The conditional formatting fill did not follow the edited score.');
   await evaluate("document.querySelector('#chart').click()");
   await wait(`() => {
     const canvas = document.querySelector('canvas[aria-label="Time log"]');

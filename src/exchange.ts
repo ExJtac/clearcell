@@ -5,10 +5,11 @@ import { readVbaProject, writeVbaProject, type VbaProject } from './xlsx-vba';
 import type { ChartSpec } from './charts';
 import { loadChartSheetTabs, readExcelCharts } from './xlsx-charts/read';
 import { writeExcelCharts } from './xlsx-charts/write';
+import { readExcelConditional, writeExcelConditional } from './xlsx-conditional';
 import { readExcelPivots } from './xlsx-pivot/read';
 import { prepareExcelPivots, writeExcelPivots } from './xlsx-pivot/write';
 import type { PivotSpec } from './pivot';
-import { readPart, worksheetParts } from './xlsx-package';
+import { isPartTag, readPart, scanXml, worksheetParts, type XmlTag } from './xlsx-package';
 import { extractExcelValidation, loadExcelValidation, prepareExcelValidation, writeExcelValidation } from './xlsx-validation';
 import { readExcelScenarios, writeExcelScenarios } from './xlsx-scenarios';
 import { dataTablePlaceholder, extractDataTableFormulas, loadDataTables, writeDataTables, type ExcelTable } from './xlsx-data-tables';
@@ -17,8 +18,8 @@ import { extractDefinedNames, loadDefinedNames, writeDefinedNames } from './xlsx
 import { blankWorkbook, cellText, documentFor, uid, type Document, type Result } from './model';
 
 const borders = ['none', 'thin', 'hair', 'dotted', 'dashed', 'dashDot', 'dashDotDot', 'double', 'medium', 'mediumDashed', 'mediumDashDot', 'mediumDashDotDot', 'slantDashDot', 'thick'] as const;
-const importNotice = 'Excel compatibility is partial: cells, formulas, basic styles, merges, dimensions, hidden sheets, frozen panes, defined names, supported what-if data tables, scenarios, data validation rules, and supported charts are imported. Macro controls, queries, external links, conditional formats, and other workbook metadata are not imported. The original file is retained separately on this device.';
-export const exportNotice = 'XLSX exports include cells, formulas, basic styles, merges, dimensions, frozen panes, and defined names. Supported worksheet PivotTables and live what-if data tables export with their saved results. Scenarios, standard Excel validation rules, and supported charts are included. Clearcell data queries, the data model, multi-select and checkbox rules, conditional formats, images, and other plugin data require the .clearcell format. Excel will recalculate formulas when opened.';
+const importNotice = 'Excel compatibility is partial: cells, formulas, basic styles, merges, dimensions, hidden sheets, frozen panes, defined names, supported what-if data tables, scenarios, data validation rules, supported conditional formats, and supported charts are imported. Macro controls, queries, external links, and other workbook metadata are not imported. The original file is retained separately on this device.';
+export const exportNotice = 'XLSX exports include cells, formulas, basic styles, merges, dimensions, frozen panes, and defined names. Supported worksheet PivotTables and live what-if data tables export with their saved results. Scenarios, standard Excel validation rules, supported conditional formats, and supported charts are included. Clearcell data queries, the data model, multi-select and checkbox rules, images, and other plugin data require the .clearcell format. Excel will recalculate formulas when opened.';
 
 function color(value: Partial<ExcelJS.Color> | undefined): string | undefined {
   return value?.argb ? `#${value.argb.slice(-6)}` : undefined;
@@ -81,6 +82,35 @@ function readScalar(cell: ICellData, value: ExcelJS.CellValue, date1904: boolean
   }
 }
 
+// ExcelJS rejects valid table filter criteria it cannot model. The original package remains available
+// to retrieve the filter. Keep the table range and filter button settings in the package it reads.
+async function prepareExcelJsTableFilters(zip: Awaited<ReturnType<typeof extractDefinedNames>>['zip']) {
+  let omitted = 0;
+  const criteria = new Set(['iconFilter', 'colorFilter', 'dynamicFilter', 'top10', 'sortState']);
+  for (const path of Object.keys(zip.files).filter(name => /^xl\/tables\/table\d+\.xml$/.test(name))) {
+    let xml = await readPart(zip, path);
+    if (!/<(?:[\w.-]+:)?(?:iconFilter|colorFilter|dynamicFilter|top10|sortState)[\s/>]/.test(xml)) continue;
+    const removals: { start: number; end: number }[] = [];
+    let filter: XmlTag | undefined;
+    let remove: XmlTag | undefined;
+    scanXml(xml, entry => {
+      if (!isPartTag(entry)) return;
+      if (entry.depth === 1 && entry.tag.local === 'autoFilter') filter = entry;
+      if (filter && entry.depth >= 2 && !remove && criteria.has(entry.tag.local)) remove = entry;
+    }, (entry, end) => {
+      if (entry === remove) {
+        removals.push({ start: entry.start, end });
+        remove = undefined;
+      }
+      if (entry === filter) filter = undefined;
+    });
+    for (const { start, end } of removals.reverse()) xml = xml.slice(0, start) + xml.slice(end);
+    if (removals.length) zip.file(path, xml);
+    omitted += removals.length;
+  }
+  return omitted;
+}
+
 export async function importXlsx(bytes: ArrayBuffer, name: string): Promise<Result<Document>> {
   try {
     const excel = new ExcelJS.Workbook();
@@ -88,10 +118,12 @@ export async function importXlsx(bytes: ArrayBuffer, name: string): Promise<Resu
     const dataTables = new Map<string, ExcelTable[]>();
     const scenarioParts: { name: string; xml: string }[] = [];
     const validation = new Map<string, ISheetDataValidationRule[]>();
+    const conditionalParts = new Map<string, string>();
     let omittedValidation = 0;
     let patchedSheets = false;
     for (const { name, path } of await worksheetParts(source.zip)) {
       const original = await readPart(source.zip, path);
+      if (/<(?:[\w.-]+:)?conditionalFormatting[\s/>]/.test(original)) conditionalParts.set(name, original);
       const { entries, xml } = extractDataTableFormulas(original);
       if (/<(?:[\w.-]+:)?scenarios[\s/>]/.test(xml)) scenarioParts.push({ name, xml });
       if (entries.length) dataTables.set(name, entries);
@@ -103,13 +135,15 @@ export async function importXlsx(bytes: ArrayBuffer, name: string): Promise<Resu
         patchedSheets = true;
       }
     }
-    const readable = patchedSheets ? await source.zip.generateAsync({ type: 'arraybuffer', compression: 'DEFLATE' }) : source.bytes;
+    const omittedFilters = await prepareExcelJsTableFilters(source.zip);
+    const readable = patchedSheets || omittedFilters ? await source.zip.generateAsync({ type: 'arraybuffer', compression: 'DEFLATE' }) : source.bytes;
     await excel.xlsx.load(readable);
     const book = blankWorkbook(name.replace(/\.xls[xm]$/i, ''));
     book.sheetOrder = []; book.sheets = {};
     const date1904 = Boolean(excel.properties.date1904);
     book.dateSystem = date1904 ? DateSystem.Date1904 : DateSystem.Date1900;
     const warnings = [importNotice];
+    if (omittedFilters) warnings.push(`${omittedFilters} advanced Excel table filter(s) were omitted.`);
     excel.eachSheet(ws => {
       const id = uid(); book.sheetOrder.push(id);
       const sheet = book.sheets[id] = {
@@ -153,6 +187,8 @@ export async function importXlsx(bytes: ArrayBuffer, name: string): Promise<Resu
     const chartTabs = await loadChartSheetTabs(source.zip, book);
     if (!book.sheetOrder.length) return { ok: false, error: 'This workbook has no worksheets or chart sheets.' };
     loadExcelValidation(book, validation);
+    const omittedConditional = await readExcelConditional(source.zip, book, conditionalParts);
+    if (omittedConditional) warnings.push(`${omittedConditional} conditional formatting rule(s) with unsupported criteria or sources were omitted.`);
     if (omittedValidation) warnings.push(`${omittedValidation} incomplete or unsupported data validation rule(s) were omitted.`);
     const omittedTables = loadDataTables(book, dataTables);
     if (omittedTables) warnings.push(`${omittedTables} what-if data table(s) have unsupported inputs or layouts. Their saved results remain in the worksheet cells.`);
@@ -221,7 +257,8 @@ export async function exportXlsx(workbook: IWorkbookData, vba?: VbaProject, pivo
   const withPivots = await writeExcelPivots(withNames, plans);
   const withTables = await writeDataTables(withPivots, book);
   const withScenarios = await writeExcelScenarios(withTables, book);
-  const withValidation = await writeExcelValidation(withScenarios, book);
+  const withConditional = await writeExcelConditional(withScenarios, book);
+  const withValidation = await writeExcelValidation(withConditional, book);
   const bytes = await writeExcelCharts(withValidation, book, charts, !vba);
   return vba ? writeVbaProject(bytes, book, vba) : bytes;
 }

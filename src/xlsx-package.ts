@@ -1,4 +1,4 @@
-import type { IRange } from '@univerjs/core';
+import { RANGE_TYPE, type IRange } from '@univerjs/core';
 import { SaxesParser, type SaxesTagNS } from 'saxes';
 import type JSZip from 'jszip';
 
@@ -188,6 +188,36 @@ export function parseRange(ref: string | undefined): IRange | undefined {
   const endColumn = column(match[3] ?? match[1]);
   if (startRow > endRow || startColumn > endColumn || endRow >= maxRows || endColumn >= maxColumns) return undefined;
   return { startRow, endRow, startColumn, endColumn };
+}
+
+export function parseSqref(source: string | undefined): IRange[] | undefined {
+  if (!source?.trim()) return undefined;
+  const ranges: IRange[] = [];
+  for (const token of source.trim().split(/\s+/)) {
+    const range = parseRange(token);
+    if (!range) return undefined;
+    const allRows = range.startRow === 0 && range.endRow === maxRows - 1;
+    const allColumns = range.startColumn === 0 && range.endColumn === maxColumns - 1;
+    if (allRows || allColumns) range.rangeType = allRows && allColumns ? RANGE_TYPE.ALL : allRows ? RANGE_TYPE.COLUMN : RANGE_TYPE.ROW;
+    ranges.push(range);
+  }
+  return ranges;
+}
+
+export function sqrefRange(range: IRange): string {
+  const allRows = range.rangeType === RANGE_TYPE.COLUMN || range.rangeType === RANGE_TYPE.ALL;
+  const allColumns = range.rangeType === RANGE_TYPE.ROW || range.rangeType === RANGE_TYPE.ALL;
+  const startRow = allRows ? 0 : range.startRow;
+  const endRow = allRows ? maxRows - 1 : range.endRow;
+  const startColumn = allColumns ? 0 : range.startColumn;
+  const endColumn = allColumns ? maxColumns - 1 : range.endColumn;
+  if (![startRow, endRow, startColumn, endColumn].every(Number.isInteger)
+    || startRow < 0 || startColumn < 0 || endRow < startRow || endColumn < startColumn
+    || endRow >= maxRows || endColumn >= maxColumns) {
+    throw new Error('A worksheet rule uses a range outside Excel’s worksheet limits.');
+  }
+  const first = cellReference(startRow, startColumn);
+  return startRow === endRow && startColumn === endColumn ? first : first + ':' + cellReference(endRow, endColumn);
 }
 
 export function cellReference(row: number, column: number) {

@@ -1,7 +1,9 @@
 import type { IWorkbookData } from '@univerjs/core';
 import type JSZip from 'jszip';
 import { chartSheetKey, type ChartAnchor, type ChartLegend, type ChartMarker, type ChartPoint, type ChartReference, type ChartSeries, type ChartSpec, type ChartType, type ChartVector } from '../charts';
-import { decodeXstring, isPartTag, maxColumns, maxRows, officeRelationshipNamespace, parseRange, readPart, relationshipId, relationships, relationType, scanXml, strictOfficeRelationshipNamespace, target, workbookPart, workbookStructure, worksheetParts } from '../xlsx-package';
+import { decodeXstring, isPartTag, maxColumns, maxRows, parseRange, readPart, relationshipId, relationships, relationType, scanXml, target, workbookPart, workbookStructure, worksheetParts } from '../xlsx-package';
+
+import { children, code, descendants, elements, sub, type XmlElement } from '../xlsx-elements';
 
 export const chartNamespace = 'http://schemas.openxmlformats.org/drawingml/2006/chart';
 export const drawingNamespace = 'http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing';
@@ -9,38 +11,6 @@ export const artNamespace = 'http://schemas.openxmlformats.org/drawingml/2006/ma
 const chartNamespaces = new Set([chartNamespace, 'http://purl.oclc.org/ooxml/drawingml/chart']);
 const drawingNamespaces = new Set([drawingNamespace, 'http://purl.oclc.org/ooxml/drawingml/spreadsheetDrawing']);
 const artNamespaces = new Set([artNamespace, 'http://purl.oclc.org/ooxml/drawingml/main']);
-const relationNamespaces = new Set([officeRelationshipNamespace, strictOfficeRelationshipNamespace]);
-type Element = { name: string; namespace: string; attributes: Record<string, string>; text: string; children: Element[]; relationship?: string };
-
-function elements(xml: string): Element | undefined {
-  let root: Element | undefined;
-  const stack: Element[] = [];
-  scanXml(xml, ({ tag }) => {
-    const attributes = Object.fromEntries(Object.values(tag.attributes).filter(attr => !attr.uri).map(attr => [attr.local, attr.value]));
-    const relationship = Object.values(tag.attributes).find(attr => attr.local === 'id' && relationNamespaces.has(attr.uri))?.value;
-    const node = { name: tag.local, namespace: tag.uri, attributes, text: '', children: [], relationship };
-    if (!stack.length) root = node;
-    else stack.at(-1)!.children.push(node);
-    stack.push(node);
-  }, () => { stack.pop(); }, (_entry, text) => { stack.at(-1)!.text += text; });
-  return root;
-}
-
-const sub = (node: Element | undefined, name: string) =>
-  node?.children.find(child => child.name === name && child.namespace === node.namespace);
-const children = (node: Element, name: string) => node.children.filter(item => item.name === name && item.namespace === node.namespace);
-const code = (node: Element | undefined, name: string) => sub(node, name)?.attributes.val;
-const descendants = (node: Element, names: Set<string>, name: string): Element[] => {
-  const matches: Element[] = [];
-  const pending = [node];
-  while (pending.length) {
-    const current = pending.pop()!;
-    if (current.name === name && names.has(current.namespace)) matches.push(current);
-    for (let index = current.children.length - 1; index >= 0; index--) pending.push(current.children[index]);
-  }
-  return matches;
-};
-
 function readReference(raw: string | undefined, sheetIds: Map<string, string>, fallbackId: string): ChartReference | undefined {
   if (!raw) return undefined;
   const source = raw.trim().replace(/^=/, '');
@@ -56,7 +26,7 @@ function readReference(raw: string | undefined, sheetIds: Map<string, string>, f
   return { sheetId, range };
 }
 
-function readPoints(node: Element, numeric: boolean): ChartPoint[] | undefined {
+function readPoints(node: XmlElement, numeric: boolean): ChartPoint[] | undefined {
   const entries = children(node, 'pt');
   const countText = code(node, 'ptCount');
   const count = countText === undefined ? entries.length : Number(countText);
@@ -73,7 +43,7 @@ function readPoints(node: Element, numeric: boolean): ChartPoint[] | undefined {
   return points;
 }
 
-function vector(node: Element | undefined, sheetIds: Map<string, string>, sheetId: string): ChartVector | undefined {
+function vector(node: XmlElement | undefined, sheetIds: Map<string, string>, sheetId: string): ChartVector | undefined {
   if (!node) return undefined;
   const ref = sub(node, 'numRef') ?? sub(node, 'strRef');
   if (ref) return readReference(sub(ref, 'f')?.text, sheetIds, sheetId);
@@ -85,7 +55,7 @@ function vector(node: Element | undefined, sheetIds: Map<string, string>, sheetI
   return points && { points };
 }
 
-function textTitle(node: Element | undefined) {
+function textTitle(node: XmlElement | undefined) {
   if (!node) return undefined;
   const ref = sub(node, 'strRef');
   const cached = sub(ref, 'strCache');
@@ -94,7 +64,7 @@ function textTitle(node: Element | undefined) {
     ?? (descendants(node, artNamespaces, 't').map(text => text.text).join('') || undefined);
 }
 
-function readSeries(entry: Element, scatter: boolean, sheetIds: Map<string, string>, sheetId: string): ChartSeries | undefined {
+function readSeries(entry: XmlElement, scatter: boolean, sheetIds: Map<string, string>, sheetId: string): ChartSeries | undefined {
   const values = vector(sub(entry, scatter ? 'yVal' : 'val'), sheetIds, sheetId);
   const cat = sub(entry, scatter ? 'xVal' : 'cat');
   const categories = vector(cat, sheetIds, sheetId);
@@ -109,7 +79,7 @@ function readSeries(entry: Element, scatter: boolean, sheetIds: Map<string, stri
 const typeByTag: Record<string, ChartType> = { barChart: 'bar', lineChart: 'line', areaChart: 'area', pieChart: 'pie', doughnutChart: 'doughnut', scatterChart: 'scatter' };
 const legendByPosition: Record<string, ChartLegend> = { b: 'bottom', t: 'top', l: 'left', r: 'right', tr: 'right' };
 
-function readChart(root: Element | undefined, name: string, sheetId: string, sheetIds: Map<string, string>, anchor: ChartAnchor | undefined): ChartSpec | undefined {
+function readChart(root: XmlElement | undefined, name: string, sheetId: string, sheetIds: Map<string, string>, anchor: ChartAnchor | undefined): ChartSpec | undefined {
   if (!root || root.name !== 'chartSpace' || !chartNamespaces.has(root.namespace)) return undefined;
   const chart = sub(root, 'chart');
   const plot = sub(chart, 'plotArea');
@@ -143,7 +113,7 @@ function readChart(root: Element | undefined, name: string, sheetId: string, she
   };
 }
 
-function anchorMarker(anchor: Element, name: string): ChartMarker | undefined {
+function anchorMarker(anchor: XmlElement, name: string): ChartMarker | undefined {
   const marker = sub(anchor, name);
   if (!marker) return undefined;
   const get = (field: string) => Number(sub(marker, field)?.text);
