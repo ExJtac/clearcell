@@ -652,13 +652,23 @@ async function testPowerQuery(window) {
       const field = document.querySelector('#m-query-source');
       return field !== previousSource && field;
     }, 'The reopened M editor did not open.');
-    source.value = '#table({"Item","Total"},{{"Pear",70},{"Plum",80}})';
+    source.value = 'Table.TransformColumnTypes(Table.PromoteHeaders(Csv.Document(File.Contents("exports/sales.csv"))),{{"Total",Int64.Type}})';
     const previousLoad = document.querySelector('#query-load');
     document.querySelector('#query-save').click();
     const refresh = await wait(() => {
       const button = document.querySelector('#query-load');
       return button !== previousLoad && button?.textContent === 'Refresh output worksheet' && button;
     }, 'The Excel worksheet linkage did not reopen.');
+    document.querySelector('#query-local-files').click();
+    const form = await wait(() => document.querySelector('#query-local-file-form'), 'The query file picker did not open.');
+    form.elements.source.value = 'exports/sales.csv';
+    const upload = new DataTransfer();
+    const csv = ['Item,Total', 'Pear,70', 'Plum,80', ''].join(String.fromCharCode(10));
+    upload.items.add(new File([csv], 'sales.csv', { type: 'text/csv' }));
+    form.elements.file.files = upload.files;
+    form.requestSubmit();
+    await wait(() => document.querySelector('#query-local-file-list code')?.textContent === 'exports/sales.csv', 'The query file was not attached.');
+    document.querySelector('dialog[open] .dialog-close').click();
     refresh.click();
     await wait(() => document.querySelector('#toast').textContent === 'Query output refreshed.', 'The reopened worksheet query did not refresh.');
     await wait(() => document.querySelector('#save-state').textContent === 'Saved on this device', 'The refreshed Excel query was not saved.');
@@ -678,7 +688,7 @@ async function testPowerQuery(window) {
       const tableJson = reopened?.workbook.resources?.find(resource => resource.name === 'SHEET_CLEARCELL_TABLES_PLUGIN')?.data;
       const table = tableJson && JSON.parse(tableJson).find(item => item.id === load?.tableId);
       if (table?.range.endRow !== 2 || reopened.workbook.sheets[load.sheetId].cellData[2]?.[1]?.v !== 80) {
-        throw new Error('Refreshing an Excel query did not resize the linked table and save the new row.');
+        throw new Error('Refreshing an Excel query from an attached file did not resize the linked table and save the new row.');
       }
     } finally {
       database.close();

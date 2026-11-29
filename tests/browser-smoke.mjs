@@ -33,8 +33,8 @@ async function arrayWorkbook() {
   return Buffer.from(await workbook.xlsx.writeBuffer());
 }
 
-async function waitForCell(page, row, column, value, name) {
-  await page.waitForFunction(async ({ row, column, value, name }) => {
+async function waitForCell(page, row, column, value, name, anySheet = false) {
+  await page.waitForFunction(async ({ row, column, value, name, anySheet }) => {
     const database = await new Promise((resolve, reject) => {
       const request = indexedDB.open('clearcell');
       request.onsuccess = () => resolve(request.result);
@@ -47,13 +47,13 @@ async function waitForCell(page, row, column, value, name) {
         request.onerror = () => reject(request.error);
       });
       return workbooks.some(({ workbook }) => {
-        const sheet = workbook.sheets[workbook.sheetOrder[0]];
-        return (!name || workbook.name === name) && sheet.cellData?.[row]?.[column]?.v === value;
+        const sheetIds = anySheet ? workbook.sheetOrder : workbook.sheetOrder.slice(0, 1);
+        return (!name || workbook.name === name) && sheetIds.some(id => workbook.sheets[id].cellData?.[row]?.[column]?.v === value);
       });
     } finally {
       database.close();
     }
-  }, { row, column, value, name });
+  }, { row, column, value, name, anySheet });
 }
 
 async function testPivotFilter(page) {
@@ -108,6 +108,39 @@ async function openSpreadsheet(browser, url) {
   return page;
 }
 
+async function testLocalQuery(page) {
+  await page.locator('#transform').click();
+  await page.locator('#m-query-new').click();
+  await page.locator('#m-query-source').fill(`let
+    File = File.Contents("exports/orders.csv"),
+    Csv = Csv.Document(File),
+    Headers = Table.PromoteHeaders(Csv)
+  in Table.TransformColumnTypes(Headers, {{"Quantity", Int64.Type}})`);
+  await page.locator('#query-save').click();
+  const attach = async (content, name) => {
+    await page.locator('#query-local-files').click();
+    await page.getByLabel('M source path').fill('exports/orders.csv');
+    await page.getByLabel('Local file', { exact: true }).setInputFiles({ name, mimeType: 'text/csv', buffer: Buffer.from(content) });
+    await page.getByRole('button', { name: 'Attach file' }).click();
+    await page.locator('#query-local-file-list').getByText(name, { exact: false }).waitFor();
+    await page.getByRole('button', { name: 'Close dialog' }).click();
+  };
+  await attach('Product,Quantity\nViolet tulips,9\n', 'orders-first.csv');
+  await page.locator('#query-load').click();
+  await waitForCell(page, 1, 0, 'Violet tulips', undefined, true);
+  await waitForCell(page, 1, 1, 9, undefined, true);
+  await attach('Product,Quantity\nViolet tulips,12\nDaffodils,4\n', 'orders-updated.csv');
+  await page.locator('#query-load').click();
+  await waitForCell(page, 1, 1, 12, undefined, true);
+  await waitForCell(page, 2, 0, 'Daffodils', undefined, true);
+  await page.locator('#save-state').getByText('Saved on this device', { exact: true }).waitFor();
+  await page.reload();
+  await page.locator('#save-state').getByText('Saved on this device', { exact: true }).waitFor();
+  await page.locator('#transform').click();
+  await page.locator('#query-run').click();
+  await page.locator('#toast').getByText('Attach a file for “exports/orders.csv” in Local query files to run File.Contents.').waitFor();
+}
+
 async function testBrowser(browser, url, source, arraySource, projectBytes) {
   const formulaPage = await openSpreadsheet(browser, url);
   await waitForCell(formulaPage, 7, 4, 144300);
@@ -118,6 +151,10 @@ async function testBrowser(browser, url, source, arraySource, projectBytes) {
   const pivotPage = await openSpreadsheet(browser, url);
   await testPivotFilter(pivotPage);
   await pivotPage.close();
+
+  const queryPage = await openSpreadsheet(browser, url);
+  await testLocalQuery(queryPage);
+  await queryPage.close();
 
   const page = await openSpreadsheet(browser, url);
   await page.locator('#file').setInputFiles({ name: 'VBA workbook.xlsm', mimeType: 'application/vnd.ms-excel.sheet.macroEnabled.12', buffer: source });
@@ -160,7 +197,7 @@ try {
     const browser = await browsers[name].launch();
     try {
       await testBrowser(browser, url, source, arraySource, projectBytes);
-      console.log(`${name} ${browser.version()} passed formulas, spill references, autosave, PivotTable filters and percentages, XLSM import, embedded VBA and XLSM export.`);
+      console.log(`${name} ${browser.version()} passed formulas, spill references, autosave, PivotTable filters and percentages, Power Query file refresh, XLSM import, embedded VBA and XLSM export.`);
     } finally {
       await browser.close();
     }

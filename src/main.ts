@@ -44,6 +44,7 @@ import { queryOutputMetadata, refreshQueryOutput } from './queries/load';
 import { bindPivotFilters, bindPivotLabelFilters, bindPivotValueFilters } from './pivot-filters-ui';
 import { aggregates, buildPivot, maxPivotMeasures, pivotMeasureNames, summarizePivot, type Aggregate, type PivotMeasure, type PivotSpec, type PivotSubtotal } from './pivot';
 import { isPivotValueDisplay, pivotValueDisplays } from './pivot-values';
+import { maxQueryFileBytes } from './queries/files';
 import { isProcedureName, parseVba } from './vba/parser';
 import type { EmbeddedModule } from './vba/project';
 import type { MacroSource } from './vba/runtime';
@@ -86,6 +87,7 @@ dialog.addEventListener('close', () => {
   modalSession = undefined;
 });
 let current: Document;
+const localQueryFiles = new Map<string, { name: string; bytes: Uint8Array }>();
 let encryptedSource: File | undefined;
 let dirty = false;
 let timer: ReturnType<typeof setTimeout> | undefined;
@@ -180,6 +182,7 @@ async function openDocument(document: Document, protectedSource?: File) {
   if (old) univerAPI.disposeUnit(old.getId());
   if (deferred) univer.__getInjector().get(IResourceManagerService).loadResources(book.getId(), [deferred]);
   current = document; encryptedSource = protectedSource; version++; dirty = false;
+  localQueryFiles.clear();
   nameInput.value = document.workbook.name;
   $('#notice').hidden = !document.warnings.length;
   $('#notice').textContent = document.warnings.length ? 'Imported with compatibility limits. Open Guide to review them; your original file is retained.' : '';
@@ -1100,6 +1103,7 @@ function showQueries(activeId?: string) {
       ${outputSheet ? `<p>Output on ${escape(outputSheet.getSheetName())}</p>` : ''}
       <button id="query-load" class="primary full">${outputSheet ? 'Refresh output worksheet' : 'Load to worksheet'}</button>
       <button id="query-run" class="quiet full">Run and copy to new sheet</button>
+      ${active.language === 'm' ? '<button id="query-local-files" class="quiet full">Local query files</button>' : ''}
       <div class="pivot-actions">
         <button id="query-edit" class="quiet">${active.language === 'm' ? 'Edit M code' : 'Edit steps'}</button>
         ${outputSheet ? '<button id="query-unlink" class="quiet">Unlink output</button>' : ''}
@@ -1138,7 +1142,8 @@ function showQueries(activeId?: string) {
         const section = member ? { active: member.name, members: new Map(queries.flatMap(query =>
           query.language === 'm' && query.excelMember?.group === member.group
             ? [[query.excelMember.name, query.source] as const] : [])) } : undefined;
-        rows = await evaluatePowerQuery(active.source, source, active.hasHeader, namedQuerySources(), section);
+        const files = new Map([...localQueryFiles].map(([name, file]) => [name, file.bytes]));
+        rows = await evaluatePowerQuery(active.source, source, active.hasHeader, namedQuerySources(), section, files);
       } else {
         rows = runQuery(source, active);
       }
@@ -1166,6 +1171,7 @@ function showQueries(activeId?: string) {
   };
   action('#query-run', () => execute(false));
   action('#query-load', () => execute(true));
+  if (active.language === 'm') action('#query-local-files', editLocalQueryFiles);
   if (outputSheet) action('#query-unlink', () => {
     storeQuery({ ...active, load: undefined });
     showQueries(active.id);
@@ -1269,13 +1275,71 @@ function namedQuerySources(): ReadonlyMap<string, WorkbookQuerySource> {
   return sources;
 }
 
+function editLocalQueryFiles() {
+  const bookId = workbook().getId();
+  const signal = modal('Local query files', `
+    <p>Attach a file for <code>File.Contents</code>. Use the exact path in the M expression, or leave the path blank to use the file name. Attachments are available while this workbook is open.</p>
+    <div id="query-local-file-list"></div>
+    <form id="query-local-file-form">
+      <label>M source path<input name="source" maxlength="4096" placeholder="sales.csv" spellcheck="false"></label>
+      <label>Local file<input name="file" type="file" required></label>
+      <button class="primary full" type="submit">Attach file</button>
+      <p class="compatibility-note" role="alert" hidden></p>
+    </form>
+  `);
+  const list = $('#query-local-file-list');
+  const form = $<HTMLFormElement>('#query-local-file-form');
+  const feedback = form.querySelector('[role="alert"]')! as HTMLElement;
+  const submit = form.querySelector('button')!;
+  const render = () => {
+    const entries = [...localQueryFiles];
+    list.innerHTML = entries.map(([path, file], index) => `<div class="pivot-actions">
+      <span><code>${escape(path)}</code>${path === file.name ? '' : ` · ${escape(file.name)}`}</span>
+      <button type="button" class="quiet" data-detach="${index}" aria-label="Detach ${escape(path)}">Detach</button>
+    </div>`).join('');
+    list.querySelectorAll('button').forEach((button, index) => {
+      button.addEventListener('click', () => {
+        localQueryFiles.delete(entries[index][0]);
+        render();
+      });
+    });
+  };
+  render();
+  form.addEventListener('submit', async event => {
+    event.preventDefault();
+    if (submit.disabled) return;
+    feedback.hidden = true;
+    const input = form.elements.namedItem('file') as HTMLInputElement;
+    const file = input.files?.[0];
+    if (!file) return;
+    const path = (form.elements.namedItem('source') as HTMLInputElement).value || file.name;
+    submit.disabled = true;
+    try {
+      const attached = [...localQueryFiles].reduce((total, [name, data]) => total + (name === path ? 0 : data.bytes.byteLength), 0);
+      if (file.size + attached > maxQueryFileBytes) throw new Error('Local query files may use up to 32 MiB per open workbook.');
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      if (signal.aborted || workbook().getId() !== bookId) return;
+      localQueryFiles.set(path, { name: file.name, bytes });
+      form.reset();
+      render();
+    } catch (reason) {
+      if (!signal.aborted) {
+        feedback.textContent = reason instanceof Error ? reason.message : String(reason);
+        feedback.hidden = false;
+      }
+    } finally {
+      submit.disabled = false;
+    }
+  });
+}
+
 function editMQuery(query: PowerQuery) {
   modal('Power Query editor', `
     <p><code>Source</code> reads the selected range. <code>Excel.CurrentWorkbook()</code> reads workbook tables and named ranges. Use <code>Table.PromoteHeaders</code> to use a named range’s first row as column names.</p>
     <label>Name<input id="query-title" value="${escape(query.title)}" maxlength="100"></label>
     <label class="checkbox-label"><input type="checkbox" id="query-header"> First row of Source is a header</label>
     <label>M code<textarea id="m-query-source" rows="12" maxlength="65536" spellcheck="false">${escape(query.source)}</textarea></label>
-    <p class="fineprint">Supports local tables, column selection, removal, renaming and types, row filters, and computed columns.</p>
+    <p class="fineprint">Read attached files with <code>File.Contents</code> and turn CSV data into a table with <code>Csv.Document</code>.</p>
     <button id="query-save" class="primary full">Save query</button>
   `);
   $<HTMLInputElement>('#query-header').checked = query.hasHeader;

@@ -75,6 +75,7 @@
 .pivot-filter { border: 1px solid #dce5df; border-radius: 8px; margin: 0 0 10px; padding: 0 12px 12px; }
 .pivot-filter legend { color: #4f6859; font-size: 12px; }
 .pivot-filter-status { font-size: 12px; margin-bottom: 8px; }
+#query-local-file-list code { overflow-wrap: anywhere; }
 
 .scenario-card {
   border: 1px solid #dce5df;

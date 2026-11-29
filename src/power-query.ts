@@ -1,13 +1,16 @@
 import { DefaultSettings, Language, ResultKind, TaskUtils } from '@microsoft/powerquery-parser';
 import { maxQueryCells, type Scalar } from './analytics';
+import { decodeQueryBinary, maxQueryFileBytes, queryTextEncodings, readQueryCsv } from './queries/files';
 
 import Ast = Language.Ast;
 
 type MType = { kind: 'type'; name: string };
+type MTableType = { kind: 'tableType'; columns: { name: string; type: string }[] };
+type MBinary = { kind: 'binary'; bytes: Uint8Array };
 type MTable = { kind: 'table'; columns: string[]; rows: Value[][] };
 type MRecord = Map<string, () => Value>;
 type MFunction = (args: Value[]) => Value;
-type Value = Scalar | Value[] | MTable | MType | MRecord | MFunction;
+type Value = Scalar | Value[] | MTable | MType | MTableType | MBinary | MRecord | MFunction;
 type Environment = Map<string, () => Value>;
 
 const maxEvaluations = 2_000_000;
@@ -61,6 +64,11 @@ function table(value: Value): MTable {
     throw new Error('Expected a table.');
   }
   return value;
+}
+
+function bytes(value: Value) {
+  if (!value || typeof value !== 'object' || !('kind' in value) || value.kind !== 'binary') throw new Error('Expected binary data.');
+  return value.bytes;
 }
 
 function makeTable(columns: string[], rows: Value[][]): MTable {
@@ -288,6 +296,15 @@ function evaluator() {
         };
       case Ast.NodeKind.TypePrimaryType:
         if (node.paired.kind === Ast.NodeKind.PrimitiveType) return { kind: 'type', name: node.paired.primitiveTypeKind };
+        if (node.paired.kind === Ast.NodeKind.TableType && node.paired.rowType.kind === Ast.NodeKind.FieldSpecificationList) {
+          const columns = argsOf(node.paired.rowType.content).map(({ name, fieldTypeSpecification }) => {
+            const specification = fieldTypeSpecification?.fieldType;
+            const type = specification?.kind === Ast.NodeKind.NullableType ? specification.paired : specification;
+            if (type && type.kind !== Ast.NodeKind.PrimitiveType) throw new Error('Csv.Document table columns require primitive types.');
+            return { name: identifier(name.literal), type: type?.primitiveTypeKind ?? 'any' };
+          });
+          return { kind: 'tableType', columns };
+        }
         throw new Error('Only primitive column types are supported.');
       case Ast.NodeKind.FieldSelector: {
         const get = environment.get('_');
@@ -353,7 +370,10 @@ export async function readPowerQuerySection(source: string) {
   });
 }
 
-export async function evaluatePowerQuery(source: string, rows: Scalar[][], hasHeader: boolean, workbookSources: WorkbookSources = new Map(), section?: QuerySection): Promise<Scalar[][]> {
+export async function evaluatePowerQuery(
+  source: string, rows: Scalar[][], hasHeader: boolean, workbookSources: WorkbookSources = new Map(),
+  section?: QuerySection, files: ReadonlyMap<string, Uint8Array> = new Map(),
+): Promise<Scalar[][]> {
   if (source.length > 65_536) throw new Error('Power Query source must be at most 65,536 characters.');
   const parsed = await TaskUtils.tryLexParse(DefaultSettings, source);
   if (parsed.resultKind !== ResultKind.Ok) throw new Error(parsed.error.message);
@@ -361,6 +381,11 @@ export async function evaluatePowerQuery(source: string, rows: Scalar[][], hasHe
   const env: Environment = new Map();
   env.set('Source', () => fromGrid(rows, hasHeader));
   env.set('Int64.Type', () => ({ kind: 'type', name: 'Int64.Type' }));
+  const csvStyles = {
+    'CsvStyle.QuoteAfterDelimiter': 0, 'CsvStyle.QuoteAlways': 1, 'QuoteStyle.Csv': 0, 'QuoteStyle.None': 1,
+    'ExtraValues.List': 0, 'ExtraValues.Error': 1, 'ExtraValues.Ignore': 2,
+  };
+  for (const [name, value] of Object.entries({ ...queryTextEncodings, ...csvStyles })) env.set(name, () => value);
 
   const bind = (name: string, allowedArgs: number | [number, number], fn: MFunction) => {
     const [min, max] = typeof allowedArgs === 'number' ? [allowedArgs, allowedArgs] : allowedArgs;
@@ -374,6 +399,47 @@ export async function evaluatePowerQuery(source: string, rows: Scalar[][], hasHe
     });
   };
   bind('#table', 2, ([headers, data]) => makeTable(list(headers).map(text), list(data).map(list)));
+  bind('File.Contents', [1, 2], ([path, options]) => {
+    const name = text(path);
+    if (options != null && !(options instanceof Map)) throw new Error('File.Contents options must be a record.');
+    const file = files.get(name);
+    if (!file) throw new Error(`Attach a file for “${name}” in Local query files to run File.Contents.`);
+    if (file.byteLength > maxQueryFileBytes) throw new Error('A local query file may be at most 32 MiB.');
+    return { kind: 'binary', bytes: file };
+  });
+  bind('Binary.Buffer', 1, ([input]) => ({ kind: 'binary', bytes: bytes(input) }));
+  bind('Binary.Length', 1, ([input]) => bytes(input).byteLength);
+  bind('Text.FromBinary', [1, 2], ([input, encoding]) => input === null ? null
+    : decodeQueryBinary(bytes(input), encoding == null ? undefined : number(encoding)));
+  bind('Csv.Document', [1, 5], ([input, option, delimiterArg, extraArg, encodingArg]) => {
+    const record = option instanceof Map ? option : undefined;
+    if (record && (delimiterArg != null || extraArg != null || encodingArg != null)) {
+      throw new Error('Use Csv.Document options or positional settings.');
+    }
+    const get = (name: string) => record?.get(name)?.();
+    const columns = record ? get('Columns') : option;
+    const encoding = get('Encoding') ?? encodingArg;
+    const delimiter = get('Delimiter') ?? delimiterArg ?? ',';
+    const extra = number(get('ExtraValues') ?? extraArg ?? 2);
+    const quoteStyle = number(get('QuoteStyle') ?? 0);
+    const csvStyle = number(get('CsvStyle') ?? 0);
+    if (csvStyle !== 0 || ![0, 1].includes(quoteStyle) || ![0, 1, 2].includes(extra)) {
+      throw new Error('Csv.Document has an unsupported quote style or extra-values setting.');
+    }
+    const schema = columns && typeof columns === 'object' && 'kind' in columns && columns.kind === 'tableType' ? columns.columns : undefined;
+    let declared: number | string[] | undefined;
+    if (schema) declared = schema.map(column => column.name);
+    else if (Array.isArray(columns)) declared = columns.map(text);
+    else if (columns != null) declared = number(columns);
+    const value = typeof input === 'string' ? input : decodeQueryBinary(bytes(input), encoding == null ? undefined : number(encoding));
+    const csv = readQueryCsv(value, {
+      columns: declared, delimiter: Array.isArray(delimiter) ? delimiter.map(text).join('') : text(delimiter),
+      extra, quotedLineBreaks: quoteStyle === 0,
+    });
+    tick(Math.max(1, csv.names.length) * csv.data.length);
+    const values = schema ? csv.data.map(row => row.map((value, index) => convert(value, schema[index].type))) : csv.data;
+    return makeTable(csv.names, values);
+  });
   bind('Excel.CurrentWorkbook', 0, () => {
     const sources = Array.from(workbookSources, ([name, source]) => {
       const content: MTable = {
