@@ -193,19 +193,22 @@ export function prepareExcelPivots(book: IWorkbookData, pivots: PivotSpec[]) {
       const multiple = measureCount > 1;
       const rowWidth = summary.rowHeadings.length;
       const caption = Array<Scalar>(width).fill(null);
-      if (summary.measures.length === 1) caption[0] = summary.measureNames[0];
+      if (summary.measures.length === 1 && !summary.labelOnlyMeasure) caption[0] = summary.measureNames[0];
       if (!columnFields.length) caption[rowWidth] = 'Values';
       columnFields.forEach((field, level) => {
         if (rowWidth + level < width) caption[rowWidth + level] = headers[field];
       });
-      const rowHeadings = insertAxisItem(rowFields.map(field => headers[field]), summary.rowMeasurePosition, 'Values');
+      const rowHeadings = summary.labelOnlyMeasure ? [null]
+        : insertAxisItem(rowFields.map(field => headers[field]), summary.rowMeasurePosition, 'Values');
       const labels = columnFields.map((_, level) => {
         const last = !multiple && level === columnFields.length - 1;
         const row = last ? rowHeadings : Array<null>(rowWidth).fill(null);
-        const values = summary.columnPaths.flatMap((path, column) => {
-          const previous = summary.columnPaths[column - 1];
-          const repeats = previous && path.slice(0, level + 1).every((value, index) => value === previous[index]);
-          return [last || !repeats ? path[level] : null, ...Array<null>(measureCount - 1).fill(null)];
+        const values = summary.columnItems.flatMap(({ path, subtotal }, column) => {
+          const previous = summary.columnItems[column - 1];
+          const repeats = previous && !previous.subtotal && path.slice(0, level + 1).every((value, index) => value === previous.path[index]);
+          const value = subtotal ? (level === path.length - 1 ? `${path[level] ?? '(blank)'} Total` : null)
+            : last || !repeats ? path[level] ?? null : null;
+          return [value, ...Array<null>(measureCount - 1).fill(null)];
         });
         const totals = !summary.rowTotals ? [] : level !== columnFields.length - 1 ? Array<null>(measureCount).fill(null)
           : multiple ? summary.measureNames.map(name => `Total ${name}`) : ['Grand Total'];
@@ -213,16 +216,19 @@ export function prepareExcelPivots(book: IWorkbookData, pivots: PivotSpec[]) {
       });
       if (multiple) labels.push([
         ...rowHeadings,
-        ...summary.columnPaths.flatMap(() => summary.measureNames),
+        ...summary.columnItems.flatMap(() => summary.measureNames),
         ...(summary.rowTotals ? Array<null>(measureCount).fill(null) : []),
       ]);
       rows.splice(0, 1, caption, ...labels);
     }
     if (rows[0].length > maxColumns || rows.length > maxRows) throw new Error(`"${pivot.title}" exceeds Excel worksheet dimensions.`);
     // A pivot's on-sheet cache needs raw axis values. Excel labels blanks through its pivot items.
-    summary.rowItems.forEach(({ path, measure }, index) => {
-      const labels = insertAxisItem(path, summary.rowMeasurePosition, summary.measureNames[measure ?? 0]);
-      labels.forEach((value, column) => { rows[index + summary.headerRows][column] = value; });
+    summary.rowItems.forEach(({ path, subtotal }, index) => {
+      path.forEach((value, level) => {
+        if (subtotal && level === path.length - 1) return;
+        const column = level + Number(summary.rowMeasurePosition !== undefined && level >= summary.rowMeasurePosition);
+        rows[index + summary.headerRows][column] = value;
+      });
     });
 
     const pages = pivot.reportFilters ?? [];
@@ -316,6 +322,7 @@ function definitionXml(plan: PivotPlan, cacheId: number, items: Map<Scalar, numb
   const columnFields = pivotColumnFields(pivot);
   const hiddenRows = hiddenPivotItems(rowField, pivot.hiddenRows, pivot.hiddenRowItems);
   const hiddenColumns = hiddenPivotItems(columnField, pivot.hiddenColumns, pivot.hiddenColumnItems);
+  const subtotals = new Map([...(pivot.rowSubtotals ?? []), ...(pivot.columnSubtotals ?? [])].map(({ field, position }) => [field, position]));
   const pages = new Map((pivot.reportFilters ?? []).map(page => [page.field, page]));
   const measureFields = new Set(summary.measures.map(measure => measure.field));
   const axes = plan.headers.map((_heading, index) => {
@@ -331,17 +338,22 @@ function definitionXml(plan: PivotPlan, cacheId: number, items: Map<Scalar, numb
         ? Boolean(hiddenRows.get(index)?.has(value)) : Boolean(hiddenColumns.get(index)?.has(value));
     const nodes = [...items[index]].map(([value, x]) => `<item${isHidden(value) ? ' h="1"' : ''} x="${x}"/>`);
     const tabular = axis === 'axisRow' && summary.rowHeadings.length > 1 || axis === 'axisCol' && columnFields.length > 1;
+    const subtotal = subtotals.get(index);
+    const tabularLayout = tabular ? ` compact="0" outline="${xmlBool(subtotal === 'before')}" defaultSubtotal="${xmlBool(Boolean(subtotal))}"`
+      + (subtotal ? ` subtotalTop="${xmlBool(subtotal === 'before')}"` : '') : '';
+    const includeDefault = !tabular || Boolean(subtotal);
     return `<pivotField axis="${axis}"${format}${measure}${multi ? ' multipleItemSelectionAllowed="1"' : ''}
-      ${tabular ? ' compact="0" outline="0" defaultSubtotal="0"' : ''} showAll="0"><items count="${nodes.length + Number(!tabular)}">${nodes.join('')}${tabular ? '' : '<item t="default"/>'}</items></pivotField>`;
+      ${tabularLayout} showAll="0"><items count="${nodes.length + Number(includeDefault)}">${nodes.join('')}${includeDefault ? '<item t="default"/>' : ''}</items></pivotField>`;
   }).join('');
   const axisNodes = (prefix: 'row' | 'col', fields: number[], entries: typeof summary.rowItems, grand: boolean, measurePosition?: number) => {
     const layout = insertAxisItem(fields, measurePosition, -2);
     if (!layout.length) return `<${prefix}Items count="1"><i/></${prefix}Items>`;
     const identifier = (index: number | undefined) => index ? ` i="${index}"` : '';
-    const nodes = entries.map(({ path, measure }) => {
+    const nodes = entries.map(({ path, measure, subtotal }) => {
       const references = path.map((value, level) => items[fields[level]].get(value)!);
-      const coordinates = insertAxisItem(references, measurePosition, measure ?? 0);
-      return `<i${identifier(measure)}>${coordinates.map(index => `<x v="${index}"/>`).join('')}</i>`;
+      const entryPosition = measurePosition !== undefined && measurePosition <= path.length ? measurePosition : undefined;
+      const coordinates = insertAxisItem(references, entryPosition, measure ?? 0);
+      return `<i${subtotal ? ' t="default"' : ''}${identifier(measure)}>${coordinates.map(index => `<x v="${index}"/>`).join('')}</i>`;
     });
     if (grand) {
       const measures = measurePosition === undefined ? [undefined] : summary.measures.map((_, index) => index);
@@ -352,8 +364,8 @@ function definitionXml(plan: PivotPlan, cacheId: number, items: Map<Scalar, numb
   };
   const row = axisNodes('row', rowFields, summary.rowItems, summary.columnTotals, summary.rowMeasurePosition);
   const columnMeasurePosition = summary.rowMeasurePosition === undefined && summary.measures.length > 1 ? columnFields.length : undefined;
-  const columnEntries = summary.columnPaths.flatMap<(typeof summary.rowItems)[number]>(path => columnMeasurePosition === undefined ? [{ path, measure: undefined }]
-    : summary.measures.map((_, measure) => ({ path, measure })));
+  const columnEntries = summary.columnItems.flatMap<(typeof summary.rowItems)[number]>(item => columnMeasurePosition === undefined ? [{ ...item, measure: undefined }]
+    : summary.measures.map((_, measure) => ({ ...item, measure })));
   const column = summary.headerRows > 1 ? axisNodes('col', columnFields, columnEntries, summary.rowTotals, columnMeasurePosition)
     : '<colItems count="1"><i/></colItems>';
   const filterPart = pages.size ? `<pageFields count="${pages.size}">${[...pages.values()].map(page => {
@@ -364,7 +376,7 @@ function definitionXml(plan: PivotPlan, cacheId: number, items: Map<Scalar, numb
   const measures = summary.measures.map(({ field, aggregate }, index) =>
     `<dataField name="${xstring(summary.measureNames[index])}" fld="${field}" subtotal="${aggregate}" baseField="0" baseItem="0"/>`).join('');
   const valuesOnRows = summary.rowMeasurePosition === undefined ? '' : ` dataOnRows="1" dataPosition="${summary.rowMeasurePosition}"`;
-  return xmlDeclaration + `<pivotTableDefinition ${xmlNamespace} name="${xstring(plan.name)}" cacheId="${cacheId}" dataCaption="Values"${valuesOnRows} createdVersion="6" updatedVersion="6" minRefreshableVersion="3" useAutoFormatting="1" compact="0" compactData="0" rowGrandTotals="${xmlBool(pivot.rowTotals ?? pivot.totals)}" colGrandTotals="${xmlBool(summary.columnTotals)}">`
+  return xmlDeclaration + `<pivotTableDefinition ${xmlNamespace} name="${xstring(plan.name)}" cacheId="${cacheId}" dataCaption="Values"${valuesOnRows} createdVersion="6" updatedVersion="6" minRefreshableVersion="3" useAutoFormatting="1" compact="0" compactData="0" rowGrandTotals="${xmlBool(pivot.columnTotals ?? pivot.totals)}" colGrandTotals="${xmlBool(pivot.rowTotals ?? pivot.totals)}">`
     + `<location ref="${reference(plan.destination)}" firstHeaderRow="1" firstDataRow="${summary.headerRows}" firstDataCol="${summary.rowHeadings.length}"${pageCounts}/>`
     + `<pivotFields count="${plan.headers.length}">${axes}</pivotFields>${row}${column}${filterPart}`
     + `<dataFields count="${summary.measures.length}">${measures}</dataFields>`

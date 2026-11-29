@@ -3,30 +3,38 @@ import { DateSystem, type IRange, type IWorkbookData } from '@univerjs/core';
 import type JSZip from 'jszip';
 import type { Scalar } from '../analytics';
 import { uid } from '../model';
-import { aggregates, isPivotLayout, maxPivotMeasures, pivotCategory, type Aggregate, type PivotMeasure, type PivotReportFilter, type PivotSpec } from '../pivot';
+import { aggregates, isPivotLayout, maxPivotMeasures, pivotCategory, type Aggregate, type PivotMeasure, type PivotReportFilter, type PivotSpec, type PivotSubtotal } from '../pivot';
 import { readPart, scanXml, workbookPart, type XmlTag } from '../xlsx-package';
 import { cellCount, isPartTag, parseRange, relationshipId, relationships, relationType, target, workbookStructure } from '../xlsx-package';
 import { maxPivotCells } from './package';
 
 type Source = { sheetId: string; range: IRange; fields: Scalar[][] };
 type PivotItem = { cacheIndex: number; hidden: boolean };
-type PivotField = { items: PivotItem[]; multiple: boolean };
+type PivotField = { items: PivotItem[]; multiple: boolean; outline?: boolean; subtotalTop: boolean; defaultSubtotal?: boolean };
 type PageField = { field: number; selected?: number };
+type AxisItems = { count: number; grand: boolean; subtotalDepths: Set<number> };
 type LayoutPart = {
-  name: string; cacheId: string; ref?: string; rowTotals: boolean; columnTotals: boolean;
+  name: string; cacheId: string; ref?: string; rowTotals: boolean; columnTotals: boolean; outline: boolean;
   dataOnRows?: boolean; dataPosition?: number;
   rows: number[]; columns: number[]; data: PivotMeasure[];
+  rowItems: AxisItems; colItems: AxisItems;
   fields: PivotField[]; pages: PageField[]; pageRows: number; pageColumns: number; supported: boolean;
 };
 const enabled = (value: string | undefined) => value === '1' || value === 'true';
 const disabled = (value: string | undefined) => value === '0' || value === 'false';
+const customSubtotal = /^(sum|countA?|avg|max|min|product|stdDevP?|varP?)Subtotal$/;
+const axisItems = (): AxisItems => ({ count: 0, grand: false, subtotalDepths: new Set() });
 function supported(expression: unknown): asserts expression {
   if (!expression) throw new Error('Unsupported Excel PivotTable layout or source.');
 }
 
 function pivotLayout(xml: string): LayoutPart {
-  const result: LayoutPart = { name: '', cacheId: '', rowTotals: true, columnTotals: true, rows: [], columns: [], data: [], fields: [], pages: [], pageRows: 0, pageColumns: 1, supported: true };
+  const result: LayoutPart = {
+    name: '', cacheId: '', rowTotals: true, columnTotals: true, outline: false, rows: [], columns: [], data: [],
+    rowItems: axisItems(), colItems: axisItems(), fields: [], pages: [], pageRows: 0, pageColumns: 1, supported: true,
+  };
   let lastSection = '';
+  let subtotalDepth: number | undefined;
   scanXml(xml, entry => {
     if (!isPartTag(entry)) return;
     const { tag, depth } = entry;
@@ -35,8 +43,9 @@ function pivotLayout(xml: string): LayoutPart {
     if (depth === 0 && tag.local === 'pivotTableDefinition') {
       result.name = attr('name') ?? '';
       result.cacheId = attr('cacheId') ?? '';
-      result.rowTotals = !disabled(attr('rowGrandTotals'));
-      result.columnTotals = !disabled(attr('colGrandTotals'));
+      result.rowTotals = !disabled(attr('colGrandTotals'));
+      result.columnTotals = !disabled(attr('rowGrandTotals'));
+      result.outline = enabled(attr('outline'));
       if (attr('dataOnRows') !== undefined) result.dataOnRows = enabled(attr('dataOnRows'));
       if (attr('dataPosition') !== undefined) result.dataPosition = index('dataPosition');
     }
@@ -53,7 +62,25 @@ function pivotLayout(xml: string): LayoutPart {
       if (lastSection === 'colFields') result.columns.push(index('x'));
     }
     if (depth === 2 && lastSection === 'pivotFields' && tag.local === 'pivotField') {
-      result.fields.push({ items: [], multiple: enabled(attr('multipleItemSelectionAllowed')) });
+      const outline = attr('outline');
+      const defaultSubtotal = attr('defaultSubtotal');
+      result.fields.push({
+        items: [], multiple: enabled(attr('multipleItemSelectionAllowed')),
+        outline: outline === undefined ? undefined : enabled(outline),
+        subtotalTop: !disabled(attr('subtotalTop')),
+        defaultSubtotal: defaultSubtotal === undefined ? undefined : enabled(defaultSubtotal),
+      });
+      if ((attr('axis') === 'axisRow' || attr('axis') === 'axisCol')
+        && Object.keys(tag.attributes).some(name => customSubtotal.test(name) && enabled(attr(name)))) result.supported = false;
+    }
+    if (lastSection === 'rowItems' || lastSection === 'colItems') {
+      const axis = result[lastSection];
+      if (depth === 2 && tag.local === 'i') {
+        axis.count++;
+        if (attr('t') === 'grand') axis.grand = true;
+        if (attr('t') === 'default') subtotalDepth = Number(attr('r') ?? 0);
+      }
+      if (depth === 3 && tag.local === 'x' && subtotalDepth !== undefined) subtotalDepth++;
     }
     if (depth === 4 && lastSection === 'pivotFields' && tag.local === 'item') {
       result.fields.at(-1)?.items.push({ cacheIndex: index('x'), hidden: enabled(attr('h')) });
@@ -69,8 +96,30 @@ function pivotLayout(xml: string): LayoutPart {
       }
       result.data.push({ field: index('fld'), aggregate: aggregate as Aggregate, name: attr('name') });
     }
+  }, ({ depth, tag }) => {
+    if (depth === 2 && tag.local === 'i' && subtotalDepth !== undefined && (lastSection === 'rowItems' || lastSection === 'colItems')) {
+      result[lastSection].subtotalDepths.add(subtotalDepth);
+      subtotalDepth = undefined;
+    }
   });
   return result;
+}
+
+function axisSubtotals(layout: LayoutPart, fields: number[], items: AxisItems): PivotSubtotal[] | undefined {
+  const categories = fields.filter(field => field !== -2);
+  const inner = categories.at(-1);
+  const subtotals: PivotSubtotal[] = [];
+  fields.forEach((field, depth) => {
+    const settings = layout.fields[field];
+    if (field === -2 || field === inner || !settings || settings.defaultSubtotal === false) return;
+    const sibling = fields[depth + 1] === -2;
+    if (settings.defaultSubtotal === true || !items.count || items.subtotalDepths.has(depth + 1)
+      || sibling && items.subtotalDepths.has(depth + 2)) {
+      const position = (settings.outline ?? layout.outline) && settings.subtotalTop ? 'before' : 'after';
+      subtotals.push({ field, position });
+    }
+  });
+  return subtotals.length ? subtotals : undefined;
 }
 
 function sharedValue(entry: XmlTag, epoch: number): Scalar {
@@ -215,6 +264,8 @@ export async function readExcelPivots(zip: JSZip, book: IWorkbookData, tables: W
       supported(!linkedCache || target(path, linkedCache) === cachePath);
       if (!sources.has(cachePath)) sources.set(cachePath, cacheSource(zip, cachePath, sheetIds, tableSource, epoch));
       const source = await sources.get(cachePath)!;
+      const rowTotals = columns.length && layout.colItems.count ? layout.colItems.grand : layout.rowTotals;
+      const columnTotals = rows.length && layout.rowItems.count ? layout.rowItems.grand : layout.columnTotals;
       const pivot: PivotSpec = {
         id: uid(), title: layout.name, sheetId: source.sheetId, range: source.range,
         destination: layout.pages.length && !filterRange(layout, outputRange) ? undefined
@@ -224,8 +275,9 @@ export async function readExcelPivots(zip: JSZip, book: IWorkbookData, tables: W
         valueField: layout.data[0].field, aggregate: layout.data[0].aggregate, valueName: layout.data[0].name,
         additionalMeasures: layout.data.length > 1 ? layout.data.slice(1) : undefined,
         rowMeasurePosition,
-        totals: layout.columnTotals && layout.rowTotals,
-        rowTotals: layout.rowTotals, columnTotals: layout.columnTotals,
+        rowSubtotals: axisSubtotals(layout, layout.rows, layout.rowItems),
+        columnSubtotals: axisSubtotals(layout, layout.columns, layout.colItems),
+        totals: columnTotals && rowTotals, rowTotals, columnTotals,
       };
       pivot.reportFilters = reportFilters(layout, source);
       supported(isPivotLayout(pivot, source.fields.length));

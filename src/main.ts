@@ -40,7 +40,7 @@ import { exportSnapshot } from './export-snapshot';
 import { watchDataTables } from './what-if/live';
 import { isTransform, parseAutomation, runQuery, transforms, type PowerQuery, type QuerySpec, type Scalar, type StepQuery } from './analytics';
 import { bindPivotFilters } from './pivot-filters-ui';
-import { aggregates, buildPivot, maxPivotMeasures, type Aggregate, type PivotMeasure, type PivotSpec } from './pivot';
+import { aggregates, buildPivot, maxPivotMeasures, type Aggregate, type PivotMeasure, type PivotSpec, type PivotSubtotal } from './pivot';
 import { isProcedureName, parseVba } from './vba/parser';
 import type { EmbeddedModule } from './vba/project';
 import type { MacroSource } from './vba/runtime';
@@ -783,9 +783,11 @@ function editPivot(pivot: PivotSpec) {
     <label>Rows<select id="pivot-rows"><option value="">None</option>${fieldOptions}</select></label>
     <div id="pivot-extra-rows"></div>
     <button id="pivot-add-row" class="quiet">Add row field</button>
+    <div id="pivot-row-subtotals"></div>
     <label>Columns<select id="pivot-columns"><option value="">None</option>${fieldOptions}</select></label>
     <div id="pivot-extra-columns"></div>
     <button id="pivot-add-column" class="quiet">Add column field</button>
+    <div id="pivot-column-subtotals"></div>
     <label>Values<select id="pivot-values">${fieldOptions}</select></label>
     <label>Summarize by<select id="pivot-aggregate">${aggregateOptions}</select></label>
     <label>Value label (optional)<input id="pivot-value-label" maxlength="255" value="${escape(pivot.valueName ?? '')}"></label>
@@ -810,8 +812,11 @@ function editPivot(pivot: PivotSpec) {
   const extraRows: (number | undefined)[] = [...(pivot.additionalRowFields ?? [])];
   const extraColumns: (number | undefined)[] = [...(pivot.additionalColumnFields ?? [])];
   const chosenFields = (fields: (number | undefined)[]) => fields.filter((index): index is number => index !== undefined);
-  const rowAxes = () => rowField.value === '' ? [] : [Number(rowField.value), ...chosenFields(extraRows)];
   const columnField = field('#pivot-columns');
+  const chosenAxis = (primary: HTMLSelectElement, extras: (number | undefined)[]) =>
+    primary.value === '' ? [] : [Number(primary.value), ...chosenFields(extras)];
+  const rowAxes = () => chosenAxis(rowField, extraRows);
+  const columnAxes = () => chosenAxis(columnField, extraColumns);
   const measures: PivotMeasure[] = (pivot.additionalMeasures ?? []).map(measure => ({ ...measure }));
   const valuePosition = field('#pivot-value-position');
   let rowMeasurePosition = pivot.rowMeasurePosition;
@@ -829,17 +834,32 @@ function editPivot(pivot: PivotSpec) {
   });
   const reportFilters = bindPivotFilters({
     host: $('#pivot-report-filters'), data, labels, filters: pivot.reportFilters ?? [], escape,
-    occupiedFields: () => [...rowAxes(), ...(
-      columnField.value === '' ? [] : [Number(columnField.value), ...chosenFields(extraColumns)]
-    )],
+    occupiedFields: () => [...rowAxes(), ...columnAxes()],
     displayNames: index => {
       const column = pivot.range.startColumn + index;
       return sourceRange(pivot.sheetId, { ...pivot.range, startColumn: column, endColumn: column }).getDisplayValues();
     },
   });
-  const bindAxis = (axis: 'row' | 'column', fields: (number | undefined)[], primary: HTMLSelectElement) => {
+  const bindAxis = (axis: 'row' | 'column', fields: (number | undefined)[], primary: HTMLSelectElement, subtotals: PivotSubtotal[] = []) => {
     const extra = $(`#pivot-extra-${axis === 'row' ? 'rows' : 'columns'}`);
     const add = $<HTMLButtonElement>(`#pivot-add-${axis}`);
+    const subtotalControls = $(`#pivot-${axis}-subtotals`);
+    const positions = new Map(subtotals.map(({ field, position }) => [field, position]));
+    const eligibleFields = () => [...new Set(chosenAxis(primary, fields).slice(0, -1))];
+    const renderSubtotals = () => {
+      subtotalControls.innerHTML = eligibleFields().map(index => `<label>${escape(labels[index])} subtotal
+        <select data-subtotal-field="${index}"><option value="">None</option>
+          <option value="before">Before details</option><option value="after">After details</option>
+        </select></label>`).join('');
+      subtotalControls.querySelectorAll<HTMLSelectElement>('select').forEach(select => {
+        const index = Number(select.dataset.subtotalField);
+        select.value = positions.get(index) ?? '';
+        select.addEventListener('change', () => {
+          if (select.value === 'before' || select.value === 'after') positions.set(index, select.value);
+          else positions.delete(index);
+        });
+      });
+    };
     const render = () => {
       extra.innerHTML = fields.map((_, index) => `<div class="pivot-extra-row">
         <label>${axis === 'row' ? 'Row' : 'Column'} field ${index + 2}<select data-pivot-${axis}="${index}">
@@ -851,6 +871,7 @@ function editPivot(pivot: PivotSpec) {
         select.value = fields[index] === undefined ? '' : String(fields[index]);
         select.addEventListener('change', () => {
           fields[index] = select.value ? Number(select.value) : undefined;
+          renderSubtotals();
           reportFilters.render();
           if (axis === 'row') renderValuePosition();
         });
@@ -864,6 +885,7 @@ function editPivot(pivot: PivotSpec) {
         });
       });
       add.disabled = !primary.value || fields.length + 1 >= labels.length;
+      renderSubtotals();
     };
     render();
     primary.addEventListener('change', () => {
@@ -877,9 +899,16 @@ function editPivot(pivot: PivotSpec) {
       render();
       [...extra.querySelectorAll<HTMLSelectElement>('select')].at(-1)?.focus();
     });
+    return () => {
+      const selected = eligibleFields().flatMap(field => {
+        const position = positions.get(field);
+        return position ? [{ field, position }] : [];
+      });
+      return selected.length ? selected : undefined;
+    };
   };
-  bindAxis('row', extraRows, rowField);
-  bindAxis('column', extraColumns, columnField);
+  const readRowSubtotals = bindAxis('row', extraRows, rowField, pivot.rowSubtotals);
+  const readColumnSubtotals = bindAxis('column', extraColumns, columnField, pivot.columnSubtotals);
   const extraValues = $('#pivot-extra-values');
   const addValue = $<HTMLButtonElement>('#pivot-add-value');
   const renderMeasures = () => {
@@ -923,7 +952,7 @@ function editPivot(pivot: PivotSpec) {
       const column = columnField.value;
       const rows = chosenFields(extraRows);
       const columns = chosenFields(extraColumns);
-      const occupied = [...rowAxes(), ...(column ? [Number(column), ...columns] : [])];
+      const occupied = [...rowAxes(), ...columnAxes()];
       if (new Set(occupied).size !== occupied.length) throw new Error('Choose distinct row and column fields.');
       const updated: PivotSpec = {
         ...pivot,
@@ -937,6 +966,8 @@ function editPivot(pivot: PivotSpec) {
         valueName: $<HTMLInputElement>('#pivot-value-label').value.trim() || undefined,
         additionalMeasures: measures.length ? measures : undefined,
         rowMeasurePosition: measures.length && valuePosition.value !== '' ? Number(valuePosition.value) : undefined,
+        rowSubtotals: readRowSubtotals(),
+        columnSubtotals: readColumnSubtotals(),
         rowTotals: $<HTMLInputElement>('#pivot-row-totals').checked,
         columnTotals: $<HTMLInputElement>('#pivot-column-totals').checked,
         reportFilters: reportFilters.read(),

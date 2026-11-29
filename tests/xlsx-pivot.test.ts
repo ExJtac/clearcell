@@ -306,6 +306,53 @@ it('uses only the measures as row labels when there are no category row fields',
   expect(output.getCell('A5').value).toBeNull();
 });
 
+it('combines row and column subtotals from source records and retains their positions in Excel', async () => {
+  const workbook = blankWorkbook('Subtotal checks');
+  const [sheetId] = workbook.sheetOrder;
+  const rows = [
+    ['Region', 'City', 'Category', 'Quarter', 'Amount'],
+    ['East', 'Metro', 'Hardware', 'Q1', 10],
+    ['East', 'Metro', 'Hardware', 'Q1', 30],
+    ['East', 'River', 'Hardware', 'Q2', 50],
+    ['East', 'River', 'Services', 'Q1', 90],
+    ['West', 'Coast', 'Hardware', 'Q1', 100],
+    ['East', 'Hidden', 'Hardware', 'Q1', 2000],
+  ];
+  rows.forEach((row, r) => row.forEach((v, c) => { (workbook.sheets[sheetId].cellData![r] ??= {})[c] = { v }; }));
+  const spec: PivotSpec = {
+    id: 'subtotals', title: 'Average sales', sheetId,
+    range: { startRow: 0, endRow: 6, startColumn: 0, endColumn: 4 },
+    rowField: 0, additionalRowFields: [1], columnField: 2, additionalColumnFields: [3],
+    valueField: 4, aggregate: 'average', totals: true, hiddenRowItems: [{ field: 1, items: ['Hidden'] }],
+    rowSubtotals: [{ field: 0, position: 'before' }], columnSubtotals: [{ field: 2, position: 'after' }],
+  };
+  expect(buildPivot(rows, spec)).toEqual([
+    ['Region', 'City', 'Hardware / Q1', 'Hardware / Q2', 'Hardware Total', 'Services / Q1', 'Services Total', 'Grand total'],
+    ['East Total', null, 20, 50, 30, 90, 90, 45],
+    ['East', 'Metro', 20, null, 20, null, null, 20],
+    ['East', 'River', null, 50, 50, 90, 90, 70],
+    ['West Total', null, 100, null, 100, null, null, 100],
+    ['West', 'Coast', 100, null, 100, null, null, 100],
+    ['Grand total', null, 140 / 3, 50, 47.5, 90, 90, 56],
+  ]);
+  const bytes = await exportXlsx(workbook, undefined, [spec]);
+  const zip = await JSZip.loadAsync(bytes);
+  const xml = await zip.file('xl/pivotTables/pivotTable1.xml')!.async('string');
+  expect(xml).toContain('outline="1" defaultSubtotal="1" subtotalTop="1"');
+  expect(xml).toContain('outline="0" defaultSubtotal="1" subtotalTop="0"');
+  expect(xml).toContain('<rowItems count="6"><i t="default"><x v="0"/></i>');
+  expect(xml).toContain('<colItems count="6">');
+  const reopened = await importXlsx(bytes, 'subtotals.xlsx');
+  if (!reopened.ok) throw new Error(reopened.error);
+  expect(reopened.value.pivots).toMatchObject([{ rowSubtotals: spec.rowSubtotals, columnSubtotals: spec.columnSubtotals }]);
+  expect(parseDocument(JSON.stringify(reopened.value)).ok).toBe(true);
+  const excel = new ExcelJS.Workbook();
+  await excel.xlsx.load(bytes);
+  const output = excel.getWorksheet(spec.title)!;
+  expect(['A4', 'E2', 'E4', 'E9', 'H9'].map(address => output.getCell(address).value))
+    .toEqual(['East Total', 'Hardware Total', 30, 47.5, 56]);
+});
+
 it('places multiple measures on the Values axis when the layout has no column fields', async () => {
   const { book, pivot } = fixture();
   const spec: PivotSpec = { ...pivot, columnField: null, valueName: 'Typical sale', additionalMeasures: [{ field: 2, aggregate: 'max' }] };

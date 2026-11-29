@@ -682,12 +682,15 @@ async function testPivotAxes(window) {
     const text = row => [...row.cells].map(cell => cell.textContent).join(',');
     const header = text(table.rows[0]);
     const last = text(table.rows[table.rows.length - 1]);
-    const previousPosition = document.querySelector('#pivot-value-position');
-    document.querySelector('#pivot-edit').click();
-    const position = await wait(() => {
-      const next = document.querySelector('#pivot-value-position');
-      return next !== previousPosition && next;
-    });
+    const editFields = async selector => {
+      const previous = document.querySelector(selector);
+      document.querySelector('#pivot-edit').click();
+      return wait(() => {
+        const next = document.querySelector(selector);
+        return next !== previous && next;
+      });
+    };
+    const position = await editFields('#pivot-value-position');
     position.value = '1';
     position.dispatchEvent(new Event('change'));
     document.querySelector('#pivot-save').click();
@@ -695,7 +698,18 @@ async function testPivotAxes(window) {
       const next = document.querySelector('#pivot-preview table');
       return next !== table && next;
     });
-    return { header, last, vertical: [...vertical.rows].map(text) };
+    const rowSubtotal = await editFields('#pivot-row-subtotals select');
+    rowSubtotal.value = 'before';
+    rowSubtotal.dispatchEvent(new Event('change'));
+    const columnSubtotal = document.querySelector('#pivot-column-subtotals select');
+    columnSubtotal.value = 'after';
+    columnSubtotal.dispatchEvent(new Event('change'));
+    document.querySelector('#pivot-save').click();
+    const subtotals = await wait(() => {
+      const next = document.querySelector('#pivot-preview table');
+      return next !== vertical && next;
+    });
+    return { header, last, vertical: [...vertical.rows].map(text), subtotals: [...subtotals.rows].map(text) };
   })()`, true);
   const expected = ['Region', 'City', ...['Retail / Q1', 'Retail / Q2', 'Trade / Q1', 'Grand total'].flatMap(group =>
     [`${group} / Count nonempty of Amount`, `${group} / Total amount`])].join(',');
@@ -715,6 +729,10 @@ async function testPivotAxes(window) {
   ];
   if (JSON.stringify(values.vertical) !== JSON.stringify(vertical)) {
     throw new Error(`Unexpected PivotTable with values on the row axis: ${JSON.stringify(values.vertical)}`);
+  }
+  if (values.subtotals[1] !== 'East Total,Count nonempty of Amount,,1,1,2,,,2'
+    || values.subtotals.at(-1) !== 'Grand total,Total amount,,10,12,22,14,14,36') {
+    throw new Error(`Unexpected PivotTable subtotal values: ${JSON.stringify(values.subtotals)}`);
   }
 }
 
