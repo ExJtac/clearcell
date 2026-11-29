@@ -1,4 +1,4 @@
-import { isPivotDateOperator, type PivotDateFilter } from '../pivot-dates';
+import { isPivotDateOperator, isPivotDatePeriod, type PivotDateFilter } from '../pivot-dates';
 import type { PivotLabelFilter } from '../pivot-labels';
 import { isPivotRank, isPivotRankLimit, isPivotValueOperator, isPivotValueRange, type PivotValueFilter } from '../pivot-values';
 import { children, elements, sub, type XmlElement } from '../xlsx-elements';
@@ -65,7 +65,7 @@ export function readPivotFilters(xml: string): AdvancedFilters | undefined {
     const field = Number(fld);
     const label = readPivotLabelFilter(filter, column, field);
     if (label) labels.push(label);
-    else if (isPivotDateOperator(filter.attributes.type)) {
+    else if (isPivotDateOperator(filter.attributes.type) || isPivotDatePeriod(filter.attributes.type)) {
       const date = readPivotDateFilter(filter, column, field);
       if (!date) return undefined;
       dates.push(date);

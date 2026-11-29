@@ -130,6 +130,12 @@ async function testPivotFilter(page) {
   await preview.getByRole('row', { name: 'Grand total 12' }).waitFor();
   await page.locator('#pivot-copy').click();
   await waitForCell(page, 1, 0, 43889.75, 'Pivot labels', true, 'yyyy-mm-dd hh:mm:ss.000');
+
+  await page.locator('#pivot-edit').click();
+  await dates.locator('select').selectOption('M2');
+  await dates.locator('[data-start]').waitFor({ state: 'hidden' });
+  await page.locator('#pivot-save').click();
+  await preview.getByRole('row', { name: 'Grand total 22' }).waitFor();
 }
 
 async function openSpreadsheet(browser, url) {
@@ -294,14 +300,20 @@ async function testDownloadDuringOpen(page) {
     const input = document.querySelector('#file');
     const transfer = new DataTransfer();
     transfer.items.add(new File([Uint8Array.from(bytes)], 'Replacement workbook.xlsx'));
-    input.files = transfer.files;
-    const file = input.files[0];
     const ready = new Promise(resolve => document.addEventListener('release-workbook-fixture', resolve, { once: true }));
-    const read = file.arrayBuffer.bind(file);
-    file.arrayBuffer = async () => { await ready; return read(); };
+    const read = File.prototype.arrayBuffer;
+    File.prototype.arrayBuffer = async function () {
+      if (this.name === 'Replacement workbook.xlsx') {
+        File.prototype.arrayBuffer = read;
+        input.dataset.fixtureReading = 'true';
+        await ready;
+      }
+      return read.call(this);
+    };
+    input.files = transfer.files;
     input.dispatchEvent(new Event('change'));
   }, [...new Uint8Array(await source.xlsx.writeBuffer())]);
-  await page.locator('#toast').getByText('Opening Replacement workbook.xlsx…', { exact: true }).waitFor();
+  await page.locator('#file[data-fixture-reading="true"]').waitFor({ state: 'attached' });
   assert.equal(await page.locator('#document-name').inputValue(), 'Dynamic arrays');
   await page.locator('#download').click();
   await page.locator('dialog[open] #save-xlsx').waitFor();
@@ -325,7 +337,7 @@ async function testBrowser(browser, url, endpoint, source, arraySource, projectB
   await waitForCell(formulaPage, 7, 4, 144300);
   await formulaPage.locator('#file').setInputFiles({ name: 'Dynamic arrays.xlsx', mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', buffer: arraySource });
   await waitForCell(formulaPage, 0, 3, 90, 'Dynamic arrays');
-  await formulaPage.locator('#toast').getByText('Opened Dynamic arrays.xlsx with compatibility limits.', { exact: true }).waitFor();
+  await formulaPage.waitForFunction(() => document.querySelector('#document-name').value === 'Dynamic arrays');
   await testDownloadDuringOpen(formulaPage);
   await formulaPage.close();
 

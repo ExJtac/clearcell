@@ -933,8 +933,17 @@ async function testPivotAxes(window) {
       const next = document.querySelector('#pivot-preview table');
       return next !== ranked && next;
     });
+    const monthRule = await editFields('[data-date-field="5"] select');
+    monthRule.value = 'M3';
+    monthRule.dispatchEvent(new Event('change'));
+    document.querySelector('#pivot-save').click();
+    const march = await wait(() => {
+      const next = document.querySelector('#pivot-preview table');
+      return next !== dated && next;
+    });
     return { header, last, vertical: [...vertical.rows].map(text), subtotals: [...subtotals.rows].map(text),
-      filtered: [...filtered.rows].map(text), rule: saved.value, ranked: [...ranked.rows].map(text), dated: [...dated.rows].map(text) };
+      filtered: [...filtered.rows].map(text), rule: saved.value, ranked: [...ranked.rows].map(text), dated: [...dated.rows].map(text),
+      march: [...march.rows].map(text) };
   })()`, true);
   const expected = ['Region', 'City', ...['Retail / Q1', 'Retail / Q2', 'Trade / Q1', 'Grand total'].flatMap(group =>
     [`${group} / Count nonempty of Amount`, `${group} / Total amount`])].join(',');
@@ -969,6 +978,10 @@ async function testPivotAxes(window) {
   if (!values.dated.some(row => row.includes('Metro,2024-02-29 18:00:00.000')) || values.dated.some(row => row.includes('River'))
     || !values.dated.at(-1).endsWith(',10')) {
     throw new Error(`Unexpected PivotTable date filter: ${JSON.stringify(values.dated)}`);
+  }
+  if (!values.march.some(row => row.includes('River,2024-03-01')) || values.march.some(row => row.includes('Metro'))
+    || !values.march.at(-1).endsWith(',12')) {
+    throw new Error(`Unexpected PivotTable month filter: ${JSON.stringify(values.march)}`);
   }
 }
 

@@ -1,11 +1,11 @@
-import { DateSystem } from '@univerjs/core';
+import { DateSystem, numfmt } from '@univerjs/core';
 import ExcelJS from 'exceljs';
 import JSZip from 'jszip';
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
 import { exportXlsx, importXlsx } from '../src/exchange';
 import { blankWorkbook, parseDocument } from '../src/model';
 import { buildPivot, summarizePivot, type PivotSpec } from '../src/pivot';
-import { selectedPivotDate, type PivotDateOperator } from '../src/pivot-dates';
+import { selectedPivotDate, type PivotDateOperator, type PivotDatePeriod } from '../src/pivot-dates';
 import { selectedPivotLabel, type PivotLabelOperator } from '../src/pivot-labels';
 
 function fixture() {
@@ -122,6 +122,78 @@ it('applies every absolute date condition to whole days or exact timestamps', ()
   const match = selectedPivotDate({ field: 0, operator: 'dateEqual', value: oneSecond, wholeDay: false });
   expect(match(oneSecond + 1e-10)).toBe(true);
   expect(match(oneSecond + 1 / 86_400_000)).toBe(false);
+});
+
+it.each([DateSystem.Date1900, DateSystem.Date1904])('applies relative date periods at leap, week, month, quarter, and year boundaries (%s)', dateSystem => {
+  const today = new Date(2024, 1, 29, 20, 30);
+  const serial = (value: string) => numfmt.parseDate(value, { dateSystem })!.v;
+  const cases: [PivotDatePeriod, string, string][] = [
+    ['yesterday', '2024-02-28', '2024-02-29'], ['today', '2024-02-29', '2024-03-01'], ['tomorrow', '2024-03-01', '2024-03-02'],
+    ['lastWeek', '2024-02-18', '2024-02-25'], ['thisWeek', '2024-02-25', '2024-03-03'], ['nextWeek', '2024-03-03', '2024-03-10'],
+    ['lastMonth', '2024-01-01', '2024-02-01'], ['thisMonth', '2024-02-01', '2024-03-01'], ['nextMonth', '2024-03-01', '2024-04-01'],
+    ['lastQuarter', '2023-10-01', '2024-01-01'], ['thisQuarter', '2024-01-01', '2024-04-01'], ['nextQuarter', '2024-04-01', '2024-07-01'],
+    ['lastYear', '2023-01-01', '2024-01-01'], ['thisYear', '2024-01-01', '2025-01-01'], ['nextYear', '2025-01-01', '2026-01-01'],
+    ['yearToDate', '2024-01-01', '2024-03-01'],
+  ];
+  for (const [operator, first, afterLast] of cases) {
+    const matches = selectedPivotDate({ field: 0, operator }, dateSystem, today);
+    const start = serial(first), until = serial(afterLast);
+    expect([start - 0.25, start, until - 0.25, until, null, first].map(matches), operator)
+      .toEqual([false, true, true, false, false, false]);
+  }
+  for (let month = 1; month <= 12; month++) {
+    const day = `${String(month).padStart(2, '0')}-24`;
+    const matchMonth = selectedPivotDate({ field: 0, operator: `M${month}` as PivotDatePeriod }, dateSystem, today);
+    const matchQuarter = selectedPivotDate({ field: 0, operator: `Q${Math.ceil(month / 3)}` as PivotDatePeriod }, dateSystem, today);
+    expect(matchMonth(serial(`2020-${day}`))).toBe(true);
+    expect(matchMonth(serial(`2021-${day}`) + 0.5)).toBe(true);
+    for (const nonmatching of [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12].filter(item => item !== month)) {
+      const serialOtherMonth = serial(`2021-${String(nonmatching).padStart(2, '0')}-01`);
+      expect(matchMonth(serialOtherMonth)).toBe(false);
+      expect(matchQuarter(serialOtherMonth)).toBe(Math.ceil(nonmatching / 3) === Math.ceil(month / 3));
+    }
+  }
+});
+
+it('exchanges dynamic date conditions and recalculates them against the current calendar', async () => {
+  const book = blankWorkbook('Relative dates');
+  const [sheetId] = book.sheetOrder;
+  const sheet = book.sheets[sheetId];
+  const source = [['Ordered', 'Amount'], [45350.5, 15], [45351.75, 22], [45352.25, 34]];
+  for (const [r, values] of source.entries()) for (const [c, v] of values.entries()) {
+    (sheet.cellData![r] ??= {})[c] = { v, ...(r && c === 0 ? { s: { n: { pattern: 'yyyy-mm-dd hh:mm:ss' } } } : {}) };
+  }
+  const pivot: PivotSpec = {
+    id: 'today', title: 'Orders today', sheetId, rowField: 0, columnField: null, valueField: 1, aggregate: 'sum', totals: true,
+    range: { startRow: 0, endRow: 3, startColumn: 0, endColumn: 1 }, dateFilters: [{ field: 0, operator: 'today' }],
+  };
+  vi.useFakeTimers({ toFake: ['Date'] });
+  try {
+    vi.setSystemTime(new Date(2024, 1, 29, 12));
+    const bytes = await exportXlsx(book, undefined, [pivot]);
+    const zip = await JSZip.loadAsync(bytes);
+    const part = 'xl/pivotTables/pivotTable1.xml';
+    const definition = await zip.file(part)!.async('string');
+    expect(definition).toContain('type="today" evalOrder="-1"');
+    expect(definition).toContain('<dynamicFilter type="today"/>');
+    const excel = new ExcelJS.Workbook();
+    await excel.xlsx.load(bytes);
+    expect(excel.getWorksheet(pivot.title)?.getCell('B3').value).toBe(22);
+    const imported = await importXlsx(bytes, 'relative.xlsx');
+    if (!imported.ok) throw new Error(imported.error);
+    const restored = imported.value.pivots![0];
+    expect(restored.dateFilters).toEqual(pivot.dateFilters);
+    expect(parseDocument(JSON.stringify(imported.value))).toMatchObject({ ok: true, value: { pivots: [{ dateFilters: pivot.dateFilters }] } });
+    vi.setSystemTime(new Date(2024, 2, 1, 12));
+    expect(buildPivot(source, restored).at(-1)?.at(-1)).toBe(34);
+    zip.file(part, definition.replace('<dynamicFilter type="today"/>', '<dynamicFilter type="yesterday"/>'));
+    const mismatch = await importXlsx(await zip.generateAsync({ type: 'arraybuffer' }), 'mismatch.xlsx');
+    expect(mismatch).toMatchObject({ ok: true, value: { warnings: expect.arrayContaining([
+      '1 PivotTable(s) use an unsupported layout or source. Their saved results remain in the worksheet cells.',
+    ]) } });
+  } finally {
+    vi.useRealTimers();
+  }
 });
 
 it.each([DateSystem.Date1900, DateSystem.Date1904])('filters both axes before ranking and exchanges native PivotTable date criteria (%s)', async dateSystem => {

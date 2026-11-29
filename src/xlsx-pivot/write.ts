@@ -187,6 +187,8 @@ export function prepareExcelPivots(book: IWorkbookData, pivots: PivotSpec[]) {
   const pivotNames = new Map<string, Set<string>>();
   const placed = new Map<string, IRange[]>();
   const plans: PivotPlan[] = [];
+  const dateSystem = book.dateSystem ?? DateSystem.Date1900;
+  const today = new Date();
   for (const pivot of pivots) {
     const rowFields = pivotRowFields(pivot);
     const columnFields = pivotColumnFields(pivot);
@@ -196,8 +198,7 @@ export function prepareExcelPivots(book: IWorkbookData, pivots: PivotSpec[]) {
     if (headers.some(name => !name || name.length > 255) || new Set(headers.map(header => header.toLowerCase())).size !== headers.length) {
       throw new Error(`"${pivot.title}" needs unique, nonempty source headers of at most 255 characters for Excel export.`);
     }
-    const dateSystem = book.dateSystem ?? DateSystem.Date1900;
-    const summary = summarizePivot(source, pivot, dateSystem);
+    const summary = summarizePivot(source, pivot, dateSystem, today);
     const rows = summary.output.map(row => [...row]);
     const measureCount = summary.rowMeasurePosition === undefined ? summary.measures.length : 1;
     if (summary.headerRows > 1) {

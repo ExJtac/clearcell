@@ -1,4 +1,4 @@
-import { isPivotDateOperator, isPivotDateRange, validPivotDateCondition, type PivotDateFilter } from '../pivot-dates';
+import { isPivotDateOperator, isPivotDatePeriod, isPivotDateRange, validPivotDateCondition, type AbsolutePivotDateFilter, type PivotDateFilter } from '../pivot-dates';
 import { children, sub, type XmlElement } from '../xlsx-elements';
 
 const extensionUri = '{0605FD5F-26C8-4aeb-8148-2DB25E43C511}';
@@ -25,16 +25,22 @@ function readWholeDay(filter: XmlElement): boolean | undefined {
 
 export function readPivotDateFilter(filter: XmlElement, column: XmlElement, field: number): PivotDateFilter | undefined {
   const { type: operator, iMeasureFld, stringValue1, stringValue2 } = filter.attributes;
-  if (!isPivotDateOperator(operator) || iMeasureFld !== undefined || stringValue1 !== undefined || stringValue2 !== undefined) return undefined;
+  if (iMeasureFld !== undefined || stringValue1 !== undefined || stringValue2 !== undefined) return undefined;
   const wholeDay = readWholeDay(filter);
+  if (wholeDay === undefined) return undefined;
+  if (isPivotDatePeriod(operator)) {
+    const dynamic = sub(column, 'dynamicFilter');
+    return dynamic?.attributes.type === operator && !dynamic.children.length ? { field, operator } : undefined;
+  }
+  if (!isPivotDateOperator(operator)) return undefined;
   const custom = sub(column, 'customFilters');
-  if (wholeDay === undefined || !custom) return undefined;
+  if (!custom) return undefined;
   const criteria = children(custom, 'customFilter');
   const range = isPivotDateRange(operator);
   const between = operator === 'dateBetween';
   const and = custom.attributes.and === undefined ? false : booleanValues[custom.attributes.and];
   if (criteria.length !== (range ? 2 : 1) || criteria.length !== custom.children.length || and !== between) return undefined;
-  let rule: PivotDateFilter;
+  let rule: AbsolutePivotDateFilter;
   if (range) {
     const start = criteria.find(({ attributes }) => between ? attributes.operator === 'greaterThanOrEqual' || attributes.operator === 'greaterThan'
       : attributes.operator === 'lessThan');
@@ -49,16 +55,20 @@ export function readPivotDateFilter(filter: XmlElement, column: XmlElement, fiel
   return validPivotDateCondition(rule) ? rule : undefined;
 }
 
-export function writePivotDateFilter({ field, operator, value, end, wholeDay, excludeStart }: PivotDateFilter, id: number) {
+export function writePivotDateFilter(rule: PivotDateFilter, id: number) {
+  const { field, operator } = rule;
+  const filter = (criteria: string, extension = '') =>
+    `<filter fld="${field}" type="${operator}" evalOrder="-1" id="${id}">`
+    + `<autoFilter ref="A1"><filterColumn colId="0">${criteria}</filterColumn></autoFilter>${extension}</filter>`;
+  if (!('value' in rule)) return filter(`<dynamicFilter type="${rule.operator}"/>`);
+  const { operator: condition, value, end, wholeDay, excludeStart } = rule;
   const criterion = (condition: string, serial: number) => `<customFilter operator="${condition}" val="${serial}"/>`;
-  const between = operator === 'dateBetween';
-  const criteria = isPivotDateRange(operator)
+  const between = condition === 'dateBetween';
+  const criteria = isPivotDateRange(condition)
     ? criterion(between ? excludeStart ? 'greaterThan' : 'greaterThanOrEqual' : 'lessThan', value)
       + criterion(between ? 'lessThanOrEqual' : 'greaterThan', end!)
-    : criterion(comparisons[operator as keyof typeof comparisons], value);
+    : criterion(comparisons[condition as keyof typeof comparisons], value);
   const extension = wholeDay
     ? `<extLst><ext uri="${extensionUri}"><x15:pivotFilter xmlns:x15="${extensionNamespace}" useWholeDay="1"/></ext></extLst>` : '';
-  return `<filter fld="${field}" type="${operator}" evalOrder="-1" id="${id}">`
-    + `<autoFilter ref="A1"><filterColumn colId="0"><customFilters${between ? ' and="1"' : ''}>`
-    + `${criteria}</customFilters></filterColumn></autoFilter>${extension}</filter>`;
+  return filter(`<customFilters${between ? ' and="1"' : ''}>${criteria}</customFilters>`, extension);
 }

@@ -228,8 +228,8 @@ export function selectedPivotItems(filter: PivotReportFilter): (value: Scalar) =
 }
 
 /** Pivot totals aggregate source records, including for averages and extrema. */
-export function buildPivot(rows: readonly Scalar[][], layout: PivotLayout): Scalar[][] {
-  return summarizePivot(rows, layout).output;
+export function buildPivot(rows: readonly Scalar[][], layout: PivotLayout, dateSystem?: DateSystem, today?: Date): Scalar[][] {
+  return summarizePivot(rows, layout, dateSystem, today).output;
 }
 
 type AxisGroup = { values: Scalar[]; order: number[]; totals: Accumulator[]; subtotal?: PivotSubtotal['position'] };
@@ -383,7 +383,7 @@ function rowMeasureItems<T extends AxisGroup>(groups: T[], position: number | un
     members.map(group => ({ group, measure }))).flat());
 }
 
-export function summarizePivot(rows: readonly Scalar[][], layout: PivotLayout, dateSystem = DateSystem.Date1900) {
+export function summarizePivot(rows: readonly Scalar[][], layout: PivotLayout, dateSystem = DateSystem.Date1900, today = new Date()) {
   const header = rows[0];
   if (!header || !isPivotLayout(layout, header.length)) throw new Error('Choose valid pivot fields.');
   const measures = pivotMeasures(layout);
@@ -423,7 +423,7 @@ export function summarizePivot(rows: readonly Scalar[][], layout: PivotLayout, d
   const hidden = [...hiddenRows, ...hiddenColumns, ...hiddenPivotItems(null, undefined, layout.hiddenSourceItems)];
   const pages = (layout.reportFilters ?? []).map(filter => ({ field: filter.field, includes: selectedPivotItems(filter) }));
   const labels = (layout.labelFilters ?? []).map(filter => ({ field: filter.field, includes: selectedPivotLabel(filter) }));
-  const dates = (layout.dateFilters ?? []).map(filter => ({ field: filter.field, includes: selectedPivotDate(filter) }));
+  const dates = (layout.dateFilters ?? []).map(filter => ({ field: filter.field, includes: selectedPivotDate(filter, dateSystem, today) }));
   const dateFormats = new Map<number, string>(dates.map(({ field }) => [field, pivotCalendarFormat]));
   const visible = (row: Scalar[]) => !row.every(value => value === null || value === '')
     && !labels.some(rule => !rule.includes(row[rule.field]))

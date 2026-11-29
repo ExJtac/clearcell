@@ -1101,7 +1101,7 @@ function editPivot(pivot: PivotSpec) {
       updated.hiddenSourceItems = clearFilters ? undefined : pivot.hiddenSourceItems?.filter(entry =>
         !occupied.includes(entry.field) && !updated.reportFilters?.some(rule => rule.field === entry.field));
       updated.axisItemOrder = pivot.axisItemOrder?.filter(entry => occupied.includes(entry.field));
-      buildPivot(typedRangeValues(updated.sheetId, updated.range), updated);
+      buildPivot(typedRangeValues(updated.sheetId, updated.range), updated, dateSystem);
       const pivots = current.pivots ?? [];
       current.pivots = pivots.some(entry => entry.id === pivot.id)
         ? pivots.map(entry => entry.id === pivot.id ? updated : entry)
