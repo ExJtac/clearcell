@@ -71,7 +71,7 @@ app.innerHTML = `
   <div id="notice" class="notice" hidden></div>
   <main class="workspace"><div id="editor" aria-label="Spreadsheet editor"></div><aside id="panel" hidden aria-label="Workbook panel"></aside><aside id="validation-prompt" role="status" hidden><strong></strong><div></div></aside></main>
   <input type="file" id="file" accept=".clearcell,.json,.xlsx,.xlsm,.xls,.xlsb,.csv,.tsv" hidden>
-  <dialog id="dialog"><form method="dialog"><button class="dialog-close" aria-label="Close dialog">×</button></form><div id="dialog-content"></div></dialog>
+  <dialog id="dialog"><button type="button" class="dialog-close" aria-label="Close dialog">×</button><div id="dialog-content"></div></dialog>
   <div id="toast" role="status" hidden></div>
 `;
 const $ = <T extends HTMLElement = HTMLElement>(selector: string) => document.querySelector<T>(selector)!;
@@ -80,6 +80,7 @@ const panel = $('#panel');
 const dialog = $<HTMLDialogElement>('#dialog');
 const content = $('#dialog-content');
 let modalSession: AbortController | undefined;
+dialog.querySelector('.dialog-close')!.addEventListener('click', () => dialog.close());
 dialog.addEventListener('close', () => {
   // A close event can arrive after a new view has opened the shared dialog.
   if (dialog.open) return;
@@ -1281,7 +1282,7 @@ function editLocalQueryFiles() {
     <p>Attach a file for <code>File.Contents</code>. Use the exact path in the M expression, or leave the path blank to use the file name. Attachments are available while this workbook is open.</p>
     <div id="query-local-file-list"></div>
     <form id="query-local-file-form">
-      <label>M source path<input name="source" maxlength="4096" placeholder="sales.csv" spellcheck="false"></label>
+      <label>M source path<input name="source" placeholder="sales.csv" spellcheck="false"></label>
       <label>Local file<input name="file" type="file" required></label>
       <button class="primary full" type="submit">Attach file</button>
       <p class="compatibility-note" role="alert" hidden></p>
@@ -1339,7 +1340,7 @@ function editMQuery(query: PowerQuery) {
     <label>Name<input id="query-title" value="${escape(query.title)}" maxlength="100"></label>
     <label class="checkbox-label"><input type="checkbox" id="query-header"> First row of Source is a header</label>
     <label>M code<textarea id="m-query-source" rows="12" maxlength="65536" spellcheck="false">${escape(query.source)}</textarea></label>
-    <p class="fineprint">Read attached files with <code>File.Contents</code> and turn CSV data into a table with <code>Csv.Document</code>.</p>
+    <p class="fineprint">Read attached files with <code>File.Contents</code>. Use <code>Csv.Document</code> for CSV data or <code>Excel.Workbook</code> for Excel data.</p>
     <button id="query-save" class="primary full">Save query</button>
   `);
   $<HTMLInputElement>('#query-header').checked = query.hasHeader;

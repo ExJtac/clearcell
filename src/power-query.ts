@@ -1,12 +1,13 @@
 import { DefaultSettings, Language, ResultKind, TaskUtils } from '@microsoft/powerquery-parser';
 import { maxQueryCells, type Scalar } from './analytics';
 import { decodeQueryBinary, maxQueryFileBytes, queryTextEncodings, readQueryCsv } from './queries/files';
+import type { openQueryWorkbook, QueryWorkbookItem } from './queries/excel-file';
 
 import Ast = Language.Ast;
 
 type MType = { kind: 'type'; name: string };
 type MTableType = { kind: 'tableType'; columns: { name: string; type: string }[] };
-type MBinary = { kind: 'binary'; bytes: Uint8Array };
+type MBinary = { kind: 'binary'; bytes: Uint8Array; path: string };
 type MTable = { kind: 'table'; columns: string[]; rows: Value[][] };
 type MRecord = Map<string, () => Value>;
 type MFunction = (args: Value[]) => Value;
@@ -66,10 +67,11 @@ function table(value: Value): MTable {
   return value;
 }
 
-function bytes(value: Value) {
+function asBinary(value: Value): MBinary {
   if (!value || typeof value !== 'object' || !('kind' in value) || value.kind !== 'binary') throw new Error('Expected binary data.');
-  return value.bytes;
+  return value;
 }
+const bytes = (value: Value) => asBinary(value).bytes;
 
 function makeTable(columns: string[], rows: Value[][]): MTable {
   if (new Set(columns).size !== columns.length) throw new Error('Table column names must be unique.');
@@ -82,6 +84,20 @@ function fromGrid(rows: Scalar[][], header: boolean): MTable {
   if (!rows.length || !rows[0].length) throw new Error('The source range is empty.');
   const columns = rows[0].map((value, index) => header && value !== null && value !== '' ? String(value) : `Column${index + 1}`);
   return makeTable(columns, header ? rows.slice(1) : rows);
+}
+
+function promoteHeaders(source: MTable, promoteAll: boolean): MTable {
+  if (!source.rows.length) return source;
+  const used = new Set<string>();
+  const columns = source.rows[0].map((value, index) => {
+    const eligible = typeof value === 'string' || typeof value === 'number' || promoteAll && typeof value === 'boolean';
+    const base = eligible && value !== '' ? String(value) : source.columns[index];
+    let candidate = base;
+    for (let suffix = 1; used.has(candidate); suffix++) candidate = `${base}.${suffix}`;
+    used.add(candidate);
+    return candidate;
+  });
+  return makeTable(columns, source.rows.slice(1));
 }
 
 function indexOf(source: MTable, column: string): number {
@@ -357,6 +373,13 @@ function evaluator() {
 export type WorkbookQuerySource = { load: () => Scalar[][]; hasHeader: boolean };
 type WorkbookSources = ReadonlyMap<string, WorkbookQuerySource>;
 type QuerySection = { active: string; members: ReadonlyMap<string, string> };
+type ParsedQuery = Awaited<ReturnType<typeof TaskUtils.tryLexParse>>;
+type WorkbookReader = Awaited<ReturnType<typeof openQueryWorkbook>>;
+type ResolvedWorkbooks = (binary: MBinary, infer: boolean) => QueryWorkbookItem[];
+
+class QueryWorkbookRequest {
+  constructor(readonly source: MBinary, readonly infer: boolean) {}
+}
 
 export async function readPowerQuerySection(source: string) {
   const parsed = await TaskUtils.tryLexParse(DefaultSettings, source);
@@ -377,7 +400,39 @@ export async function evaluatePowerQuery(
   if (source.length > 65_536) throw new Error('Power Query source must be at most 65,536 characters.');
   const parsed = await TaskUtils.tryLexParse(DefaultSettings, source);
   if (parsed.resultKind !== ResultKind.Ok) throw new Error(parsed.error.message);
-  const { evaluate, tick } = evaluator();
+  const members = section ? await Promise.all([...section.members].map(async ([name, expression]) =>
+    [name, name === section.active ? parsed : await TaskUtils.tryLexParse(DefaultSettings, expression)] as const)) : [];
+  const workbooks = new WeakMap<Uint8Array, { read: WorkbookReader; items: Map<boolean, QueryWorkbookItem[]> }>();
+  const resolveWorkbook = (source: MBinary, infer: boolean) => {
+    const items = workbooks.get(source.bytes)?.items.get(infer);
+    if (!items) throw new QueryWorkbookRequest(source, infer);
+    return items;
+  };
+  const engine = evaluator();
+  // Evaluation is pure. Materialize each requested workbook once, then replay
+  // the expression with the same input and the remaining evaluation budget.
+  for (;;) {
+    try {
+      return evaluateParsedQuery(parsed.ast, rows, hasHeader, workbookSources, members, section?.active, files, resolveWorkbook, engine);
+    } catch (reason) {
+      if (!(reason instanceof QueryWorkbookRequest)) throw reason;
+      const { bytes, path } = reason.source;
+      let workbook = workbooks.get(bytes);
+      if (!workbook) {
+        const { openQueryWorkbook } = await import('./queries/excel-file');
+        workbook = { read: await openQueryWorkbook(bytes, path), items: new Map() };
+        workbooks.set(bytes, workbook);
+      }
+      workbook.items.set(reason.infer, await workbook.read(reason.infer));
+    }
+  }
+}
+
+function evaluateParsedQuery(
+  ast: Ast.TNode, rows: Scalar[][], hasHeader: boolean, workbookSources: WorkbookSources,
+  members: ReadonlyArray<readonly [string, ParsedQuery]>, active: string | undefined, files: ReadonlyMap<string, Uint8Array>,
+  resolveWorkbook: ResolvedWorkbooks, { evaluate, tick }: ReturnType<typeof evaluator>,
+): Scalar[][] {
   const env: Environment = new Map();
   env.set('Source', () => fromGrid(rows, hasHeader));
   env.set('Int64.Type', () => ({ kind: 'type', name: 'Int64.Type' }));
@@ -405,12 +460,35 @@ export async function evaluatePowerQuery(
     const file = files.get(name);
     if (!file) throw new Error(`Attach a file for “${name}” in Local query files to run File.Contents.`);
     if (file.byteLength > maxQueryFileBytes) throw new Error('A local query file may be at most 32 MiB.');
-    return { kind: 'binary', bytes: file };
+    return { kind: 'binary', path: name, bytes: file };
   });
-  bind('Binary.Buffer', 1, ([input]) => ({ kind: 'binary', bytes: bytes(input) }));
+  bind('Binary.Buffer', 1, ([input]) => asBinary(input));
   bind('Binary.Length', 1, ([input]) => bytes(input).byteLength);
   bind('Text.FromBinary', [1, 2], ([input, encoding]) => input === null ? null
     : decodeQueryBinary(bytes(input), encoding == null ? undefined : number(encoding)));
+  bind('Excel.Workbook', [1, 3], ([input, header, delay]) => {
+    const options = header instanceof Map ? header : undefined;
+    if (options && delay != null) throw new Error('Use Excel.Workbook options or positional settings.');
+    const get = (name: string) => options?.get(name)?.();
+    const headers = logical((options ? get('UseHeaders') : header) ?? false);
+    logical(get('DelayTypes') ?? delay ?? false);
+    const infer = logical(get('InferSheetDimensions') ?? false);
+    const items = resolveWorkbook(asBinary(input), infer);
+    const rows: Value[][] = items.map(item => {
+      let cached: MTable | undefined;
+      const load = () => {
+        if (cached) return cached;
+        const grid = item.load();
+        if (!grid.length) return cached = makeTable([], []);
+        tick(grid.length * grid[0].length);
+        const sheet = fromGrid(grid, item.headers);
+        return cached = headers && !item.headers ? promoteHeaders(sheet, true) : sheet;
+      };
+      const data: MTable = { kind: 'table', get columns() { return load().columns; }, get rows() { return load().rows; } };
+      return [item.name, data, item.name, item.kind, item.hidden];
+    });
+    return makeTable(['Name', 'Data', 'Item', 'Kind', 'Hidden'], rows);
+  });
   bind('Csv.Document', [1, 5], ([input, option, delimiterArg, extraArg, encodingArg]) => {
     const record = option instanceof Map ? option : undefined;
     if (record && (delimiterArg != null || extraArg != null || encodingArg != null)) {
@@ -457,17 +535,7 @@ export async function evaluatePowerQuery(
     const source = table(input);
     if (!source.rows.length) return source;
     if (options !== undefined && !(options instanceof Map)) throw new Error('Expected a record of header promotion options.');
-    const promoteAll = options?.get('PromoteAllScalars')?.() === true;
-    const used = new Set<string>();
-    const columns = source.rows[0].map((value, index) => {
-      const eligible = typeof value === 'string' || typeof value === 'number' || promoteAll && typeof value === 'boolean';
-      const base = eligible && value !== '' ? String(value) : source.columns[index];
-      let candidate = base;
-      for (let suffix = 1; used.has(candidate); suffix++) candidate = `${base}.${suffix}`;
-      used.add(candidate);
-      return candidate;
-    });
-    return makeTable(columns, source.rows.slice(1));
+    return promoteHeaders(source, options?.get('PromoteAllScalars')?.() === true);
   });
   bind('Table.SelectRows', 2, ([input, predicate]) => {
     const source = table(input);
@@ -691,26 +759,23 @@ export async function evaluatePowerQuery(
   bind('Text.From', 1, ([value]) => convert(value, 'text'));
   bind('Number.From', 1, ([value]) => toNumber(value));
 
-  if (section) {
-    for (const [name, expression] of section.members) {
-      const member = name === section.active ? parsed : await TaskUtils.tryLexParse(DefaultSettings, expression);
-      let evaluating = false;
-      let result: Value | undefined;
-      env.set(name, () => {
-        if (result !== undefined) return result;
-        if (evaluating) throw new Error(`Circular Excel query reference "${name}".`);
-        if (member.resultKind !== ResultKind.Ok) throw new Error(member.error.message);
-        evaluating = true;
-        try {
-          return result = evaluate(member.ast, env);
-        } finally {
-          evaluating = false;
-        }
-      });
-    }
+  for (const [name, member] of members) {
+    let evaluating = false;
+    let result: Value | undefined;
+    env.set(name, () => {
+      if (result !== undefined) return result;
+      if (evaluating) throw new Error(`Circular Excel query reference "${name}".`);
+      if (member.resultKind !== ResultKind.Ok) throw new Error(member.error.message);
+      evaluating = true;
+      try {
+        return result = evaluate(member.ast, env);
+      } finally {
+        evaluating = false;
+      }
+    });
   }
-  const execute = section ? env.get(section.active) : undefined;
-  const output = table(execute ? execute() : evaluate(parsed.ast, env));
+  const execute = active !== undefined ? env.get(active) : undefined;
+  const output = table(execute ? execute() : evaluate(ast, env));
   if (!output.columns.length) throw new Error('The result has no columns.');
   return [output.columns, ...output.rows.map(row => row.map(cell => {
     if (!isScalar(cell)) throw new Error('Expand lists, records, and tables into scalar columns before copying into a sheet.');

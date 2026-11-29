@@ -12,6 +12,7 @@ const timeout = setTimeout(() => {
 }, 120_000);
 
 app.once('browser-window-created', (_event, window) => {
+  window.webContents.backgroundThrottling = false;
   window.webContents.once('did-finish-load', async () => {
     try {
       const result = await window.webContents.executeJavaScript(`(async () => {
@@ -659,16 +660,20 @@ async function testPowerQuery(window) {
       const button = document.querySelector('#query-load');
       return button !== previousLoad && button?.textContent === 'Refresh output worksheet' && button;
     }, 'The Excel worksheet linkage did not reopen.');
-    document.querySelector('#query-local-files').click();
-    const form = await wait(() => document.querySelector('#query-local-file-form'), 'The query file picker did not open.');
-    form.elements.source.value = 'exports/sales.csv';
-    const upload = new DataTransfer();
     const csv = ['Item,Total', 'Pear,70', 'Plum,80', ''].join(String.fromCharCode(10));
-    upload.items.add(new File([csv], 'sales.csv', { type: 'text/csv' }));
-    form.elements.file.files = upload.files;
-    form.requestSubmit();
-    await wait(() => document.querySelector('#query-local-file-list code')?.textContent === 'exports/sales.csv', 'The query file was not attached.');
-    document.querySelector('dialog[open] .dialog-close').click();
+    const attach = async (path, file) => {
+      document.querySelector('#query-local-files').click();
+      const form = await wait(() => document.querySelector('dialog[open] #query-local-file-form'), 'The query file picker did not open.');
+      form.elements.source.value = path;
+      const upload = new DataTransfer();
+      upload.items.add(file);
+      form.elements.file.files = upload.files;
+      form.requestSubmit();
+      await wait(() => [...document.querySelectorAll('#query-local-file-list code')].some(code => code.textContent === path),
+        'The query file was not attached.');
+      document.querySelector('dialog[open] .dialog-close').click();
+    };
+    await attach('exports/sales.csv', new File([csv], 'sales.csv', { type: 'text/csv' }));
     refresh.click();
     await wait(() => document.querySelector('#toast').textContent === 'Query output refreshed.', 'The reopened worksheet query did not refresh.');
     await wait(() => document.querySelector('#save-state').textContent === 'Saved on this device', 'The refreshed Excel query was not saved.');
@@ -678,18 +683,35 @@ async function testPowerQuery(window) {
       request.onerror = () => reject(request.error);
     });
     try {
-      const workbooks = await new Promise((resolve, reject) => {
+      const read = () => new Promise((resolve, reject) => {
         const request = database.transaction('workbooks').objectStore('workbooks').getAll();
         request.onsuccess = () => resolve(request.result);
         request.onerror = () => reject(request.error);
       });
+      const workbooks = await read();
       const reopened = workbooks.find(book => book.workbook.name === 'query-smoke');
       const load = reopened?.queries?.[0]?.load;
       const tableJson = reopened?.workbook.resources?.find(resource => resource.name === 'SHEET_CLEARCELL_TABLES_PLUGIN')?.data;
       const table = tableJson && JSON.parse(tableJson).find(item => item.id === load?.tableId);
-      if (table?.range.endRow !== 2 || reopened.workbook.sheets[load.sheetId].cellData[2]?.[1]?.v !== 80) {
+      const destination = load && reopened.workbook.sheets[load.sheetId];
+      if (table?.range.endRow !== 2 || destination?.cellData[2]?.[1]?.v !== 80) {
         throw new Error('Refreshing an Excel query from an attached file did not resize the linked table and save the new row.');
       }
+      document.querySelector('#query-edit').click();
+      const workbookSource = await wait(() => document.querySelector('dialog[open] #m-query-source'), 'The workbook query editor did not reopen.');
+      workbookSource.value = 'Excel.Workbook(File.Contents("exports/source.xlsx"), true){[Item='
+        + JSON.stringify(destination.name) + ',Kind="Sheet"]}[Data]';
+      document.querySelector('#query-save').click();
+      await wait(() => document.querySelector('#query-load') !== refresh && document.querySelector('#query-load'), 'The edited workbook query was unavailable.');
+      await attach('exports/source.xlsx', new File([raw], 'source.xlsx'));
+      document.querySelector('#query-load').click();
+      for (let attempt = 0; attempt < 160; attempt++) {
+        const latest = (await read()).find(book => book.workbook.name === 'query-smoke');
+        const cells = latest?.workbook.sheets[load.sheetId].cellData;
+        if (cells?.[1]?.[1]?.v === 70 && cells?.[2]?.[1]?.v == null) return;
+        await new Promise(resolve => setTimeout(resolve, 50));
+      }
+      throw new Error('The attached Excel workbook did not refresh the previously linked result.');
     } finally {
       database.close();
     }

@@ -117,19 +117,21 @@ async function testLocalQuery(page) {
     Headers = Table.PromoteHeaders(Csv)
   in Table.TransformColumnTypes(Headers, {{"Quantity", Int64.Type}})`);
   await page.locator('#query-save').click();
-  const attach = async (content, name) => {
+  const attach = async (path, buffer, name, mimeType = 'text/csv') => {
     await page.locator('#query-local-files').click();
-    await page.getByLabel('M source path').fill('exports/orders.csv');
-    await page.getByLabel('Local file', { exact: true }).setInputFiles({ name, mimeType: 'text/csv', buffer: Buffer.from(content) });
+    await page.getByLabel('M source path').fill(path);
+    await page.getByLabel('Local file', { exact: true }).setInputFiles({ name, mimeType, buffer: Buffer.from(buffer) });
     await page.getByRole('button', { name: 'Attach file' }).click();
     await page.locator('#query-local-file-list').getByText(name, { exact: false }).waitFor();
     await page.getByRole('button', { name: 'Close dialog' }).click();
+    await page.locator('#dialog').waitFor({ state: 'hidden' });
   };
-  await attach('Product,Quantity\nViolet tulips,9\n', 'orders-first.csv');
+  await attach('exports/orders.csv', 'Product,Quantity\nViolet tulips,9\n', 'orders-first.csv');
   await page.locator('#query-load').click();
   await waitForCell(page, 1, 0, 'Violet tulips', undefined, true);
   await waitForCell(page, 1, 1, 9, undefined, true);
-  await attach('Product,Quantity\nViolet tulips,12\nDaffodils,4\n', 'orders-updated.csv');
+  await page.getByRole('button', { name: 'Refresh output worksheet' }).waitFor();
+  await attach('exports/orders.csv', 'Product,Quantity\nViolet tulips,12\nDaffodils,4\n', 'orders-updated.csv');
   await page.locator('#query-load').click();
   await waitForCell(page, 1, 1, 12, undefined, true);
   await waitForCell(page, 2, 0, 'Daffodils', undefined, true);
@@ -139,6 +141,16 @@ async function testLocalQuery(page) {
   await page.locator('#transform').click();
   await page.locator('#query-run').click();
   await page.locator('#toast').getByText('Attach a file for “exports/orders.csv” in Local query files to run File.Contents.').waitFor();
+
+  const excel = new ExcelJS.Workbook();
+  excel.addWorksheet('Inventory').addRows([['Name', 'Count'], ['Hawthorn', 27]]);
+  await page.locator('#m-query-new').click();
+  await page.locator('#m-query-source').fill('Excel.Workbook(File.Contents("exports/inventory.xlsx"), true){[Item="Inventory",Kind="Sheet"]}[Data]');
+  await page.locator('#query-save').click();
+  await attach('exports/inventory.xlsx', await excel.xlsx.writeBuffer(), 'inventory.xlsx', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+  await page.locator('#query-load').click();
+  await waitForCell(page, 1, 0, 'Hawthorn', undefined, true);
+  await waitForCell(page, 1, 1, 27, undefined, true);
 }
 
 async function testBrowser(browser, url, source, arraySource, projectBytes) {

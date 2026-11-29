@@ -1,4 +1,6 @@
 import { expect, it } from 'vitest';
+import ExcelJS from 'exceljs';
+import JSZip from 'jszip';
 import { evaluatePowerQuery } from '../src/power-query';
 
 it('reads an attached file by its exact M path with typed CSV conversion', async () => {
@@ -36,6 +38,63 @@ it('decodes attached UTF-16 binary data while keeping file lookups explicit', as
     [], false, new Map(), undefined, new Map([['utf16.csv', file]])))
     .resolves.toEqual([['A', 'B'], ['5', '7']]);
 });
+
+it('navigates attached Excel sheets, structured tables and names and honors dimension settings', async () => {
+  const workbook = new ExcelJS.Workbook();
+  const sheet = workbook.addWorksheet('Warehouse');
+  sheet.addTable({
+    name: 'Parts', ref: 'B2', headerRow: true, totalsRow: false,
+    columns: [{ name: 'Code' }, { name: 'Units' }, { name: 'Active' }],
+    rows: [['Bolt', 12, true], ['Nut', 8, false]],
+  });
+  workbook.definedNames.add('Warehouse!$B$3:$C$4', 'Booked');
+  workbook.addWorksheet('Obsolete', { state: 'veryHidden' }).getCell('D3').value = 'Brake';
+  const bytes = await workbook.xlsx.writeBuffer() as unknown as ArrayBuffer;
+  const zip = await JSZip.loadAsync(bytes);
+  const part = 'xl/worksheets/sheet1.xml';
+  const xml = await zip.file(part)!.async('string');
+  expect(xml).toContain('<dimension ref="B2:D4"/>');
+  zip.file(part, xml.replace('<dimension ref="B2:D4"/>', '<dimension ref="B2:D3"/>'));
+  const data = await zip.generateAsync({ type: 'uint8array' });
+  const binary = 'File.Contents("parts-file")';
+  const files = new Map([['parts-file', data]]);
+  const evaluate = (expression: string) => evaluatePowerQuery(expression, [], false, new Map(), undefined, files);
+  await expect(evaluate(`Table.SelectColumns(Excel.Workbook(${binary}), {"Name", "Kind", "Hidden"})`)).resolves.toEqual([
+    ['Name', 'Kind', 'Hidden'], ['Warehouse', 'Sheet', false], ['Obsolete', 'Sheet', true],
+    ['Parts', 'Table', false], ['Booked', 'DefinedName', false],
+  ]);
+  await expect(evaluate(`Excel.Workbook(${binary}, true, true){[Item="Warehouse",Kind="Sheet"]}[Data]`))
+    .resolves.toEqual([['Code', 'Units', 'Active'], ['Bolt', 12, true]]);
+  await expect(evaluate(`Excel.Workbook(${binary}, [UseHeaders=true, InferSheetDimensions=true]){[Item="Warehouse",Kind="Sheet"]}[Data]`))
+    .resolves.toEqual([['Code', 'Units', 'Active'], ['Bolt', 12, true], ['Nut', 8, false]]);
+  await expect(evaluate(`Excel.Workbook(${binary}){[Item="Parts",Kind="Table"]}[Data]`))
+    .resolves.toEqual([['Code', 'Units', 'Active'], ['Bolt', 12, true], ['Nut', 8, false]]);
+  await expect(evaluate(`Excel.Workbook(${binary}){[Item="Booked",Kind="DefinedName"]}[Data]`))
+    .resolves.toEqual([['Column1', 'Column2'], ['Bolt', 12], ['Nut', 8]]);
+}, 20_000);
+
+it('loads a workbook attachment once needed by another M section member', async () => {
+  const workbook = new ExcelJS.Workbook();
+  workbook.addWorksheet('Data').addRows([['Name', 'Amount'], ['Oak', 18]]);
+  const source = 'Table.PromoteHeaders(Imported)';
+  const members = new Map([
+    ['Result', source],
+    ['Imported', 'Excel.Workbook(File.Contents("monthly.xlsx")){[Item="Data",Kind="Sheet"]}[Data]'],
+    ['Unused', 'Excel.Workbook(File.Contents("other.xlsx"))'],
+  ]);
+  const bytes = new Uint8Array(await workbook.xlsx.writeBuffer() as unknown as ArrayBuffer);
+  await expect(evaluatePowerQuery(source, [], false, new Map(), { active: 'Result', members }, new Map([['monthly.xlsx', bytes]])))
+    .resolves.toEqual([['Name', 'Amount'], ['Oak', 18]]);
+});
+
+it.each(['xls', 'xlsb'] as const)('uses attached %s worksheets as Power Query sources', async bookType => {
+  const engine = await import('xlsx');
+  const workbook = engine.utils.book_new();
+  engine.utils.book_append_sheet(workbook, engine.utils.aoa_to_sheet([['Region', 'Units'], ['North', 21]]), 'Orders');
+  const data = Uint8Array.from(new Uint8Array(engine.write(workbook, { type: 'array', bookType }) as ArrayBuffer));
+  await expect(evaluatePowerQuery('Excel.Workbook(File.Contents("orders"), true){[Item="Orders",Kind="Sheet"]}[Data]',
+    [], false, new Map(), undefined, new Map([['orders', data]]))).resolves.toEqual([['Region', 'Units'], ['North', 21]]);
+}, 20_000);
 
 it('runs Power Query M against a worksheet selection using quoted steps, types, filters, and a calculated column', async () => {
   const m = `let
