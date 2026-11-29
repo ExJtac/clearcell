@@ -93,6 +93,30 @@ describe('Excel and CSV interchange', () => {
     const returned = second.value.workbook.sheets[second.value.workbook.sheetOrder[0]].cellData!;
     expect(serials.map((_, r) => [returned[r][0].v, returned[r][1].v])).toEqual(serials.map(serial => [serial, serial]));
   });
+  it('keeps cached text and logical results in date-formatted formula cells', async () => {
+    const excel = new ExcelJS.Workbook();
+    const sheet = excel.addWorksheet('Typed results');
+    const formulas = [
+      { formula: '"2026_12 & west"', result: '2026_12 & west' },
+      { formula: '1=2', result: false },
+      { formula: '1=1', result: true },
+      { formula: '""', result: '' },
+    ];
+    for (const [index, value] of formulas.entries()) {
+      const cell = sheet.getCell(index + 1, 1);
+      cell.value = value;
+      cell.numFmt = 'yyyy-mm-dd';
+    }
+    const original = await importXlsx(await excel.xlsx.writeBuffer() as unknown as ArrayBuffer, 'typed-cache.xlsx');
+    if (!original.ok) throw new Error(original.error);
+    const again = await importXlsx(await exportXlsx(original.value.workbook), 'typed-cache-export.xlsx');
+    if (!again.ok) throw new Error(again.error);
+    for (const { workbook } of [original.value, again.value]) {
+      const cells = workbook.sheets[workbook.sheetOrder[0]].cellData!;
+      expect(formulas.map((_, index) => cells[index][0].v)).toEqual(formulas.map(cell => cell.result));
+      expect(formulas.map((_, index) => cells[index][0].f)).toEqual(formulas.map(cell => '=' + cell.formula));
+    }
+  });
   it('keeps styled blank cells blank without converting literal empty text to blank', async () => {
     const book = blankWorkbook();
     book.sheets[book.sheetOrder[0]].cellData = { 0: { 0: { s: { bg: { rgb: '#113355' } } }, 1: { v: '' } } };

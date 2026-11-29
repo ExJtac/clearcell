@@ -29,6 +29,7 @@ import { tableBody, workbookDataTables } from './what-if/tables';
 import { extractDefinedNames, loadDefinedNames, writeWorkbookNamesAndPrintOptions } from './xlsx-names';
 import { blankWorkbook, cellText, documentFor, uid, type Document, type Result } from './model';
 import { decodeExcelFormula, encodeExcelFormula } from './formulas/excel-syntax';
+import { readNonNumericFormulaCaches } from './formulas/xlsx-cache';
 
 const borders = ['none', 'thin', 'hair', 'dotted', 'dashed', 'dashDot', 'dashDotDot', 'double', 'medium', 'mediumDashed', 'mediumDashDot', 'mediumDashDotDot', 'slantDashDot', 'thick'] as const;
 const importNotice = 'Excel compatibility is partial: cells, formulas, basic styles, merges, dimensions, hidden sheets, frozen panes, defined names, supported what-if data tables, scenarios, data validation rules, supported conditional formats, worksheet filters, structured tables, page setup, workbook and worksheet protection, hyperlinks, cell notes, embedded worksheet images, and supported charts are imported. Macro controls, unsupported query or connection data, external workbook links, and other metadata have compatibility limits. The original file is retained separately on this device.';
@@ -78,12 +79,15 @@ function dateSerial(value: Date, date1904: boolean): number {
 
 function readScalar(cell: ICellData, value: ExcelJS.CellValue, date1904: boolean): void {
   if (value instanceof Date) {
-    cell.v = dateSerial(value, date1904);
+    const serial = dateSerial(value, date1904);
+    if (!Number.isFinite(serial)) return;
+    cell.v = serial;
     cell.t = CellValueType.NUMBER;
   } else if (typeof value === 'string') {
     cell.v = value;
     cell.t = CellValueType.STRING;
   } else if (typeof value === 'number') {
+    if (!Number.isFinite(value)) return;
     cell.v = value;
     cell.t = CellValueType.NUMBER;
   } else if (typeof value === 'boolean') {
@@ -101,6 +105,7 @@ export async function importXlsx(bytes: ArrayBuffer, name: string): Promise<Resu
     const source = await extractDefinedNames(bytes);
     const arrayMetadata = await readExcelArrayMetadata(source.zip).catch(() => new Set<number>());
     const arrayFormulas = new Map<string, ExcelArray[]>();
+    const formulaCaches = new Map<string, Map<string, ExcelJS.CellValue>>();
     const dataTables = new Map<string, ExcelTable[]>();
     const scenarioParts: { name: string; xml: string }[] = [];
     const validation = new Map<string, ISheetDataValidationRule[]>();
@@ -112,6 +117,8 @@ export async function importXlsx(bytes: ArrayBuffer, name: string): Promise<Resu
       const original = await readPart(source.zip, path);
       const arrays = extractExcelArrays(original, arrayMetadata);
       if (arrays.length) arrayFormulas.set(name, arrays);
+      const cached = readNonNumericFormulaCaches(original);
+      if (cached.size) formulaCaches.set(name, cached);
       if (/<(?:[\w.-]+:)?conditionalFormatting[\s/>]/.test(original)) conditionalParts.set(name, original);
       if (/<(?:[\w.-]+:)?autoFilter[\s/>]/.test(original)) filterParts.set(name, original);
       const { entries, xml } = extractDataTableFormulas(original);
@@ -137,6 +144,7 @@ export async function importXlsx(bytes: ArrayBuffer, name: string): Promise<Resu
     if (omittedFilters) warnings.push(`${omittedFilters} advanced Excel table filter(s) were omitted.`);
     excel.eachSheet(ws => {
       const id = uid(); book.sheetOrder.push(id);
+      const cached = formulaCaches.get(ws.name);
       const sheet = book.sheets[id] = {
         id, name: ws.name, rowCount: Math.max(1000, ws.rowCount + 20), columnCount: Math.max(52, ws.columnCount + 5),
         cellData: {} as NonNullable<IWorkbookData['sheets'][string]['cellData']>,
@@ -158,7 +166,7 @@ export async function importXlsx(bytes: ArrayBuffer, name: string): Promise<Resu
           const value = cell.value;
           if (cell.formula) {
             data.f = '=' + decodeExcelFormula(cell.formula);
-            readScalar(data, cell.result, date1904);
+            readScalar(data, cached?.get(cell.address) ?? cell.result, date1904);
           } else if (value && typeof value === 'object' && 'richText' in value) {
             readScalar(data, value.richText.map(run => run.text).join(''), date1904);
           } else if (value && typeof value === 'object' && 'text' in value) {
@@ -269,7 +277,8 @@ export async function exportXlsx(workbook: IWorkbookData, vba?: VbaProject, pivo
     for (const [r, row] of Object.entries(source.cellData ?? {})) for (const [c, data] of Object.entries(row as Record<string, ICellData | null>)) {
       if (!data) continue;
       const target = ws.getCell(Number(r) + 1, Number(c) + 1);
-      const value = data.p?.body?.dataStream ? cellText(data) : data.v ?? null;
+      const value = data.p?.body?.dataStream ? cellText(data)
+        : typeof data.v === 'number' && !Number.isFinite(data.v) ? null : data.v ?? null;
       const dataTable = anchors.get(id)?.has(`${r}:${c}`);
       const formula = dataTable ? dataTablePlaceholder : data.f && encodeExcelFormula(data.f.replace(/^=/, ''));
       const result = value !== null && data.t === CellValueType.BOOLEAN ? Boolean(value) : value;
