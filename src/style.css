@@ -133,3 +133,8 @@ dialog.print-dialog { width: min(72rem, calc(100% - 2rem)); max-width: none; }
   .print-workspace { grid-template-columns: 1fr; }
   #print-preview { height: 45vh; }
 }
+
+.protection-settings { display: grid; gap: 1rem; }
+.protection-settings form { display: grid; justify-items: start; gap: .45rem; padding-bottom: .85rem; border-bottom: 1px solid var(--line); }
+.protection-settings form:last-of-type { padding-bottom: 0; border: 0; }
+.protection-settings h2, .protection-settings p { margin: 0; }

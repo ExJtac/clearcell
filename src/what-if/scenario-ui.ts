@@ -130,7 +130,6 @@ export function showScenarios(ui: Controls) {
       const inputs = setupChangingCells(ui.api, sheet, entries);
       const updated: Scenario = { ...draft, id, inputs };
       save({ ...current, currentId: id, scenarios: scenario ? current.scenarios.map(item => item.id === id ? updated : item) : [...current.scenarios, updated] });
-      ui.dialog.close();
       showScenarios(ui);
       ui.toast('Scenario saved.');
     }));
@@ -171,7 +170,6 @@ export function showScenarios(ui: Controls) {
           currentId: current.currentId === scenario.id ? undefined : current.currentId,
           shownId: current.shownId === scenario.id ? undefined : current.shownId,
         });
-        ui.dialog.close();
         showScenarios(ui);
       });
     });
@@ -323,7 +321,6 @@ export function showScenarios(ui: Controls) {
         ...item, inputs: item.inputs.map(input => ({ ...input, cellId: assigned.get(positionKey(input))! })),
       }));
       save({ ...current, scenarios: [...current.scenarios, ...imported] });
-      ui.dialog.close();
       showScenarios(ui);
       ui.toast(`${imported.length} scenario${imported.length === 1 ? '' : 's'} merged.`);
     });

@@ -43,6 +43,7 @@ import type { EmbeddedModule } from './vba/project';
 import { ClearcellValidationPlugin } from './validation';
 import { ChangeWorkbookTables, ClearcellTablesPlugin, WorkbookTableService, type WorkbookTable } from './workbook-tables';
 import { showPrintSetup } from './print-ui';
+import { protectionReason, showProtection } from './protection-ui';
 import './style.css';
 
 Chart.register(...registerables);
@@ -54,7 +55,7 @@ app.innerHTML = `
     <div class="top-actions"><button id="library" class="quiet">Workbooks</button><button id="open" class="quiet">Open file</button><button id="print" class="quiet">Print</button><button id="download" class="primary">↓ Download <span class="desktop-label">workbook</span></button></div>
   </header>
   <nav class="workspace-tools" aria-label="Workbook tools">
-    <div class="tool-group"><button id="new">＋ New</button><button id="sample">Sample</button><span class="divider"></span><button id="tables">Tables</button><button id="chart">▥ Chart</button><button id="pivot">▦ Pivot tables</button><button id="transform">⇄ Queries</button><button id="data-model">Data model</button><button id="what-if">What-if</button><button id="automate">⌘ Automate</button><button id="macros">VBA</button></div>
+    <div class="tool-group"><button id="new">＋ New</button><button id="sample">Sample</button><span class="divider"></span><button id="tables">Tables</button><button id="chart">▥ Chart</button><button id="pivot">▦ Pivot tables</button><button id="transform">⇄ Queries</button><button id="data-model">Data model</button><button id="what-if">What-if</button><button id="automate">⌘ Automate</button><button id="macros">VBA</button><button id="protection">Protection</button></div>
     <div class="tool-group"><span class="local-badge"><span></span>Local workspace</span><button id="help" aria-label="Help and compatibility">ⓘ Guide</button></div>
   </nav>
   <div id="notice" class="notice" hidden></div>
@@ -271,6 +272,8 @@ $<HTMLInputElement>('#file').addEventListener('change', async event => {
     toast(`Opened ${file.name}${result.value.warnings.length ? ' with compatibility limits' : ''}.`);
   } catch (reason) { error(reason); }
 });
+
+action('#protection', () => showProtection(workbook(), dialog, modal, markDirty));
 
 action('#print', async () => {
   await liveTables?.settle();
@@ -1188,6 +1191,15 @@ async function start() {
   let initial: Document | undefined;
   try { initial = await loadLast(); } catch { toast('Device storage is unavailable. Download your workbook to keep changes.'); }
   await openDocument(initial ?? documentFor(demoWorkbook()));
+  univerAPI.addEvent(univerAPI.Event.BeforeCommandExecute, event => {
+    if (loading || !current) return;
+    const options = event.options as { clearcellDataTableRefresh?: boolean } | undefined;
+    const reason = protectionReason(workbook(), event, options?.clearcellDataTableRefresh === true);
+    if (reason) {
+      event.cancel = true;
+      toast(reason);
+    }
+  });
   univerAPI.addEvent(univerAPI.Event.ActiveSheetChanged, ({ workbook: active, activeSheet }) => {
     if (loading || active.getId() !== current.workbook.id) return;
     const id = activeSheet.getSheetId();

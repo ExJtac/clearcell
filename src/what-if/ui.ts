@@ -209,7 +209,6 @@ function openAnalysis(ui: Controls, book: FWorkbook, sheet: FWorksheet, title: s
       return;
     }
     ui.toast(ready.message);
-    ui.dialog.close();
     showWhatIf(ui);
   });
 }

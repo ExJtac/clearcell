@@ -191,7 +191,8 @@ app.once('browser-window-created', (_event, window) => {
       if (solver !== 'Optimal solution · Objective 24') throw new Error(`Unexpected Solver result: ${solver}`);
       await testValidation(window);
       await testPrint(window);
-      console.log(`Desktop startup, IndexedDB, Goal Seek, live data tables, scenario summaries, Solver, validation, charts, embedded images, conditional formatting, structured tables, and worksheet PDF rendering passed on ${process.platform}.`);
+      await testProtection(window);
+      console.log(`Desktop startup, IndexedDB, Goal Seek, live data tables, scenario summaries, Solver, validation, charts, embedded images, conditional formatting, structured tables, worksheet PDF rendering, and workbook protection passed on ${process.platform}.`);
       clearTimeout(timeout);
       app.exit(0);
     } catch (error) {
@@ -422,4 +423,42 @@ async function testPrint(window) {
   } finally {
     output.destroy();
   }
+}
+
+async function testProtection(window) {
+  const view = window.webContents;
+  const proof = await view.executeJavaScript(`(async () => {
+    const wait = async (test) => {
+      for (let attempt = 0; attempt < 120; attempt++) {
+        const value = test();
+        if (value) return value;
+        await new Promise(resolve => setTimeout(resolve, 50));
+      }
+      throw new Error(document.querySelector('#protection-error')?.textContent || 'The workbook protection action did not finish.');
+    };
+    document.querySelector('dialog[open] .dialog-close')?.click();
+    const button = document.querySelector('#protection');
+    button.click();
+    const protect = await wait(() => {
+      const submit = document.querySelector('#structure-protection button');
+      return submit?.textContent === 'Protect workbook' && submit;
+    });
+    protect.click();
+    await wait(() => !document.querySelector('dialog[open]'));
+    const tabs = document.querySelectorAll('[aria-label="Sheet tabs"] [role="tab"]').length;
+    const add = document.querySelector('[data-u-comp="sheet-bar-append-button"]');
+    if (!add) throw new Error('The add worksheet button did not render.');
+    add.click();
+    await wait(() => document.querySelector('#toast')?.textContent === 'The workbook structure is protected.');
+    const stableTabs = tabs > 0 && tabs === document.querySelectorAll('[aria-label="Sheet tabs"] [role="tab"]').length;
+    button.click();
+    const unprotect = await wait(() => {
+      const submit = document.querySelector('#structure-protection button');
+      return submit?.textContent === 'Unprotect workbook' && submit;
+    });
+    unprotect.click();
+    await wait(() => !document.querySelector('dialog[open]'));
+    return stableTabs;
+  })()`, true);
+  if (!proof) throw new Error('Sheet structure changed while the workbook was protected.');
 }
