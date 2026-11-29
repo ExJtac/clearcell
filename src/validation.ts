@@ -69,7 +69,6 @@ function askAboutInvalidInput(rule: IDataValidationRule, message: string) {
     dialog.className = 'validation-alert';
     dialog.setAttribute('aria-labelledby', 'validation-alert-title');
     const form = document.createElement('form');
-    form.method = 'dialog';
     const heading = document.createElement('h2');
     heading.id = 'validation-alert-title';
     heading.textContent = rule.errorTitle || (stop ? 'Invalid entry' : style === DataValidationErrorStyle.WARNING ? 'Validation warning' : 'Validation information');
@@ -90,6 +89,11 @@ function askAboutInvalidInput(rule: IDataValidationRule, message: string) {
     actions.append(reject);
     form.append(heading, description, actions);
     dialog.append(form);
+    form.addEventListener('submit', event => {
+      event.preventDefault();
+      const button = event.submitter;
+      dialog.close(button instanceof HTMLButtonElement ? button.value : 'reject');
+    });
     dialog.addEventListener('close', () => {
       const accepted = dialog.returnValue === 'accept';
       dialog.remove();
