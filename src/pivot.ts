@@ -1,5 +1,6 @@
 import type { IRange } from '@univerjs/core';
 import type { Scalar } from './analytics';
+import { isPivotLabelOperator, isPivotLabelRange, selectedPivotLabel, type PivotLabelFilter } from './pivot-labels';
 
 export const aggregates = {
   sum: 'Sum',
@@ -37,6 +38,7 @@ export type PivotLayout = {
   hiddenColumns?: Scalar[];
   hiddenColumnItems?: HiddenItems[];
   reportFilters?: PivotReportFilter[];
+  labelFilters?: PivotLabelFilter[];
 };
 export type PivotSpec = PivotLayout & {
   id: string;
@@ -141,6 +143,13 @@ export function isPivotLayout(value: Record<string, unknown>, width: number): bo
   };
   if (!validSubtotals(value.rowSubtotals, [value.rowField, ...rowExtras])
     || !validSubtotals(value.columnSubtotals, [value.columnField, ...columnExtras])) return false;
+  const labelFields = new Set<unknown>();
+  if (value.labelFilters !== undefined && (!Array.isArray(value.labelFilters) || !value.labelFilters.every(rule => {
+    if (!record(rule) || !occupied.has(rule.field) || labelFields.has(rule.field) || !isPivotLabelOperator(rule.operator)
+      || typeof rule.text !== 'string' || (isPivotLabelRange(rule.operator) ? typeof rule.end !== 'string' : rule.end !== undefined)) return false;
+    labelFields.add(rule.field);
+    return true;
+  }))) return false;
   const pages = value.reportFilters;
   const fields = new Set<unknown>();
   if (pages !== undefined && (!Array.isArray(pages) || !pages.every(page => {
@@ -292,6 +301,7 @@ export function summarizePivot(rows: readonly Scalar[][], layout: PivotLayout) {
   const hiddenRows = hiddenPivotItems(layout.rowField, layout.hiddenRows, layout.hiddenRowItems);
   const hiddenColumns = hiddenPivotItems(layout.columnField, layout.hiddenColumns, layout.hiddenColumnItems);
   const pages = (layout.reportFilters ?? []).map(filter => ({ field: filter.field, includes: selectedPivotItems(filter) }));
+  const labels = (layout.labelFilters ?? []).map(filter => ({ field: filter.field, includes: selectedPivotLabel(filter) }));
   const checkSize = (rows: number, columns: number) => {
     const width = rowFields.length + Number(valuesOnRows || labelOnlyMeasure) + (columns + Number(showRowTotal)) * valueColumns;
     const height = (rows + Number(columnTotals)) * valueRows + headerRows;
@@ -299,7 +309,7 @@ export function summarizePivot(rows: readonly Scalar[][], layout: PivotLayout) {
   };
   for (let i = 1; i < rows.length; i++) {
     const row = rows[i];
-    if (row.every(value => value === null || value === '')) continue;
+    if (row.every(value => value === null || value === '') || labels.some(rule => !rule.includes(row[rule.field]))) continue;
     const rowPath = rowFields.map(field => pivotCategory(row[field]));
     const columnPath = columnFields.map(field => pivotCategory(row[field]));
     if (rowFields.some((field, index) => hiddenRows.get(field)?.has(rowPath[index]))

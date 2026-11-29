@@ -3,6 +3,7 @@ import { CellValueType, type ICellData, type IRange, type IWorkbookData } from '
 import type { Scalar } from '../analytics';
 import { cellText } from '../model';
 import { hiddenPivotItems, insertAxisItem, pivotCategory, pivotColumnFields, pivotRowFields, selectedPivotItems, summarizePivot, type PivotSpec } from '../pivot';
+import { writePivotLabelFilters } from './label-filters';
 import { addRootChildren, contentTypesPart, officeRelationshipNamespace, readPart, scanXml, workbookPart, xmlText, xstring } from '../xlsx-package';
 import {
   addRelationship, cellCount, isPartTag, maxColumns, maxRows, reference, relationType, spreadsheetNamespace, target,
@@ -375,12 +376,16 @@ function definitionXml(plan: PivotPlan, cacheId: number, items: Map<Scalar, numb
   const pageCounts = pages.size ? ` rowPageCount="${pages.size}" colPageCount="1"` : '';
   const measures = summary.measures.map(({ field, aggregate }, index) =>
     `<dataField name="${xstring(summary.measureNames[index])}" fld="${field}" subtotal="${aggregate}" baseField="0" baseItem="0"/>`).join('');
+  const labelFilters = writePivotLabelFilters(pivot.labelFilters);
+  const manualFilters = new Set([...hiddenRows.keys(), ...hiddenColumns.keys()]);
+  const multipleFilters = pivot.labelFilters?.some(rule => manualFilters.has(rule.field)) ? ' multipleFieldFilters="1"' : '';
   const valuesOnRows = summary.rowMeasurePosition === undefined ? '' : ` dataOnRows="1" dataPosition="${summary.rowMeasurePosition}"`;
-  return xmlDeclaration + `<pivotTableDefinition ${xmlNamespace} name="${xstring(plan.name)}" cacheId="${cacheId}" dataCaption="Values"${valuesOnRows} createdVersion="6" updatedVersion="6" minRefreshableVersion="3" useAutoFormatting="1" compact="0" compactData="0" rowGrandTotals="${xmlBool(pivot.columnTotals ?? pivot.totals)}" colGrandTotals="${xmlBool(pivot.rowTotals ?? pivot.totals)}">`
+  return xmlDeclaration + `<pivotTableDefinition ${xmlNamespace} name="${xstring(plan.name)}" cacheId="${cacheId}" dataCaption="Values"${valuesOnRows} createdVersion="6" updatedVersion="6" minRefreshableVersion="3" useAutoFormatting="1" compact="0" compactData="0" rowGrandTotals="${xmlBool(pivot.columnTotals ?? pivot.totals)}" colGrandTotals="${xmlBool(pivot.rowTotals ?? pivot.totals)}"${multipleFilters}>`
     + `<location ref="${reference(plan.destination)}" firstHeaderRow="1" firstDataRow="${summary.headerRows}" firstDataCol="${summary.rowHeadings.length}"${pageCounts}/>`
     + `<pivotFields count="${plan.headers.length}">${axes}</pivotFields>${row}${column}${filterPart}`
     + `<dataFields count="${summary.measures.length}">${measures}</dataFields>`
-    + '<pivotTableStyleInfo name="PivotStyleMedium2" showRowHeaders="1" showColHeaders="1" showRowStripes="0" showColStripes="0" showLastColumn="1"/></pivotTableDefinition>';
+    + '<pivotTableStyleInfo name="PivotStyleMedium2" showRowHeaders="1" showColHeaders="1" showRowStripes="0" showColStripes="0" showLastColumn="1"/>'
+    + labelFilters + '</pivotTableDefinition>';
 }
 
 async function pivotFormats(zip: JSZip, workbook: Awaited<ReturnType<typeof workbookStructure>>, plans: PivotPlan[]) {

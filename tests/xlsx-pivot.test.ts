@@ -4,6 +4,7 @@ import { expect, it } from 'vitest';
 import { exportXlsx, importXlsx } from '../src/exchange';
 import { blankWorkbook, parseDocument } from '../src/model';
 import { buildPivot, type PivotSpec } from '../src/pivot';
+import { selectedPivotLabel, type PivotLabelOperator } from '../src/pivot-labels';
 
 function fixture() {
   const book = blankWorkbook('Sales analysis');
@@ -72,6 +73,63 @@ it('keeps the cached output of an unsupported Excel pivot layout as cells', asyn
   expect(result.value.warnings).toContain('1 PivotTable(s) use an unsupported layout or source. Their saved results remain in the worksheet cells.');
   const [_, output] = result.value.workbook.sheetOrder;
   expect(result.value.workbook.sheets[output].cellData?.[4]?.[1]?.v).toBe(130 / 3);
+});
+
+it('applies case-insensitive label conditions, ranges, and Excel wildcard escapes', () => {
+  const tests: [PivotLabelOperator, string, string, boolean, string?][] = [
+    ['captionEqual', 'R*i?', 'rIVeR', false],
+    ['captionEqual', 'R*?er', 'rIVeR', true],
+    ['captionNotEqual', 'E*', 'east', false],
+    ['captionBeginsWith', 'a~*', 'A*B', true],
+    ['captionNotBeginsWith', 'a', 'A*B', false],
+    ['captionEndsWith', '~?', 'Question?', true],
+    ['captionNotEndsWith', '??', 'Q1', false],
+    ['captionContains', '~', 'price~5', true],
+    ['captionContains', 'café', 'Café total', true],
+    ['captionNotContains', 'ret', 'Trade', true],
+    ['captionGreaterThan', 'Bravo', 'charlie', true],
+    ['captionGreaterThanOrEqual', 'Bravo', 'BRAVO', true],
+    ['captionLessThan', 'Bravo', 'bravo', false],
+    ['captionLessThanOrEqual', 'Bravo', 'alpha', true],
+    ['captionBetween', 'a', 'b', true, 'B'],
+    ['captionNotBetween', 'a', 'b', false, 'B'],
+  ];
+  for (const [operator, text, caption, matches, end] of tests) {
+    expect(selectedPivotLabel({ field: 0, operator, text, end })(caption), operator).toBe(matches);
+  }
+});
+
+it('round-trips editable Excel label filters on both axes together with item filters', async () => {
+  const { book, pivot } = fixture();
+  pivot.labelFilters = [
+    { field: 0, operator: 'captionEndsWith', text: 'WARE' },
+    { field: 1, operator: 'captionBetween', text: 'Q1', end: 'Q1' },
+  ];
+  const bytes = await exportXlsx(book, undefined, [pivot]);
+  const zip = await JSZip.loadAsync(bytes);
+  const part = 'xl/pivotTables/pivotTable1.xml';
+  const xml = await zip.file(part)!.async('string');
+  expect(xml).toContain('multipleFieldFilters="1"');
+  expect(xml).toContain('<customFilter operator="equal" val="*WARE"/>');
+  expect(xml).toContain('<customFilters and="1"><customFilter operator="greaterThanOrEqual" val="Q1"/><customFilter operator="lessThanOrEqual" val="Q1"/>');
+  const excel = new ExcelJS.Workbook();
+  await excel.xlsx.load(bytes);
+  const grid = excel.getWorksheet(pivot.title)!;
+  expect(grid.getCell('A3').value).toBe('Hardware');
+  expect(grid.getCell('B3').value).toBe(15);
+  expect(grid.getCell('A4').value).toBe('Grand total');
+  expect(grid.getCell('B4').value).toBe(15);
+  const loaded = await importXlsx(bytes, 'filtered.xlsx');
+  if (!loaded.ok) throw new Error(loaded.error);
+  expect(loaded.value.pivots?.[0]).toMatchObject({ hiddenRows: ['Skip'], labelFilters: pivot.labelFilters });
+  const native = parseDocument(JSON.stringify(loaded.value));
+  expect(native).toMatchObject({ ok: true, value: { pivots: [{ labelFilters: pivot.labelFilters }] } });
+  const incoming = loaded.value.pivots![0];
+  incoming.labelFilters![0] = { field: 0, operator: 'captionContains', text: 'vice' };
+  const edited = await exportXlsx(loaded.value.workbook, undefined, [incoming]);
+  await excel.xlsx.load(edited);
+  expect(excel.getWorksheet(pivot.title)!.getCell('A3').value).toBe('Services');
+  expect(excel.getWorksheet(pivot.title)!.getCell('B4').value).toBe(100);
 });
 
 it('moves a growing pivot to a new export sheet without overwriting adjacent workbook data', async () => {

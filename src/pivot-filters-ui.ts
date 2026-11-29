@@ -1,5 +1,57 @@
 import type { Scalar } from './analytics';
 import { pivotItems, selectedPivotItems, type PivotReportFilter } from './pivot';
+import { isPivotLabelOperator, isPivotLabelRange, pivotLabelOperators, type PivotLabelFilter } from './pivot-labels';
+
+type LabelOptions = {
+  host: HTMLDetailsElement;
+  labels: string[];
+  filters: PivotLabelFilter[];
+  axisFields: () => number[];
+  escape: (value: unknown) => string;
+};
+
+export function bindPivotLabelFilters({ host, labels, filters, axisFields, escape }: LabelOptions) {
+  const list = host.querySelector('div')!;
+  const draft = new Map(filters.map(rule => [rule.field, { ...rule }]));
+  const options = Object.entries(pivotLabelOperators).map(([operator, label]) => `<option value="${operator}">${label}</option>`).join('');
+  const render = () => {
+    const fields = [...new Set(axisFields())];
+    host.hidden = fields.length === 0;
+    list.innerHTML = fields.map(field => `<fieldset class="pivot-filter" data-label-field="${field}">
+      <legend>${escape(labels[field])}</legend>
+      <label>Condition<select><option value="">None</option>${options}</select></label>
+      <label hidden>Text<input type="text" value="${escape(draft.get(field)?.text ?? '')}"></label>
+      <label hidden>End text<input type="text" value="${escape(draft.get(field)?.end ?? '')}"></label>
+    </fieldset>`).join('');
+    list.querySelectorAll('fieldset').forEach((fieldset, index) => {
+      const field = fields[index];
+      const condition = fieldset.querySelector('select')!;
+      const [text, end] = fieldset.querySelectorAll('input');
+      const update = () => {
+        const operator = condition.value;
+        const active = isPivotLabelOperator(operator);
+        const range = active && isPivotLabelRange(operator);
+        text.closest('label')!.hidden = !active;
+        end.closest('label')!.hidden = !range;
+        if (active) draft.set(field, { field, operator, text: text.value, ...(range ? { end: end.value } : {}) });
+        else draft.delete(field);
+      };
+      condition.value = draft.get(field)?.operator ?? '';
+      condition.addEventListener('change', update);
+      text.addEventListener('input', update);
+      end.addEventListener('input', update);
+      update();
+    });
+  };
+  render();
+  return {
+    render,
+    read() {
+      const filters = [...new Set(axisFields())].flatMap(field => draft.get(field) ?? []);
+      return filters.length ? filters : undefined;
+    },
+  };
+}
 
 type Options = {
   host: HTMLElement;

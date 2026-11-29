@@ -41,7 +41,7 @@ import { ClearcellSpillPlugin } from './formulas/spill';
 import { watchDataTables } from './what-if/live';
 import { isTransform, parseAutomation, runQuery, transforms, type PowerQuery, type QuerySpec, type Scalar, type StepQuery } from './analytics';
 import { queryOutputMetadata, refreshQueryOutput } from './queries/load';
-import { bindPivotFilters } from './pivot-filters-ui';
+import { bindPivotFilters, bindPivotLabelFilters } from './pivot-filters-ui';
 import { aggregates, buildPivot, maxPivotMeasures, type Aggregate, type PivotMeasure, type PivotSpec, type PivotSubtotal } from './pivot';
 import { isProcedureName, parseVba } from './vba/parser';
 import type { EmbeddedModule } from './vba/project';
@@ -804,6 +804,10 @@ function editPivot(pivot: PivotSpec) {
     <label class="checkbox-label"><input type="checkbox" id="pivot-row-totals"> Show the grand total column</label>
     <label class="checkbox-label"><input type="checkbox" id="pivot-column-totals"> Show the grand total row</label>
     ${(pivot.hiddenRows?.length || pivot.hiddenRowItems?.length || pivot.hiddenColumns?.length || pivot.hiddenColumnItems?.length) ? '<label class="checkbox-label"><input type="checkbox" id="pivot-clear-filters"> Clear imported item filters</label>' : ''}
+    <details id="pivot-label-filters"${pivot.labelFilters?.length ? ' open' : ''}>
+      <summary>Label filters</summary>
+      <div></div>
+    </details>
     <section id="pivot-report-filters"></section>
     <button id="pivot-save" class="primary full">Save pivot table</button>
     <p id="pivot-form-error" role="alert" class="compatibility-note" hidden></p>
@@ -847,6 +851,14 @@ function editPivot(pivot: PivotSpec) {
       return sourceRange(pivot.sheetId, { ...pivot.range, startColumn: column, endColumn: column }).getDisplayValues();
     },
   });
+  const labelFilters = bindPivotLabelFilters({
+    host: $<HTMLDetailsElement>('#pivot-label-filters'), labels, filters: pivot.labelFilters ?? [], escape,
+    axisFields: () => [...rowAxes(), ...columnAxes()],
+  });
+  const renderFilters = () => {
+    reportFilters.render();
+    labelFilters.render();
+  };
   const bindAxis = (axis: 'row' | 'column', fields: (number | undefined)[], primary: HTMLSelectElement, subtotals: PivotSubtotal[] = []) => {
     const extra = $(`#pivot-extra-${axis === 'row' ? 'rows' : 'columns'}`);
     const add = $<HTMLButtonElement>(`#pivot-add-${axis}`);
@@ -879,7 +891,7 @@ function editPivot(pivot: PivotSpec) {
         select.addEventListener('change', () => {
           fields[index] = select.value ? Number(select.value) : undefined;
           renderSubtotals();
-          reportFilters.render();
+          renderFilters();
           if (axis === 'row') renderValuePosition();
         });
       });
@@ -887,7 +899,7 @@ function editPivot(pivot: PivotSpec) {
         button.addEventListener('click', () => {
           fields.splice(index, 1);
           render();
-          reportFilters.render();
+          renderFilters();
           if (axis === 'row') renderValuePosition();
         });
       });
@@ -898,7 +910,7 @@ function editPivot(pivot: PivotSpec) {
     primary.addEventListener('change', () => {
       if (!primary.value) fields.length = 0;
       render();
-      reportFilters.render();
+      renderFilters();
       if (axis === 'row') renderValuePosition();
     });
     action(`#pivot-add-${axis}`, () => {
@@ -978,6 +990,7 @@ function editPivot(pivot: PivotSpec) {
         rowTotals: $<HTMLInputElement>('#pivot-row-totals').checked,
         columnTotals: $<HTMLInputElement>('#pivot-column-totals').checked,
         reportFilters: reportFilters.read(),
+        labelFilters: labelFilters.read(),
       };
       const clearFilters = $<HTMLInputElement>('#pivot-clear-filters')?.checked;
       if (clearFilters || updated.rowField !== pivot.rowField) updated.hiddenRows = undefined;

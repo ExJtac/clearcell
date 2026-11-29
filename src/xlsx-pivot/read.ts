@@ -2,14 +2,16 @@ import type { WorkbookTable } from '../workbook-tables';
 import { DateSystem, type IRange, type IWorkbookData } from '@univerjs/core';
 import type JSZip from 'jszip';
 import type { Scalar } from '../analytics';
+import type { PivotLabelFilter } from '../pivot-labels';
 import { uid } from '../model';
 import { aggregates, isPivotLayout, maxPivotMeasures, pivotCategory, type Aggregate, type PivotMeasure, type PivotReportFilter, type PivotSpec, type PivotSubtotal } from '../pivot';
 import { readPart, scanXml, workbookPart, type XmlTag } from '../xlsx-package';
 import { cellCount, isPartTag, parseRange, relationshipId, relationships, relationType, target, workbookStructure } from '../xlsx-package';
 import { maxPivotCells } from './package';
+import { readPivotLabelFilters } from './label-filters';
 
 type Source = { sheetId: string; range: IRange; fields: Scalar[][] };
-type PivotItem = { cacheIndex: number; hidden: boolean };
+type PivotItem = { cacheIndex: number; hidden: boolean; customCaption: boolean };
 type PivotField = { items: PivotItem[]; multiple: boolean; outline?: boolean; subtotalTop: boolean; defaultSubtotal?: boolean };
 type PageField = { field: number; selected?: number };
 type AxisItems = { count: number; grand: boolean; subtotalDepths: Set<number> };
@@ -19,6 +21,7 @@ type LayoutPart = {
   rows: number[]; columns: number[]; data: PivotMeasure[];
   rowItems: AxisItems; colItems: AxisItems;
   fields: PivotField[]; pages: PageField[]; pageRows: number; pageColumns: number; supported: boolean;
+  labelFilters?: PivotLabelFilter[];
 };
 const enabled = (value: string | undefined) => value === '1' || value === 'true';
 const disabled = (value: string | undefined) => value === '0' || value === 'false';
@@ -35,6 +38,7 @@ function pivotLayout(xml: string): LayoutPart {
   };
   let lastSection = '';
   let subtotalDepth: number | undefined;
+  let hasFilters = false;
   scanXml(xml, entry => {
     if (!isPartTag(entry)) return;
     const { tag, depth } = entry;
@@ -51,6 +55,7 @@ function pivotLayout(xml: string): LayoutPart {
     }
     if (depth === 1) {
       lastSection = tag.local;
+      if (tag.local === 'filters') hasFilters = true;
       if (tag.local === 'location') {
         result.ref = attr('ref');
         result.pageRows = Number(attr('rowPageCount') ?? 0);
@@ -83,12 +88,12 @@ function pivotLayout(xml: string): LayoutPart {
       if (depth === 3 && tag.local === 'x' && subtotalDepth !== undefined) subtotalDepth++;
     }
     if (depth === 4 && lastSection === 'pivotFields' && tag.local === 'item') {
-      result.fields.at(-1)?.items.push({ cacheIndex: index('x'), hidden: enabled(attr('h')) });
+      result.fields.at(-1)?.items.push({ cacheIndex: index('x'), hidden: enabled(attr('h')), customCaption: attr('n') !== undefined });
     }
     if (depth === 2 && lastSection === 'pageFields' && tag.local === 'pageField') {
       result.pages.push({ field: index('fld'), ...(attr('item') !== undefined ? { selected: index('item') } : {}) });
     }
-    if (depth === 2 && ['filters', 'calculatedItems'].includes(lastSection)) result.supported = false;
+    if (depth === 2 && lastSection === 'calculatedItems') result.supported = false;
     if (depth === 2 && lastSection === 'dataFields' && tag.local === 'dataField') {
       const aggregate = attr('subtotal') ?? 'sum';
       if (!Object.hasOwn(aggregates, aggregate) || attr('showDataAs') && attr('showDataAs') !== 'normal') {
@@ -102,6 +107,12 @@ function pivotLayout(xml: string): LayoutPart {
       subtotalDepth = undefined;
     }
   });
+  if (hasFilters) {
+    result.labelFilters = readPivotLabelFilters(xml);
+    if (!result.labelFilters || result.labelFilters.some(rule => result.fields[rule.field]?.items.some(item => item.customCaption))) {
+      result.supported = false;
+    }
+  }
   return result;
 }
 
@@ -277,6 +288,7 @@ export async function readExcelPivots(zip: JSZip, book: IWorkbookData, tables: W
         rowMeasurePosition,
         rowSubtotals: axisSubtotals(layout, layout.rows, layout.rowItems),
         columnSubtotals: axisSubtotals(layout, layout.columns, layout.colItems),
+        labelFilters: layout.labelFilters,
         totals: columnTotals && rowTotals, rowTotals, columnTotals,
       };
       pivot.reportFilters = reportFilters(layout, source);
