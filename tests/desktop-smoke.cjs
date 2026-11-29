@@ -193,7 +193,8 @@ app.once('browser-window-created', (_event, window) => {
       await testPrint(window);
       await testProtection(window);
       await testBinaryExcel(window);
-      console.log(`Desktop startup, IndexedDB, Goal Seek, live data tables, scenario summaries, Solver, validation, charts, embedded images, conditional formatting, structured tables, worksheet PDF rendering, workbook protection, and legacy Excel import passed on ${process.platform}.`);
+      await testNote(window);
+      console.log(`Desktop startup, IndexedDB, Goal Seek, live data tables, scenario summaries, Solver, validation, charts, embedded images, conditional formatting, structured tables, worksheet PDF rendering, workbook protection, legacy Excel import, and cell notes passed on ${process.platform}.`);
       clearTimeout(timeout);
       app.exit(0);
     } catch (error) {
@@ -495,4 +496,30 @@ async function testBinaryExcel(window) {
     }
   })()`, true);
   if (!imported) throw new Error('The legacy workbook did not retain the number in A1.');
+}
+
+async function testNote(window) {
+  const result = await window.webContents.executeJavaScript(`(async () => {
+    const wait = async test => {
+      for (let attempt = 0; attempt < 100; attempt++) {
+        const value = test();
+        if (value) return value;
+        await new Promise(resolve => setTimeout(resolve, 50));
+      }
+      throw new Error(document.querySelector('#toast')?.textContent || 'The cell note did not save.');
+    };
+    const button = document.querySelector('#cell-note');
+    button.click();
+    const text = await wait(() => document.querySelector('#note-text'));
+    text.value = 'A note from the desktop smoke test';
+    document.querySelector('#note-author').value = 'Reviewer';
+    document.querySelector('#note-save').click();
+    await wait(() => !document.querySelector('#dialog[open]'));
+    button.click();
+    const reopened = await wait(() => document.querySelector('#note-text'));
+    return { text: reopened.value, author: document.querySelector('#note-author').value };
+  })()`, true);
+  if (result.text !== 'A note from the desktop smoke test' || result.author !== 'Reviewer') {
+    throw new Error('The worksheet note or its author did not persist.');
+  }
 }

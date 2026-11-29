@@ -1,4 +1,4 @@
-import { LocaleType, type IWorkbookData, type ICellData, type IRange } from '@univerjs/core';
+import { LocaleType, RichTextValue, type IWorkbookData, type ICellData, type IRange } from '@univerjs/core';
 import { isPivotLayout, type PivotSpec } from './pivot';
 import { isDataModel, type DataModel } from './data-model/spec';
 import { isTransform, type QuerySpec } from './analytics';
@@ -191,6 +191,6 @@ export function parseDocument(text: string): Result<Document> {
 }
 
 export function cellText(cell: ICellData | null | undefined): string | number | boolean {
-  if (cell?.p?.body?.dataStream) return cell.p.body.dataStream.replace(/\r\n$/, '');
+  if (cell?.p?.body?.dataStream) return RichTextValue.create(cell.p).toPlainText();
   return cell?.v ?? '';
 }

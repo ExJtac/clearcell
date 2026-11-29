@@ -29,7 +29,7 @@ import '@univerjs/preset-sheets-drawing/lib/index.css';
 import { Chart, registerables, type ChartConfiguration } from 'chart.js';
 import { chartSeries, chartSheetKey, chartSheets, chartTypes, legendPositions, type ChartLegend, type ChartPoint, type ChartSpec, type ChartType, type ChartVector } from './charts';
 import { merge as mergeStreams } from 'rxjs';
-import { SheetsSelectionsService } from '@univerjs/sheets';
+import { INTERCEPTOR_POINT, SheetInterceptorService, SheetsSelectionsService } from '@univerjs/sheets';
 import { blankWorkbook, demoWorkbook, documentFor, parseDocument, uid, type Document, type Macro } from './model';
 import { getSource, listDocuments, loadLast, saveDocument, saveSource } from './storage';
 import { exportCsv, exportNotice, exportXlsx, importCsv, importXlsx } from './exchange';
@@ -43,6 +43,8 @@ import type { EmbeddedModule } from './vba/project';
 import { ClearcellValidationPlugin } from './validation';
 import { ChangeWorkbookTables, ClearcellTablesPlugin, WorkbookTableService, type WorkbookTable } from './workbook-tables';
 import { showPrintSetup } from './print-ui';
+import { cellNote, noteKey } from './xlsx-notes';
+import { cellReference } from './xlsx-package';
 import { protectionReason, showProtection } from './protection-ui';
 import './style.css';
 
@@ -55,7 +57,7 @@ app.innerHTML = `
     <div class="top-actions"><button id="library" class="quiet">Workbooks</button><button id="open" class="quiet">Open file</button><button id="print" class="quiet">Print</button><button id="download" class="primary">↓ Download <span class="desktop-label">workbook</span></button></div>
   </header>
   <nav class="workspace-tools" aria-label="Workbook tools">
-    <div class="tool-group"><button id="new">＋ New</button><button id="sample">Sample</button><span class="divider"></span><button id="tables">Tables</button><button id="chart">▥ Chart</button><button id="pivot">▦ Pivot tables</button><button id="transform">⇄ Queries</button><button id="data-model">Data model</button><button id="what-if">What-if</button><button id="automate">⌘ Automate</button><button id="macros">VBA</button><button id="protection">Protection</button></div>
+    <div class="tool-group"><button id="new">＋ New</button><button id="sample">Sample</button><span class="divider"></span><button id="tables">Tables</button><button id="chart">▥ Chart</button><button id="pivot">▦ Pivot tables</button><button id="transform">⇄ Queries</button><button id="data-model">Data model</button><button id="what-if">What-if</button><button id="automate">⌘ Automate</button><button id="macros">VBA</button><button id="protection">Protection</button><button id="cell-note">Note</button></div>
     <div class="tool-group"><span class="local-badge"><span></span>Local workspace</span><button id="help" aria-label="Help and compatibility">ⓘ Guide</button></div>
   </nav>
   <div id="notice" class="notice" hidden></div>
@@ -277,6 +279,34 @@ $<HTMLInputElement>('#file').addEventListener('change', async event => {
 });
 
 action('#protection', () => showProtection(workbook(), dialog, modal, markDirty));
+
+function editCellNote() {
+  const cell = workbook().getActiveSheet().getActiveCell();
+  if (!cell) throw new Error('Select a cell for the note.');
+  const position = cellReference(cell.getRow(), cell.getColumn());
+  const existing = cellNote(cell.getCellData());
+  modal(`Note for ${position}`, `
+    <label>Author<input id="note-author" placeholder="Clearcell" value="${escape(existing?.author ?? '')}"></label>
+    <label>Note<textarea id="note-text" rows="6">${escape(existing?.text ?? '')}</textarea></label>
+    <div class="pivot-actions"><button id="note-save" class="primary">Save note</button>
+    ${existing ? '<button id="note-remove" class="quiet">Remove note</button>' : ''}</div>`);
+  const apply = (note?: { text: string; author?: string }) => {
+    const data = cell.getCellData() ?? {};
+    const custom = { ...data.custom, [noteKey]: note ?? null };
+    cell.setValue({ ...data, custom });
+    const saved = cellNote(cell.getCellData());
+    if (saved?.text === note?.text && saved?.author === note?.author) dialog.close();
+  };
+  action('#note-save', () => {
+    const text = $<HTMLTextAreaElement>('#note-text').value;
+    if (!text.trim()) throw new Error('Enter a note.');
+    apply({ text, author: $<HTMLInputElement>('#note-author').value.trim() || undefined });
+  });
+  if (existing) action('#note-remove', () => apply());
+}
+
+action('#cell-note', editCellNote);
+
 
 action('#print', async () => {
   await liveTables?.settle();
@@ -1194,6 +1224,12 @@ async function start() {
   let initial: Document | undefined;
   try { initial = await loadLast(); } catch { toast('Device storage is unavailable. Download your workbook to keep changes.'); }
   await openDocument(initial ?? documentFor(demoWorkbook()));
+  univer.__getInjector().get(SheetInterceptorService).intercept(INTERCEPTOR_POINT.CELL_CONTENT, {
+    handler(cell, _context, next) {
+      return next(cell && cellNote(cell) ? { ...cell, markers: { ...cell.markers,
+        tr: cell.markers?.tr ?? { color: '#bb331f', size: 7 } } } : cell);
+    },
+  });
   univerAPI.addEvent(univerAPI.Event.BeforeCommandExecute, event => {
     if (loading || !current) return;
     const options = event.options as { clearcellDataTableRefresh?: boolean } | undefined;

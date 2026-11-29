@@ -134,7 +134,7 @@ export function target(from: string, relation: Relationship): string {
   return resolvePart(from, relation.target);
 }
 
-export async function addRelationship(zip: JSZip, part: string, name: string, location: string) {
+export async function addRelationship(zip: JSZip, part: string, name: string, location: string, mode?: 'External') {
   const path = relationshipPart(part);
   const existing = zip.file(path);
   const xml = existing ? await existing.async('string') : xmlDeclaration + `<Relationships xmlns="${relationshipNamespace}"/>`;
@@ -142,7 +142,7 @@ export async function addRelationship(zip: JSZip, part: string, name: string, lo
   let index = 1;
   while (ids.has(`rId${index}`)) index++;
   const id = `rId${index}`;
-  zip.file(path, addRootChildren(xml, 'Relationships', `<Relationship Id="${id}" Type="${officeRelationshipNamespace}/${name}" Target="${xmlText(location)}"/>`));
+  zip.file(path, addRootChildren(xml, 'Relationships', `<Relationship Id="${id}" Type="${officeRelationshipNamespace}/${name}" Target="${xmlText(location)}"${mode ? ` TargetMode="${mode}"` : ''}/>`));
   return id;
 }
 
