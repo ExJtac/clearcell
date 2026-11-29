@@ -239,7 +239,32 @@ async function testLocalQuery(page) {
 async function testWebQuery(page, endpoint) {
   await (await openNewQuery(page)).fill(`Table.FromRecords(Json.Document(Web.Contents("${endpoint}/api", [RelativePath="inventory", Query=[name="Lilac & Fern"]]))[items])`);
   await page.locator('#query-save').click();
-  await page.locator('#query-load').click();
+  const matches = url => url.pathname === '/api/inventory' && url.searchParams.get('name') === 'Lilac & Fern';
+  const response = Promise.withResolvers();
+  await page.route(matches, async route => {
+    await response.promise;
+    await route.continue();
+  }, { times: 1 });
+  try {
+    await Promise.all([page.waitForRequest(request => matches(new URL(request.url()))), page.locator('#query-load').click()]);
+    const button = await page.locator('#m-query-new').elementHandle();
+    const bounds = await button.boundingBox();
+    assert.ok(bounds);
+    await page.mouse.move(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2);
+    await page.mouse.down();
+    try {
+      response.resolve();
+      await page.getByRole('button', { name: 'Refresh output worksheet' }).waitFor();
+      assert.equal(await button.evaluate(node => node.isConnected), true, 'Loading a worksheet must leave the pressed New Query button attached.');
+    } finally {
+      await page.mouse.up();
+    }
+  } finally {
+    response.resolve();
+  }
+  await page.locator('dialog[open] #m-query-source').waitFor();
+  await page.getByRole('button', { name: 'Close dialog' }).click();
+  await page.locator('#dialog').waitFor({ state: 'hidden' });
   await waitForCell(page, 1, 0, 'Lilac & Fern', undefined, true);
   await waitForCell(page, 1, 1, 31, undefined, true);
   await page.locator('#query-edit').click();
@@ -248,6 +273,9 @@ async function testWebQuery(page, endpoint) {
   await page.locator('#query-save').click();
   await page.getByRole('button', { name: 'Refresh output worksheet' }).click();
   await waitForCell(page, 1, 0, 'DataSource.Error', undefined, true);
+  await waitForCell(page, 1, 1, 42, undefined, true);
+  await page.getByRole('button', { name: 'Unlink output' }).click();
+  await page.getByRole('button', { name: 'Load to worksheet', exact: true }).waitFor();
   await waitForCell(page, 1, 1, 42, undefined, true);
 }
 

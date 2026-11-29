@@ -1165,8 +1165,8 @@ action('#data-model', async () => {
 function showQueries(activeId?: string) {
   const queries = current.queries ?? [];
   const active = queries.find(query => query.id === activeId) ?? queries[0];
-  const load = active?.load;
-  const outputSheet = load ? workbook().getSheetBySheetId(load.sheetId) : undefined;
+  let load = active?.load;
+  let outputSheet = load ? workbook().getSheetBySheetId(load.sheetId) : undefined;
   openPanel('Data queries', `
     <button id="query-new" class="primary full">＋ Query from selection</button>
     <button id="m-query-new" class="quiet full">＋ Power Query (M)</button>
@@ -1176,13 +1176,13 @@ function showQueries(activeId?: string) {
       ).join('')}</select></label>
       <p>${active.language === 'm' && active.excelMember ? 'Excel workbook sources' : escape(sourceLabel(active.sheetId, active.range))}</p>
       ${active.language === 'm' ? '<p>Power Query (M)</p>' : `<ol class="query-steps">${active.steps.map(step => `<li>${transforms[step]}</li>`).join('')}</ol>`}
-      ${outputSheet ? `<p>Output on ${escape(outputSheet.getSheetName())}</p>` : ''}
+      <p id="query-output"${outputSheet ? '' : ' hidden'}>${outputSheet ? `Output on ${escape(outputSheet.getSheetName())}` : ''}</p>
       <button id="query-load" class="primary full">${outputSheet ? 'Refresh output worksheet' : 'Load to worksheet'}</button>
       <button id="query-run" class="quiet full">Run and copy to new sheet</button>
       ${active.language === 'm' ? '<button id="query-local-files" class="quiet full">Local query files</button>' : ''}
       <div class="pivot-actions">
         <button id="query-edit" class="quiet">${active.language === 'm' ? 'Edit M code' : 'Edit steps'}</button>
-        ${outputSheet ? '<button id="query-unlink" class="quiet">Unlink output</button>' : ''}
+        <button id="query-unlink" class="quiet"${outputSheet ? '' : ' hidden'}>Unlink output</button>
         <button id="query-remove" class="quiet">Remove</button>
       </div>
     ` : '<p>Select a worksheet range to save a sequence of transformations.</p>'}
@@ -1203,8 +1203,21 @@ function showQueries(activeId?: string) {
   saved.addEventListener('change', () => showQueries(saved.value));
   const runButton = $<HTMLButtonElement>('#query-run');
   const loadButton = $<HTMLButtonElement>('#query-load');
+  const outputStatus = $('#query-output');
+  const unlink = $<HTMLButtonElement>('#query-unlink');
+  let query = active;
+  const setOutput = (link: QuerySpec['load']) => {
+    query = { ...query, load: link };
+    storeQuery(query);
+    load = link;
+    outputSheet = load ? workbook().getSheetBySheetId(load.sheetId) : undefined;
+    outputStatus.textContent = outputSheet ? `Output on ${outputSheet.getSheetName()}` : '';
+    outputStatus.hidden = unlink.hidden = !outputSheet;
+    loadButton.textContent = outputSheet ? 'Refresh output worksheet' : 'Load to worksheet';
+  };
   const execute = async (linked: boolean) => {
     if (runButton.disabled) return;
+    const active = query;
     const bookId = workbook().getId();
     const request = new AbortController();
     activeQueryRequest = request;
@@ -1241,8 +1254,7 @@ function showQueries(activeId?: string) {
         toast('Query output refreshed.');
       } else {
         const created = addOutput('Query', rows, { hasHeader: isM || active.hasHeader, linkedQueryId: active.id, numberFormat });
-        storeQuery({ ...active, load: { sheetId: created.getSheetId(), row: 0, column: 0 } });
-        showQueries(active.id);
+        setOutput({ sheetId: created.getSheetId(), row: 0, column: 0 });
         toast('Query output loaded to a worksheet.');
       }
     } catch (reason) {
@@ -1255,16 +1267,16 @@ function showQueries(activeId?: string) {
   action('#query-run', () => execute(false));
   action('#query-load', () => execute(true));
   if (active.language === 'm') action('#query-local-files', editLocalQueryFiles);
-  if (outputSheet) action('#query-unlink', () => {
-    storeQuery({ ...active, load: undefined });
-    showQueries(active.id);
+  action('#query-unlink', () => {
+    activeQueryRequest?.abort();
+    setOutput(undefined);
   });
   action('#query-edit', () => {
-    if (active.language === 'm') editMQuery(active);
-    else editStepQuery(active);
+    if (query.language === 'm') editMQuery(query);
+    else editStepQuery(query);
   });
   action('#query-remove', () => {
-    current.queries = queries.filter(query => query.id !== active.id);
+    current.queries = (current.queries ?? []).filter(entry => entry.id !== query.id);
     markDirty();
     showQueries();
   });
@@ -1329,7 +1341,8 @@ function storeQuery(updated: QuerySpec) {
 }
 
 function saveQuery(updated: QuerySpec) {
-  storeQuery(updated);
+  const existing = current.queries?.find(query => query.id === updated.id);
+  storeQuery(existing ? { ...updated, load: existing.load } : updated);
   dialog.close();
   showQueries(updated.id);
 }
