@@ -19,7 +19,7 @@ type PivotField = { items: PivotItem[]; multiple: boolean; outline?: boolean; su
 type PageField = { field: number; selected?: number };
 type DataField = { field: number; name?: string; aggregate: string; baseField: number; baseItemIndex: number; numFmtId: number;
   calculation?: string; extendedCalculation?: string };
-type AxisItems = { count: number; grand: boolean; subtotalDepths: Set<number> };
+type AxisItems = { count: number; grand: boolean; subtotalDepths: Set<number>; outlineDepths: Set<number> };
 type LayoutPart = {
   name: string; cacheId: string; ref?: string; rowTotals: boolean; columnTotals: boolean; outline: boolean;
   dataOnRows?: boolean; dataPosition?: number; errorCaption?: string;
@@ -33,7 +33,7 @@ type LayoutPart = {
 };
 const enabled = (value: string | undefined) => value === '1' || value === 'true';
 const disabled = (value: string | undefined) => value === '0' || value === 'false';
-const axisItems = (): AxisItems => ({ count: 0, grand: false, subtotalDepths: new Set() });
+const axisItems = (): AxisItems => ({ count: 0, grand: false, subtotalDepths: new Set(), outlineDepths: new Set() });
 function supported(expression: unknown): asserts expression {
   if (!expression) throw new Error('Unsupported Excel PivotTable layout or source.');
 }
@@ -44,7 +44,7 @@ function pivotLayout(xml: string): LayoutPart {
     rowItems: axisItems(), colItems: axisItems(), fields: [], pages: [], pageRows: 0, pageColumns: 1, supported: true, measureSorts: [],
   };
   let lastSection = '';
-  let subtotalDepth: number | undefined;
+  let axisItem: { depth: number; subtotal: boolean } | undefined;
   let hasFilters = false;
   let sortDirection: PivotMeasureSort['direction'] | undefined;
   let sortScope: { refs: number; measures: number[]; supported: boolean } | undefined;
@@ -107,10 +107,11 @@ function pivotLayout(xml: string): LayoutPart {
       const axis = result[lastSection];
       if (depth === 2 && tag.local === 'i') {
         axis.count++;
-        if (attr('t') === 'grand') axis.grand = true;
-        if (attr('t') === 'default') subtotalDepth = Number(attr('r') ?? 0);
+        const kind = attr('t') ?? 'data';
+        if (kind === 'grand') axis.grand = true;
+        if (kind === 'default' || kind === 'data') axisItem = { depth: Number(attr('r') ?? 0), subtotal: kind === 'default' };
       }
-      if (depth === 3 && tag.local === 'x' && subtotalDepth !== undefined) subtotalDepth++;
+      if (depth === 3 && tag.local === 'x' && axisItem) axisItem.depth++;
     }
     if (depth === 4 && lastSection === 'pivotFields' && tag.local === 'item') {
       result.fields.at(-1)?.items.push({ cacheIndex: index('x'), hidden: enabled(attr('h')), customCaption: attr('n') !== undefined });
@@ -150,9 +151,11 @@ function pivotLayout(xml: string): LayoutPart {
       }
       sortScope = undefined;
     }
-    if (depth === 2 && tag.local === 'i' && subtotalDepth !== undefined && (lastSection === 'rowItems' || lastSection === 'colItems')) {
-      result[lastSection].subtotalDepths.add(subtotalDepth);
-      subtotalDepth = undefined;
+    if (depth === 2 && tag.local === 'i' && axisItem && (lastSection === 'rowItems' || lastSection === 'colItems')) {
+      const axis = result[lastSection];
+      // Excel can encode a subtotal above its children as a shorter ordinary axis item.
+      (axisItem.subtotal ? axis.subtotalDepths : axis.outlineDepths).add(axisItem.depth);
+      axisItem = undefined;
     }
   });
   if (hasFilters) {
@@ -181,8 +184,9 @@ function axisSubtotals(layout: LayoutPart, fields: number[], items: AxisItems): 
     }
     if (field === inner || settings.defaultSubtotal === false) return;
     const sibling = fields[depth + 1] === -2;
-    if (settings.defaultSubtotal === true || !items.count || items.subtotalDepths.has(depth + 1)
-      || sibling && items.subtotalDepths.has(depth + 2)) {
+    const hasDepth = (depths: Set<number>) => depths.has(depth + 1) || sibling && depths.has(depth + 2);
+    if (settings.defaultSubtotal === true || !items.count || hasDepth(items.subtotalDepths)
+      || position === 'before' && hasDepth(items.outlineDepths)) {
       subtotals.push({ field, position });
     }
   });
@@ -315,14 +319,16 @@ export async function readExcelPivots(zip: JSZip, book: IWorkbookData, tables: W
       const layout = pivotLayout(await readPart(zip, path));
       const outputRange = parseRange(layout.ref);
       const cacheLink = parts.relations.find(item => item.id === parts.caches.get(layout.cacheId) && relationType(item, 'pivotCacheDefinition'));
-      const valuesOnColumns = layout.columns.at(-1) === -2;
-      const columns = valuesOnColumns ? layout.columns.slice(0, -1) : layout.columns;
+      const columnMarker = layout.columns.indexOf(-2);
+      const valuesOnColumns = columnMarker !== -1;
+      const columns = layout.columns.filter(field => field !== -2);
+      const columnMeasurePosition = layout.data.length > 1 && valuesOnColumns && columnMarker !== columns.length ? columnMarker : undefined;
       const rowMarker = layout.rows.indexOf(-2);
       const rows = layout.rows.filter(field => field !== -2);
       const valuesOnRows = rowMarker !== -1 || layout.dataOnRows && layout.data.length > 1;
       const rowMeasurePosition = valuesOnRows ? rowMarker === -1 ? layout.dataPosition ?? rows.length : rowMarker : undefined;
       supported(layout.supported && layout.name && cacheLink && outputRange
-        && layout.rows.length - rows.length <= 1
+        && layout.rows.length - rows.length <= 1 && layout.columns.length - columns.length <= 1
         && layout.data.length >= 1 && layout.data.length <= maxPivotMeasures
         && !(valuesOnRows && valuesOnColumns) && (layout.data.length === 1 || valuesOnColumns || valuesOnRows)
         && !columns.some(field => rows.includes(field)));
@@ -358,7 +364,7 @@ export async function readExcelPivots(zip: JSZip, book: IWorkbookData, tables: W
         valuePercentFormat: measures[0].percentFormat,
         additionalMeasures: measures.length > 1 ? measures.slice(1) : undefined,
         errorCaption: layout.errorCaption,
-        rowMeasurePosition,
+        rowMeasurePosition, columnMeasurePosition,
         rowSubtotals: axisSubtotals(layout, layout.rows, layout.rowItems),
         columnSubtotals: axisSubtotals(layout, layout.columns, layout.colItems),
         labelFilters: layout.labelFilters,

@@ -215,6 +215,21 @@ async function testPivotFilter(page) {
   await page.locator('#pivot-save').click();
   await preview.getByRole('row', { name: 'East Count Numbers 1', exact: true }).waitFor();
   await preview.getByRole('row', { name: 'Northeast Count Numbers 1', exact: true }).waitFor();
+
+  await page.locator('#pivot-edit').click();
+  await page.getByRole('button', { name: 'Remove row field 2', exact: true }).click();
+  await page.locator('#pivot-columns').selectOption('0');
+  await page.locator('#pivot-value-label').fill('Revenue');
+  await page.locator('#pivot-add-value').click();
+  await page.getByLabel('Value label 2 (optional)').fill('Records');
+  const position = page.locator('#pivot-value-position');
+  await position.selectOption({ label: 'Columns before Area' });
+  await page.locator('#pivot-save').click();
+  await preview.getByRole('columnheader', { name: 'Revenue / East', exact: true }).waitFor();
+  const headers = await preview.getByRole('columnheader').allTextContents();
+  assert.deepEqual(headers.slice(1, 5), ['Revenue / East', 'Revenue / Northeast', 'Records / East', 'Records / Northeast']);
+  await page.locator('#pivot-edit').click();
+  assert.equal(await position.inputValue(), 'column:0');
 }
 
 async function openSpreadsheet(browser, url) {

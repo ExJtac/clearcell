@@ -845,6 +845,45 @@ it('uses underlying sibling records for PivotTable parent percentages with hidde
   expect(buildPivot(grid, copy.value.pivots![0])).toEqual(output);
 });
 
+it('places monthly measures before their column field in the preview and native Excel layout', async () => {
+  const { book, pivot, grid } = fixture();
+  pivot.aggregate = 'sum';
+  pivot.valueName = 'Revenue';
+  pivot.rowTotals = true;
+  pivot.columnMeasurePosition = 0;
+  pivot.additionalMeasures = [{ field: 2, aggregate: 'sum', name: 'Year to date', display: 'runTotal', baseField: 1 }];
+  const { output } = summarizePivot(grid, pivot);
+  expect(output[0]).toEqual(['Group', 'Revenue / Q1', 'Revenue / Q2', 'Year to date / Q1', 'Year to date / Q2',
+    'Grand total / Revenue', 'Grand total / Year to date']);
+  expect(output[1]).toEqual(['Hardware', 30, 30, 30, 60, 60, null]);
+  expect(output[2]).toEqual(['Services', 100, 20, 100, 120, 120, null]);
+  const bytes = await exportXlsx(book, undefined, [pivot]);
+  const xml = await (await JSZip.loadAsync(bytes)).file('xl/pivotTables/pivotTable1.xml')!.async('string');
+  expect(xml).toContain('<colFields count="2"><field x="-2"/><field x="1"/></colFields>');
+  const excel = new ExcelJS.Workbook();
+  await excel.xlsx.load(bytes);
+  const sheet = excel.getWorksheet(pivot.title)!;
+  expect(sheet.getCell('B2').value).toBe('Revenue');
+  expect(sheet.getCell('D2').value).toBe('Year to date');
+  expect(sheet.getCell('D3').value).toBe('Q1');
+  expect(sheet.getCell('E4').value).toBe(60);
+  const copy = await importXlsx(bytes, 'column-measure-position.xlsx');
+  if (!copy.ok) throw new Error(copy.error);
+  expect(copy.value.pivots![0].columnMeasurePosition).toBe(0);
+  expect(buildPivot(grid, copy.value.pivots![0])).toEqual(output);
+
+  const outline: PivotSpec = { ...pivot, additionalRowFields: [2], rowSubtotals: [{ field: 0, position: 'before' }] };
+  const zip = await JSZip.loadAsync(await exportXlsx(book, undefined, [outline]));
+  const path = 'xl/pivotTables/pivotTable1.xml';
+  const definition = await zip.file(path)!.async('string');
+  zip.file(path, definition.replace(' defaultSubtotal="1"', '').replace(/<rowItems\b[^>]*>[\s\S]*?<\/rowItems>/,
+    items => items.replaceAll(' t="default"', '')));
+  const outlineCopy = await importXlsx(await zip.generateAsync({ type: 'arraybuffer' }), 'column-measure-outline.xlsx');
+  if (!outlineCopy.ok) throw new Error(outlineCopy.error);
+  expect(outlineCopy.value.pivots![0].rowSubtotals).toEqual(outline.rowSubtotals);
+  expect(buildPivot(grid, outlineCopy.value.pivots![0])).toEqual(buildPivot(grid, outline));
+});
+
 it('moves a growing pivot to a new export sheet without overwriting adjacent workbook data', async () => {
   const { book, pivot } = fixture();
   const result = await importXlsx(await exportXlsx(book, undefined, [pivot]), 'existing.xlsx');

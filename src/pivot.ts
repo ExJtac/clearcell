@@ -46,6 +46,7 @@ export type PivotLayout = {
   valuePercentFormat?: PivotPercentFormat;
   additionalMeasures?: PivotMeasure[];
   rowMeasurePosition?: number;
+  columnMeasurePosition?: number;
   rowSubtotals?: PivotSubtotal[];
   columnSubtotals?: PivotSubtotal[];
   totals: boolean;
@@ -235,6 +236,8 @@ export function isPivotLayout(value: Record<string, unknown>, width: number): bo
   };
   const percentFormat = (value: unknown) => value === undefined || value === '0%' || value === pivotPercentFormat;
   const measures = value.additionalMeasures;
+  const position = (position: unknown, fields: number) => position === undefined || Array.isArray(measures) && measures.length > 0
+    && typeof position === 'number' && Number.isSafeInteger(position) && position >= 0 && position <= fields;
   const measure = (index: unknown) => typeof index === 'number' && Number.isInteger(index) && index >= 0
     && index <= (Array.isArray(measures) ? measures.length : 0);
   const byAxisField = (entries: unknown, valid: (entry: Record<string, unknown>) => boolean) => {
@@ -255,9 +258,9 @@ export function isPivotLayout(value: Record<string, unknown>, width: number): bo
       && (isPivotValueRange(operator) ? isPivotValueOperand(end) : end === undefined)
       && (isPivotRank(operator) ? isPivotRankLimit(operator, value) && (bottom === undefined || typeof bottom === 'boolean') : bottom === undefined))
     && byAxisField(value.measureSorts, ({ direction }) => direction === 'ascending' || direction === 'descending')
-    && (value.rowMeasurePosition === undefined || Array.isArray(measures) && measures.length > 0
-      && typeof value.rowMeasurePosition === 'number' && Number.isSafeInteger(value.rowMeasurePosition)
-      && value.rowMeasurePosition >= 0 && value.rowMeasurePosition <= rowExtras.length + Number(value.rowField !== null))
+    && position(value.rowMeasurePosition, rowExtras.length + Number(value.rowField !== null))
+    && position(value.columnMeasurePosition, columnExtras.length + Number(value.columnField !== null))
+    && !(value.rowMeasurePosition !== undefined && value.columnMeasurePosition !== undefined)
     && typeof value.totals === 'boolean'
     && (value.rowTotals === undefined || typeof value.rowTotals === 'boolean')
     && (value.columnTotals === undefined || typeof value.columnTotals === 'boolean')
@@ -288,6 +291,7 @@ type AxisGroup = {
   values: Scalar[]; order: number[]; totals: Accumulator[];
   subtotal?: PivotSubtotal['position']; subtotalAggregate?: Aggregate; innerSubtotalOrder?: number;
 };
+type ColumnGroup = AxisGroup & { key: string };
 type RowGroup = AxisGroup & { cells: Map<string, Accumulator[]> };
 
 function pivotAncestorTotals<Group extends AxisGroup, Opposite>(
@@ -495,7 +499,7 @@ export function insertAxisItem<T>(axis: T[], position: number | undefined, item:
   return position === undefined ? axis : [...axis.slice(0, position), item, ...axis.slice(position)];
 }
 
-function rowMeasureItems<T extends AxisGroup>(groups: T[], position: number | undefined, count: number) {
+function axisMeasureItems<T extends AxisGroup>(groups: T[], position: number | undefined, count: number) {
   if (position === undefined) return groups.map(group => ({ group, measure: undefined }));
   const prefixes = new Map<string, T[]>();
   for (const group of groups) {
@@ -518,6 +522,7 @@ export function summarizePivot(rows: readonly Scalar[][], layout: PivotLayout, d
   const valuesOnRows = rowMeasurePosition !== undefined;
   const valueColumns = valuesOnRows ? 1 : measures.length;
   const valueRows = valuesOnRows ? measures.length : 1;
+  const columnMeasurePosition = valueColumns > 1 ? layout.columnMeasurePosition ?? columnFields.length : undefined;
   const labelOnlyMeasure = !rowFields.length && !valuesOnRows && measures.length === 1 && columnFields.length > 0;
   const rowTotals = layout.rowTotals ?? layout.totals;
   const columnTotals = rowFields.length > 0 && (layout.columnTotals ?? layout.totals);
@@ -640,37 +645,36 @@ export function summarizePivot(rows: readonly Scalar[][], layout: PivotLayout, d
   const orderedColumns = [...columns.entries()];
   if (columnFields.length > 1 || columnSavedOrder || columnSorts.length || columnRollups) orderedColumns.sort((a, b) => comparePaths(a[1], b[1]));
   if (!columnFields.length && !orderedColumns.length) orderedColumns.push(['[]', axisGroup([], columnOrder, [])]);
-  const columnItems = orderedColumns.map(([, column]) => ({
-    path: column.values, subtotal: column.subtotal, subtotalAggregate: column.subtotalAggregate, innerSubtotal: column.innerSubtotalOrder !== undefined,
-  }));
+  const columnItems = axisMeasureItems(orderedColumns.map<ColumnGroup>(([key, group]) => ({ ...group, key })), columnMeasurePosition, measures.length);
   const measureNames = pivotMeasureNames(measures, header);
   const axisCaption = (field: number, value: Scalar) => {
     const format = dateFormats.get(field);
     return typeof value === 'number' && format ? numfmt.format(format, value, { dateSystem, throws: false }) : label(value);
   };
-  const heading = (path: Scalar[], subtotal?: PivotSubtotal['position'], subtotalAggregate?: Aggregate, innerSubtotal = false): Scalar[] => {
-    if (!path.length && valuesOnRows) return ['Result'];
-    const first = innerSubtotal ? path.length - 1 : 0;
+  const columnHeading = ({ group, measure }: (typeof columnItems)[number]) => {
+    const { values: path, subtotal, subtotalAggregate, innerSubtotalOrder } = group;
+    if (!path.length && valuesOnRows) return 'Result';
+    const first = innerSubtotalOrder !== undefined ? path.length - 1 : 0;
     const labels = path.slice(first).map((value, level) => axisCaption(columnFields[level + first], value));
     if (subtotal) labels[labels.length - 1] = pivotSubtotalCaption(labels.at(-1) ?? null, subtotalAggregate);
-    if (valueColumns > 1 || !path.length) return measureNames.map(name => path.length ? [...labels, name].join(' / ') : name);
-    return [labels.length === 1 ? labels[0] : labels.join(' / ')];
+    if (measure !== undefined) return insertAxisItem(labels, Math.max(0, columnMeasurePosition! - first), measureNames[measure]).join(' / ');
+    if (!path.length) return measureNames[0];
+    return labels.length === 1 ? labels[0] : labels.join(' / ');
   };
   const rowHeadings = labelOnlyMeasure ? ['Values']
     : insertAxisItem(rowFields.map(index => header[index] || 'Group'), rowMeasurePosition, 'Values');
-  const output: Scalar[][] = [[...rowHeadings, ...columnItems.flatMap(({ path, subtotal, subtotalAggregate, innerSubtotal }) => heading(path, subtotal, subtotalAggregate, innerSubtotal)),
-    ...(showRowTotal ? heading(['Grand total']) : [])]];
+  const columnTotalHeadings = valueColumns > 1 ? measureNames.map(name => `Grand total / ${name}`) : ['Grand total'];
+  const output: Scalar[][] = [[...rowHeadings, ...columnItems.map(columnHeading), ...(showRowTotal ? columnTotalHeadings : [])]];
   const ordered = [...groups.values()];
   if (rowFields.length > 1 || rowSavedOrder || rowSorts.length || rowRollups) ordered.sort(comparePaths);
   const rowAncestors = pivotAncestorTotals(groups, newAccumulators,
     (_key, group, columnKey: string | undefined) => columnKey === undefined ? group.totals : group.cells.get(columnKey));
   const columnAncestors = pivotAncestorTotals(columns, newAccumulators,
     (key, group, row: RowGroup | undefined) => row ? row.cells.get(key) : group.totals);
-  const renderValues = (row: RowGroup | undefined, column: [string, AxisGroup] | undefined, measure?: number) => {
-    const col = column?.[1];
+  const renderValues = (row: RowGroup | undefined, col: ColumnGroup | undefined, measure?: number) => {
     const rowTotals = row?.totals ?? grand;
     const colTotals = col?.totals ?? grand;
-    const cell = row ? column ? row.cells.get(column[0]) : row.totals : colTotals;
+    const cell = row ? col ? row.cells.get(col.key) : row.totals : colTotals;
     const render = (index: number) => {
       const { aggregate, display, baseField } = measures[index];
       const offset = measureIndexes[index];
@@ -689,7 +693,7 @@ export function summarizePivot(rows: readonly Scalar[][], layout: PivotLayout, d
         let parent = cell;
         if (group && depth < group.values.length) {
           if (depth <= 0 || group.innerSubtotalOrder !== undefined) parent = alongRows ? colTotals : rowTotals;
-          else parent = alongRows ? rowAncestors(group.values, depth, column?.[0]) : columnAncestors(group.values, depth, row);
+          else parent = alongRows ? rowAncestors(group.values, depth, col?.key) : columnAncestors(group.values, depth, row);
         }
         const denominator = result(parent?.[offset], effective);
         if (isPivotResultError(value)) return value;
@@ -717,7 +721,7 @@ export function summarizePivot(rows: readonly Scalar[][], layout: PivotLayout, d
     };
     return measure === undefined ? measures.map((_, index) => render(index)) : [render(measure)];
   };
-  const rowItems = rowMeasureItems(ordered, rowMeasurePosition, measures.length);
+  const rowItems = axisMeasureItems(ordered, rowMeasurePosition, measures.length);
   for (const { group, measure } of rowItems) {
     const labels: Scalar[] = group.innerSubtotalOrder !== undefined ? [...group.values] : group.values.map(label);
     if (group.subtotal) {
@@ -726,7 +730,7 @@ export function summarizePivot(rows: readonly Scalar[][], layout: PivotLayout, d
     }
     labels.push(...Array<null>(rowFields.length - labels.length).fill(null));
     const headings = labelOnlyMeasure ? [measureNames[0]] : insertAxisItem(labels, rowMeasurePosition, measureNames[measure ?? 0]);
-    output.push([...headings, ...orderedColumns.flatMap(column => renderValues(group, column, measure)),
+    output.push([...headings, ...columnItems.flatMap(column => renderValues(group, column.group, measure ?? column.measure)),
       ...(showRowTotal ? renderValues(group, undefined, measure) : [])]);
   }
   if (columnTotals) {
@@ -734,23 +738,27 @@ export function summarizePivot(rows: readonly Scalar[][], layout: PivotLayout, d
     const grandMeasures = valuesOnRows ? measures.map((_, index) => index) : [undefined];
     for (const measure of grandMeasures) {
       const headings = insertAxisItem(labels, rowMeasurePosition, measureNames[measure ?? 0]);
-      output.push([...headings, ...orderedColumns.flatMap(column => renderValues(undefined, column, measure)),
+      output.push([...headings, ...columnItems.flatMap(column => renderValues(undefined, column.group, measure ?? column.measure)),
         ...(showRowTotal ? renderValues(undefined, undefined, measure) : [])]);
     }
   }
   const baseMeasures = measures.flatMap(({ display, baseField, baseItem }, index) =>
     isPivotSeriesDisplay(display) ? [{ display, baseField: baseField!, baseItem, index }] : []);
   const rowsByMeasure: number[][] = [];
+  const columnsByMeasure: number[][] = [];
   if (baseMeasures.length) {
     for (const [row, item] of rowItems.entries()) (rowsByMeasure[item.measure ?? 0] ??= []).push(row + 1);
     if (columnTotals) {
       for (let index = 0; index < valueRows; index++) (rowsByMeasure[index] ??= []).push(rowItems.length + index + 1);
     }
+    for (const [column, item] of columnItems.entries()) (columnsByMeasure[item.measure ?? 0] ??= []).push(rowHeadings.length + column);
+    if (showRowTotal) {
+      for (let index = 0; index < valueColumns; index++) (columnsByMeasure[index] ??= []).push(rowHeadings.length + columnItems.length + index);
+    }
   }
   for (const { display, baseField, baseItem, index } of baseMeasures) {
     const rowPositions = rowsByMeasure[valuesOnRows ? index : 0] ?? [];
-    const columnPositions = Array.from({ length: orderedColumns.length + Number(showRowTotal) },
-      (_, column) => rowHeadings.length + column * valueColumns + (valuesOnRows ? 0 : index));
+    const columnPositions = columnsByMeasure[valuesOnRows ? 0 : index] ?? [];
 
     const rowLevel = rowFields.indexOf(baseField);
     const columnLevel = columnFields.indexOf(baseField);
@@ -766,8 +774,8 @@ export function summarizePivot(rows: readonly Scalar[][], layout: PivotLayout, d
     const axes = new Map<string, AxisItems>();
     const series = new Map<string, { axis: AxisItems; members: { item: Scalar; position: number }[] }>();
     const excluded: number[] = [];
-    for (const [index, position] of positions.entries()) {
-      const group = alongRows ? rowItems[position - 1]?.group : orderedColumns[index]?.[1];
+    for (const position of positions) {
+      const group = alongRows ? rowItems[position - 1]?.group : columnItems[position - rowHeadings.length]?.group;
       if (!group || level >= group.values.length || group.innerSubtotalOrder !== undefined && level !== group.values.length - 1) {
         excluded.push(position);
         continue;
@@ -822,7 +830,8 @@ export function summarizePivot(rows: readonly Scalar[][], layout: PivotLayout, d
   const measureAt = (row: number, column: number): PivotMeasure | undefined => {
     const dataColumn = column - rowHeadings.length;
     if (row <= 0 || dataColumn < 0) return undefined;
-    const measure = valuesOnRows ? rowItems[row - 1]?.measure ?? row - rowItems.length - 1 : dataColumn % measures.length;
+    const measure = valuesOnRows ? rowItems[row - 1]?.measure ?? row - rowItems.length - 1
+      : dataColumn < columnItems.length ? columnItems[dataColumn].measure ?? 0 : dataColumn - columnItems.length;
     return measures[measure];
   };
   const numberFormat = (row: number, column: number) => {
@@ -837,7 +846,10 @@ export function summarizePivot(rows: readonly Scalar[][], layout: PivotLayout, d
     output, rowHeadings, rowItems: rowItems.map(({ group, measure }) => ({
       path: group.values, measure, subtotal: group.subtotal, subtotalAggregate: group.subtotalAggregate, innerSubtotal: group.innerSubtotalOrder !== undefined,
     })),
-    columnItems, measures, measureNames, rowMeasurePosition, labelOnlyMeasure, headerRows, rowTotals: showRowTotal, columnTotals, numberFormat, measureAt,
+    columnItems: columnItems.map(({ group, measure }) => ({
+      path: group.values, measure, subtotal: group.subtotal, subtotalAggregate: group.subtotalAggregate, innerSubtotal: group.innerSubtotalOrder !== undefined,
+    })),
+    measures, measureNames, rowMeasurePosition, columnMeasurePosition, labelOnlyMeasure, headerRows, rowTotals: showRowTotal, columnTotals, numberFormat, measureAt,
     axisCaption, dateFormats,
   };
 }

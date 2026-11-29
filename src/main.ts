@@ -966,17 +966,26 @@ function editPivot(pivot: PivotSpec) {
   });
   const valuePosition = field('#pivot-value-position');
   let rowMeasurePosition = pivot.rowMeasurePosition;
+  let columnMeasurePosition = pivot.columnMeasurePosition;
   const renderValuePosition = () => {
     const rowNames = rowAxes().map(index => labels[index]);
-    const last = rowNames.at(-1);
-    valuePosition.innerHTML = '<option value="">Columns</option>'
+    const columnNames = columnAxes().map(index => labels[index]);
+    const lastRow = rowNames.at(-1);
+    const lastColumn = columnNames.at(-1);
+    valuePosition.innerHTML = `<option value="">${lastColumn ? `Columns after ${escape(lastColumn)}` : 'Columns'}</option>`
+      + columnNames.map((name, index) => `<option value="column:${index}">Columns before ${escape(name)}</option>`).join('')
       + rowNames.map((name, index) => `<option value="${index}">Rows before ${escape(name)}</option>`).join('')
-      + `<option value="${rowNames.length}">${last ? `Rows after ${escape(last)}` : 'Rows'}</option>`;
-    valuePosition.value = rowMeasurePosition === undefined ? '' : String(Math.min(rowMeasurePosition, rowNames.length));
+      + `<option value="${rowNames.length}">${lastRow ? `Rows after ${escape(lastRow)}` : 'Rows'}</option>`;
+    if (rowMeasurePosition !== undefined) valuePosition.value = String(Math.min(rowMeasurePosition, rowNames.length));
+    else if (columnMeasurePosition !== undefined && columnMeasurePosition < columnNames.length) valuePosition.value = `column:${columnMeasurePosition}`;
+    else valuePosition.value = '';
     $('#pivot-value-layout').hidden = !measures.length;
   };
   valuePosition.addEventListener('change', () => {
-    rowMeasurePosition = valuePosition.value === '' ? undefined : Number(valuePosition.value);
+    const position = valuePosition.value;
+    const onColumns = position.startsWith('column:');
+    rowMeasurePosition = position && !onColumns ? Number(position) : undefined;
+    columnMeasurePosition = onColumns ? Number(position.slice('column:'.length)) : undefined;
   });
   const reportFilters = bindPivotFilters({
     host: $('#pivot-report-filters'), data, labels, filters: pivot.reportFilters ?? [], escape,
@@ -1063,7 +1072,7 @@ function editPivot(pivot: PivotSpec) {
           fields[index] = select.value ? Number(select.value) : undefined;
           renderSubtotals();
           renderFilters();
-          if (axis === 'row') renderValuePosition();
+          renderValuePosition();
         });
       });
       extra.querySelectorAll<HTMLButtonElement>('button').forEach((button, index) => {
@@ -1071,7 +1080,7 @@ function editPivot(pivot: PivotSpec) {
           fields.splice(index, 1);
           render();
           renderFilters();
-          if (axis === 'row') renderValuePosition();
+          renderValuePosition();
         });
       });
       add.disabled = !primary.value || fields.length + 1 >= labels.length;
@@ -1082,7 +1091,7 @@ function editPivot(pivot: PivotSpec) {
       if (!primary.value) fields.length = 0;
       render();
       renderFilters();
-      if (axis === 'row') renderValuePosition();
+      renderValuePosition();
     });
     action(`#pivot-add-${axis}`, () => {
       fields.push(undefined);
@@ -1179,7 +1188,9 @@ function editPivot(pivot: PivotSpec) {
         valueBaseItem: primary.baseItem,
         valuePercentFormat: primary.percentFormat,
         additionalMeasures: measures.length ? measures : undefined,
-        rowMeasurePosition: measures.length && valuePosition.value !== '' ? Number(valuePosition.value) : undefined,
+        rowMeasurePosition: measures.length && rowMeasurePosition !== undefined ? Math.min(rowMeasurePosition, rowAxes().length) : undefined,
+        columnMeasurePosition: measures.length && columnMeasurePosition !== undefined && columnMeasurePosition < columnAxes().length
+          ? columnMeasurePosition : undefined,
         rowSubtotals: readRowSubtotals(),
         columnSubtotals: readColumnSubtotals(),
         rowTotals: $<HTMLInputElement>('#pivot-row-totals').checked,
