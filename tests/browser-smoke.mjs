@@ -32,6 +32,10 @@ async function arrayWorkbook() {
   sheet.getCell('A3').value = 18;
   sheet.getCell('B3').value = 20;
   sheet.getCell('D1').value = { formula: 'SUM(_xlfn.ANCHORARRAY(A1))', result: 0 };
+  sheet.getCell('E1').value = { error: '#DIV/0!' };
+  sheet.getCell('E2').value = '#DIV/0!';
+  sheet.getCell('F1').value = { formula: 'ISERROR(E1)', result: 0 };
+  sheet.getCell('F2').value = { formula: 'ISTEXT(E2)', result: 0 };
   return Buffer.from(await workbook.xlsx.writeBuffer());
 }
 
@@ -360,6 +364,8 @@ async function testBrowser(browser, url, endpoint, source, arraySource, projectB
   await waitForCell(formulaPage, 7, 4, 144300);
   await formulaPage.locator('#file').setInputFiles({ name: 'Dynamic arrays.xlsx', mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', buffer: arraySource });
   await waitForCell(formulaPage, 0, 3, 90, 'Dynamic arrays');
+  await waitForCell(formulaPage, 0, 5, 1, 'Dynamic arrays');
+  await waitForCell(formulaPage, 1, 5, 1, 'Dynamic arrays');
   await formulaPage.waitForFunction(() => document.querySelector('#document-name').value === 'Dynamic arrays');
   await testDownloadDuringOpen(formulaPage);
   await formulaPage.close();

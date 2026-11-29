@@ -1,10 +1,12 @@
 import { describe, expect, it } from 'vitest';
 import ExcelJS from 'exceljs';
-import { DateSystem } from '@univerjs/core';
+import JSZip from 'jszip';
+import { CellValueType, DateSystem } from '@univerjs/core';
 import { blankWorkbook, demoWorkbook, documentFor, parseDocument } from '../src/model';
 import { exportCsv, exportXlsx, importCsv, importXlsx } from '../src/exchange';
 import { parseAutomation, runQuery, transform } from '../src/analytics';
 import { buildPivot, type PivotLayout } from '../src/pivot';
+import { readNonNumericFormulaCaches } from '../src/formulas/xlsx-cache';
 
 describe('portable workbook boundary', () => {
   it('retains styles, formulas, charts, and plugin resources in native files', () => {
@@ -116,6 +118,46 @@ describe('Excel and CSV interchange', () => {
       expect(formulas.map((_, index) => cells[index][0].v)).toEqual(formulas.map(cell => cell.result));
       expect(formulas.map((_, index) => cells[index][0].f)).toEqual(formulas.map(cell => '=' + cell.formula));
     }
+  });
+  it('round-trips Excel errors and error-looking text as different cell and formula result types', async () => {
+    const excel = new ExcelJS.Workbook();
+    const sheet = excel.addWorksheet('Error values');
+    const standardError = { error: '#DIV/0!' } as const;
+    // ExcelJS can write this newer error code even though its type predates it.
+    const officeError = { error: '#BLOCKED!' } as unknown as ExcelJS.CellErrorValue;
+    sheet.getCell('A1').value = standardError;
+    sheet.getCell('A2').value = standardError.error;
+    sheet.getCell('B1').value = { formula: '1/0', result: standardError };
+    sheet.getCell('B2').value = { formula: '"#DIV/0!"', result: standardError.error };
+    sheet.getCell('B1').numFmt = 'yyyy-mm-dd';
+    sheet.getCell('B2').numFmt = 'yyyy-mm-dd';
+    sheet.getCell('C1').value = officeError;
+    sheet.getCell('C2').value = officeError.error;
+    const input = await importXlsx(await excel.xlsx.writeBuffer() as unknown as ArrayBuffer, 'errors.xlsx');
+    if (!input.ok) throw new Error(input.error);
+    const { workbook } = input.value;
+    const data = workbook.sheets[workbook.sheetOrder[0]].cellData!;
+    expect([data[0][0].t, data[1][0].t, data[0][1].t, data[1][1].t]).toEqual([
+      CellValueType.STRING, CellValueType.FORCE_STRING, CellValueType.STRING, CellValueType.FORCE_STRING,
+    ]);
+    const bytes = await exportXlsx(workbook);
+    const roundTrip = new ExcelJS.Workbook();
+    await roundTrip.xlsx.load(bytes);
+    const reopened = roundTrip.getWorksheet('Error values')!;
+    expect(reopened.getCell('A1').value).toEqual(standardError);
+    expect(reopened.getCell('A2').value).toBe(standardError.error);
+    // Read date-formatted formula caches from XML because ExcelJS coerces their result types.
+    const zip = await JSZip.loadAsync(bytes);
+    const cached = readNonNumericFormulaCaches(await zip.file('xl/worksheets/sheet1.xml')!.async('string'));
+    expect(cached.get('B1')).toEqual(standardError);
+    expect(cached.get('B2')).toBe(standardError.error);
+    expect(reopened.getCell('C1').value).toEqual(officeError);
+    expect(reopened.getCell('C2').value).toBe(officeError.error);
+
+    const csv = importCsv('Text\n#DIV/0!', 'literal.csv');
+    if (!csv.ok) throw new Error(csv.error);
+    await roundTrip.xlsx.load(await exportXlsx(csv.value.workbook));
+    expect(roundTrip.worksheets[0].getCell('A2').value).toBe('#DIV/0!');
   });
   it('keeps styled blank cells blank without converting literal empty text to blank', async () => {
     const book = blankWorkbook();

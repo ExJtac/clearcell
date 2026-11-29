@@ -6,7 +6,8 @@ import { hiddenPivotItems, insertAxisItem, pivotCategory, pivotColumnFields, piv
 import { isPivotDateSerial, pivotTimestampFormat } from '../pivot-dates';
 import { writePivotFilters } from './advanced-filters';
 import { excelPivotSubtotals } from './subtotals';
-import { isPivotResultError, pivotResultErrorKey } from '../pivot-values';
+import { excelTextCellType } from '../formulas/xlsx-errors';
+import { isPivotResultError } from '../pivot-values';
 import { addRootChildren, contentTypesPart, officeRelationshipNamespace, readPart, scanXml, workbookPart, xmlText, xstring } from '../xlsx-package';
 import {
   addRelationship, cellCount, isPartTag, maxColumns, maxRows, reference, relationType, spreadsheetNamespace, target,
@@ -150,10 +151,10 @@ function place(sheet: Worksheet, blocks: GridBlock[], styles: IWorkbookData['sty
     const cell: ICellData = {
       v: value,
       t: value === null ? undefined : typeof value === 'boolean' ? CellValueType.BOOLEAN
-        : typeof value === 'number' ? CellValueType.NUMBER : CellValueType.STRING,
+        : typeof value === 'number' ? CellValueType.NUMBER
+          : pattern && isPivotResultError(value) ? CellValueType.STRING : excelTextCellType(value),
       s: applyFormat ? { ...styleData, n: { pattern } }
         : style ?? (r === 0 ? { bl: 1 } : undefined),
-      ...(pattern && isPivotResultError(value) ? { custom: { [pivotResultErrorKey]: true } } : {}),
     };
     target[columnIndex] = cell;
   }));

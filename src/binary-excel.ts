@@ -6,6 +6,7 @@ import { loadDefinedNames, type ExcelName } from './xlsx-names';
 import { maxColumns, maxRows, parseRange } from './xlsx-package';
 import { isPrintName, loadPrintNames } from './xlsx-print';
 import { decodeExcelFormula } from './formulas/excel-syntax';
+import { excelTextCellType, setExcelCellError } from './formulas/xlsx-errors';
 
 const binaryMagic = [0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1];
 const supportedErrors = new Map([
@@ -22,11 +23,10 @@ function readCell(source: CellObject): ICellData | undefined {
   const cell: ICellData = {};
   if (typeof source.f === 'string' && source.f.trim()) cell.f = '=' + decodeExcelFormula(source.f.replace(/^=/, ''));
   if (source.t === 'e') {
-    cell.v = supportedErrors.get(Number(source.v)) ?? source.w ?? '#VALUE!';
-    cell.t = CellValueType.STRING;
+    setExcelCellError(cell, supportedErrors.get(Number(source.v)) ?? source.w ?? '#VALUE!');
   } else if (typeof source.v === 'string') {
     cell.v = source.v;
-    cell.t = CellValueType.STRING;
+    cell.t = excelTextCellType(source.v);
   } else if (typeof source.v === 'number' && Number.isFinite(source.v)) {
     cell.v = source.v;
     cell.t = CellValueType.NUMBER;

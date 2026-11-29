@@ -30,7 +30,7 @@ import { extractDefinedNames, loadDefinedNames, writeWorkbookNamesAndPrintOption
 import { blankWorkbook, cellText, documentFor, uid, type Document, type Result } from './model';
 import { decodeExcelFormula, encodeExcelFormula } from './formulas/excel-syntax';
 import { readNonNumericFormulaCaches } from './formulas/xlsx-cache';
-import { isPivotResultError, pivotResultErrorKey } from './pivot-values';
+import { excelCellError, excelTextCellType, setExcelCellError } from './formulas/xlsx-errors';
 
 const borders = ['none', 'thin', 'hair', 'dotted', 'dashed', 'dashDot', 'dashDotDot', 'double', 'medium', 'mediumDashed', 'mediumDashDot', 'mediumDashDotDot', 'slantDashDot', 'thick'] as const;
 const importNotice = 'Excel compatibility is partial: cells, formulas, basic styles, merges, dimensions, hidden sheets, frozen panes, defined names, supported what-if data tables, scenarios, data validation rules, supported conditional formats, worksheet filters, structured tables, page setup, workbook and worksheet protection, hyperlinks, cell notes, embedded worksheet images, and supported charts are imported. Macro controls, unsupported query or connection data, external workbook links, and other metadata have compatibility limits. The original file is retained separately on this device.';
@@ -86,7 +86,7 @@ function readScalar(cell: ICellData, value: ExcelJS.CellValue, date1904: boolean
     cell.t = CellValueType.NUMBER;
   } else if (typeof value === 'string') {
     cell.v = value;
-    cell.t = CellValueType.STRING;
+    cell.t = excelTextCellType(value);
   } else if (typeof value === 'number') {
     if (!Number.isFinite(value)) return;
     cell.v = value;
@@ -95,8 +95,7 @@ function readScalar(cell: ICellData, value: ExcelJS.CellValue, date1904: boolean
     cell.v = value;
     cell.t = CellValueType.BOOLEAN;
   } else if (value && 'error' in value) {
-    cell.v = value.error;
-    cell.t = CellValueType.STRING;
+    setExcelCellError(cell, value.error);
   }
 }
 
@@ -282,7 +281,8 @@ export async function exportXlsx(workbook: IWorkbookData, vba?: VbaProject, pivo
         : typeof data.v === 'number' && !Number.isFinite(data.v) ? null : data.v ?? null;
       const dataTable = anchors.get(id)?.has(`${r}:${c}`);
       const formula = dataTable ? dataTablePlaceholder : data.f && encodeExcelFormula(data.f.replace(/^=/, ''));
-      const result = value !== null && data.t === CellValueType.BOOLEAN ? Boolean(value) : value;
+      const excelError = data.p?.body?.dataStream ? undefined : excelCellError(data, value);
+      const result = excelError ?? (value !== null && data.t === CellValueType.BOOLEAN ? Boolean(value) : value);
       if (formula) {
         const array = dataTable ? undefined : excelArrayMarker(data);
         const payload: ExcelJS.CellFormulaValue & { shareType?: 'array'; ref?: string } = { formula, result: result ?? undefined };
@@ -296,7 +296,7 @@ export async function exportXlsx(workbook: IWorkbookData, vba?: VbaProject, pivo
           }
         }
         target.value = payload;
-      } else target.value = isPivotResultError(result) && data.custom?.[pivotResultErrorKey] === true ? { error: result } : result;
+      } else target.value = result;
       const resolve = (s: IStyleData | string | null | undefined | void) => typeof s === 'string' ? book.styles[s] ?? {} : s ?? {};
       const style = { ...resolve(book.defaultStyle), ...resolve(source.defaultStyle), ...resolve(source.columnData?.[Number(c)]?.s), ...resolve(source.rowData?.[Number(r)]?.s), ...resolve(data.s) };
       exportStyle(style, target);
@@ -360,7 +360,7 @@ export function importCsv(text: string, name: string): Result<Document> {
   sheet.columnCount = rows.reduce((width, row) => Math.max(width, row.length), 52);
   rows.forEach((row, r) => row.forEach((value, c) => {
     // Preserve identifiers, leading zeroes, formula-looking text, and large integers exactly.
-    (sheet.cellData![r] ??= {})[c] = { v: value, t: 1 };
+    (sheet.cellData![r] ??= {})[c] = { v: value, t: excelTextCellType(value) };
   }));
   return { ok: true, value: documentFor(book) };
 }
