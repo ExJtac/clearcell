@@ -616,8 +616,7 @@ async function testPowerQuery(window) {
   if (!result) throw new Error('Power Query did not save the updated value on the linked worksheet.');
 
   const exportPath = path.join(profile, 'query-smoke.xlsx');
-  const downloaded = waitForWorkbookDownload(view, exportPath);
-  await view.executeJavaScript(`(async () => {
+  await Promise.all([waitForWorkbookDownload(view, exportPath), view.executeJavaScript(`(async () => {
     document.querySelector('#download').click();
     for (let attempt = 0; attempt < 120; attempt++) {
       const include = document.querySelector('#save-m-queries');
@@ -628,8 +627,7 @@ async function testPowerQuery(window) {
       await new Promise(resolve => setTimeout(resolve, 50));
     }
     throw new Error('The Power Query export option was unavailable.');
-  })()`, true);
-  await downloaded;
+  })()`, true)]);
   const file = readFileSync(exportPath).toString('base64');
   await view.executeJavaScript(`(async () => {
     const wait = async (predicate, failure) => {
@@ -953,19 +951,37 @@ async function testPivotAxes(window) {
 
 function waitForWorkbookDownload(view, destination) {
   return new Promise((resolve, reject) => {
-    view.session.once('will-download', (_event, item) => {
+    let download;
+    const stop = () => {
+      clearTimeout(timer);
+      view.session.removeListener('will-download', start);
+      download?.removeListener('done', receive);
+    };
+    const receive = (_event, state) => {
+      stop();
+      if (state === 'completed') resolve();
+      else reject(new Error(`The workbook download ${state}.`));
+    };
+    const start = (_event, item, owner) => {
+      if (owner !== view || download) return;
+      download = item;
       item.setSavePath(destination);
-      item.once('done', (_event, state) => state === 'completed' ? resolve() : reject(new Error(`The workbook download ${state}.`)));
-    });
+      item.once('done', receive);
+    };
+    const timer = setTimeout(() => {
+      stop();
+      download?.cancel();
+      reject(new Error(download ? 'The workbook download started and did not finish.' : 'Electron did not start the workbook download.'));
+    }, 25_000);
+    view.session.on('will-download', start);
   });
 }
 
 async function testEncryptedWorkbook(window) {
   const view = window.webContents;
   const destination = path.join(profile, 'encrypted-smoke.xlsx');
-  const downloaded = waitForWorkbookDownload(view, destination);
   const password = 'Synthetic workbook encryption test';
-  await view.executeJavaScript(`(async () => {
+  await Promise.all([waitForWorkbookDownload(view, destination), view.executeJavaScript(`(async () => {
     document.querySelector('#download').click();
     for (let attempt = 0; attempt < 120; attempt++) {
       const option = document.querySelector('dialog[open] #encrypt-download');
@@ -985,8 +1001,7 @@ async function testEncryptedWorkbook(window) {
       await new Promise(resolve => setTimeout(resolve, 50));
     }
     throw new Error('The encrypted download controls did not open.');
-  })()`, true);
-  await downloaded;
+  })()`, true)]);
   const bytes = readFileSync(destination);
   if (!bytes.subarray(0, 8).equals(Buffer.from('d0cf11e0a1b11ae1', 'hex'))) throw new Error('The downloaded file was not an encrypted Office container.');
   const storage = await view.executeJavaScript(`(async () => {

@@ -188,9 +188,10 @@ async function openDocument(document: Document, protectedSource?: File) {
   nameInput.value = document.workbook.name;
   $('#notice').hidden = !document.warnings.length;
   $('#notice').textContent = document.warnings.length ? 'Imported with compatibility limits. Open Guide to review them; your original file is retained.' : '';
-  subscription = book.onCommandExecuted(command => {
-    if (command.type !== CommandType.MUTATION) return;
-    markDirty();
+  subscription = univerAPI.addEvent(univerAPI.Event.CommandExecuted, command => {
+    if (command.type !== CommandType.MUTATION || (command.params as { unitId?: string } | undefined)?.unitId !== book.getId()) return;
+    const recalculation = command.options?.applyFormulaCalculationResult || command.options?.clearcellDataTableRefresh;
+    if (!encryptedSource || !recalculation) markDirty();
     if (panel.dataset.chartPanel === 'open') {
       clearTimeout(chartRefresh);
       chartRefresh = setTimeout(() => renderCharts(panel.dataset.chartTab), 150);
