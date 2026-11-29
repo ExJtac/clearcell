@@ -287,11 +287,46 @@ async function testEncryptedDownload(page) {
   await state.getByText('Unsaved · Download encrypted workbook', { exact: true }).waitFor();
 }
 
+async function testDownloadDuringOpen(page) {
+  const source = new ExcelJS.Workbook();
+  source.addWorksheet('Replacement').getCell('A1').value = 'Replacement contents';
+  await page.evaluate(bytes => {
+    const input = document.querySelector('#file');
+    const transfer = new DataTransfer();
+    transfer.items.add(new File([Uint8Array.from(bytes)], 'Replacement workbook.xlsx'));
+    input.files = transfer.files;
+    const file = input.files[0];
+    const ready = new Promise(resolve => document.addEventListener('release-workbook-fixture', resolve, { once: true }));
+    const read = file.arrayBuffer.bind(file);
+    file.arrayBuffer = async () => { await ready; return read(); };
+    input.dispatchEvent(new Event('change'));
+  }, [...new Uint8Array(await source.xlsx.writeBuffer())]);
+  await page.locator('#toast').getByText('Opening Replacement workbook.xlsx…', { exact: true }).waitFor();
+  assert.equal(await page.locator('#document-name').inputValue(), 'Dynamic arrays');
+  await page.locator('#download').click();
+  await page.locator('dialog[open] #save-xlsx').waitFor();
+  await page.evaluate(() => document.dispatchEvent(new Event('release-workbook-fixture')));
+  await waitForCell(page, 0, 0, 'Replacement contents', 'Replacement workbook');
+  await page.locator('dialog[open] #save-xlsx').waitFor({ state: 'hidden', timeout: 4_000 });
+
+  await page.locator('#download').click();
+  const [download] = await Promise.all([page.waitForEvent('download'), page.locator('#save-xlsx').click()]);
+  assert.equal(download.suggestedFilename(), 'Replacement workbook.xlsx');
+  const parts = [];
+  for await (const chunk of await download.createReadStream()) parts.push(chunk);
+  const result = new ExcelJS.Workbook();
+  await result.xlsx.load(Buffer.concat(parts));
+  assert.deepEqual(result.worksheets.map(sheet => sheet.name), ['Replacement']);
+  assert.equal(result.getWorksheet('Replacement').getCell('A1').value, 'Replacement contents');
+}
+
 async function testBrowser(browser, url, endpoint, source, arraySource, projectBytes) {
   const formulaPage = await openSpreadsheet(browser, url);
   await waitForCell(formulaPage, 7, 4, 144300);
   await formulaPage.locator('#file').setInputFiles({ name: 'Dynamic arrays.xlsx', mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', buffer: arraySource });
   await waitForCell(formulaPage, 0, 3, 90, 'Dynamic arrays');
+  await formulaPage.locator('#toast').getByText('Opened Dynamic arrays.xlsx with compatibility limits.', { exact: true }).waitFor();
+  await testDownloadDuringOpen(formulaPage);
   await formulaPage.close();
 
   const pivotPage = await openSpreadsheet(browser, url);
@@ -366,7 +401,7 @@ try {
     const browser = await browsers[name].launch();
     try {
       await testBrowser(browser, url, endpoint, source, arraySource, projectBytes);
-      console.log(`${name} ${browser.version()} passed formulas, spill references, autosave, PivotTable filters and percentages, Power Query file and web refresh, worksheet dates, and reshaping, XLSM import, embedded VBA, XLSM export, and encrypted Excel exchange.`);
+      console.log(`${name} ${browser.version()} passed formulas, spill references, autosave, workbook-switch downloads, PivotTable filters and percentages, Power Query file and web refresh, worksheet dates, and reshaping, XLSM import, embedded VBA, XLSM export, and encrypted Excel exchange.`);
     } finally {
       await browser.close();
     }

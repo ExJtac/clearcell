@@ -42,8 +42,8 @@ async function readPort() {
   throw new Error('The packaged app did not start its test connection.');
 }
 
-async function waitForSavedCell(page, row, column, value, name) {
-  await page.waitForFunction(async ({ name, row, column, value }) => {
+async function waitForSavedCell(page, row, column, value, name, sheetName) {
+  await page.waitForFunction(async ({ name, sheetName, row, column, value }) => {
     const database = await new Promise((resolve, reject) => {
       const request = indexedDB.open('clearcell');
       request.onsuccess = () => resolve(request.result);
@@ -55,15 +55,18 @@ async function waitForSavedCell(page, row, column, value, name) {
         query.onsuccess = () => resolve(query.result);
         query.onerror = () => reject(query.error);
       });
-      return documents.some(({ workbook }) => (!name || workbook.name === name)
-        && workbook.sheets[workbook.sheetOrder[0]].cellData?.[row]?.[column]?.v === value);
+      return documents.some(({ workbook }) => {
+        const sheet = workbook.sheets[workbook.sheetOrder[0]];
+        return (!name || workbook.name === name) && (!sheetName || sheet?.name === sheetName)
+          && sheet?.cellData?.[row]?.[column]?.v === value;
+      });
     } finally {
       database.close();
     }
-  }, { name, row, column, value }, { timeout: 20_000 });
+  }, { name, sheetName, row, column, value }, { timeout: 20_000 });
 }
 
-async function downloadWorkbook(page, password) {
+async function downloadWorkbook(page, expectedName, password) {
   await page.locator('#download').click();
   if (password) {
     await page.locator('#encrypt-download').check();
@@ -74,6 +77,7 @@ async function downloadWorkbook(page, password) {
     page.waitForEvent('download'),
     page.locator('#save-xlsx').click(),
   ]);
+  assert.equal(download.suggestedFilename(), expectedName, 'The download should use the active workbook name.');
   const parts = [];
   for await (const chunk of await download.createReadStream()) parts.push(chunk);
   return Buffer.concat(parts);
@@ -89,15 +93,17 @@ async function testWorkbookExchange(page) {
     name, mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', buffer: Buffer.from(bytes),
   });
   await attach('Packaged inventory.xlsx', await workbook.xlsx.writeBuffer());
-  await waitForSavedCell(page, 1, 1, 29, 'Packaged inventory');
+  await page.getByText('Opened Packaged inventory.xlsx with compatibility limits.', { exact: true }).waitFor();
+  await waitForSavedCell(page, 1, 1, 29, 'Packaged inventory', 'Stock');
 
   const exported = new ExcelJS.Workbook();
-  await exported.xlsx.load(await downloadWorkbook(page));
+  await exported.xlsx.load(await downloadWorkbook(page, 'Packaged inventory.xlsx'));
+  assert.deepEqual(exported.worksheets.map(sheet => sheet.name), ['Stock']);
   const formula = exported.getWorksheet('Stock').getCell('B2').value;
   assert.deepEqual(formula, { formula: 'SUM(A2,10)', result: 29 });
 
   const password = 'Synthetic packaged workbook test';
-  const encrypted = await downloadWorkbook(page, password);
+  const encrypted = await downloadWorkbook(page, 'Packaged inventory.xlsx', password);
   assert.equal(encrypted.subarray(0, 8).toString('hex'), 'd0cf11e0a1b11ae1');
   await attach('Packaged encrypted.xlsx', encrypted);
   const unlock = page.locator('#unlock-workbook');
@@ -105,6 +111,7 @@ async function testWorkbookExchange(page) {
   await unlock.getByRole('button', { name: 'Unlock workbook' }).click();
   await page.locator('#save-state').getByText('Encrypted workbook · Session only', { exact: true }).waitFor();
   assert.equal(await page.locator('#document-name').inputValue(), 'Packaged encrypted');
+  await page.getByText('Stock', { exact: true }).waitFor();
 }
 
 let browser;

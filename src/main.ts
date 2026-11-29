@@ -80,12 +80,12 @@ const nameInput = $<HTMLInputElement>('#document-name');
 const panel = $('#panel');
 const dialog = $<HTMLDialogElement>('#dialog');
 const content = $('#dialog-content');
-let modalSession: AbortController | undefined;
+let modalSession: { controller: AbortController; workbookId?: string } | undefined;
 dialog.querySelector('.dialog-close')!.addEventListener('click', () => dialog.close());
 dialog.addEventListener('close', () => {
   // A close event can arrive after a new view has opened the shared dialog.
   if (dialog.open) return;
-  modalSession?.abort();
+  modalSession?.controller.abort();
   modalSession = undefined;
 });
 let current: Document;
@@ -110,21 +110,25 @@ const { univer, univerAPI } = createUniver({
   plugins: [ClearcellValidationPlugin, ClearcellTablesPlugin, ClearcellSpillPlugin],
   presets: [UniverSheetsCorePreset({ container: 'editor', formula: { initialFormulaComputing: CalculationMode.FORCED } }), UniverSheetsFilterPreset(), UniverSheetsSortPreset(), UniverSheetsDataValidationPreset(), UniverSheetsConditionalFormattingPreset(), UniverSheetsFindReplacePreset(), UniverSheetsHyperLinkPreset(), UniverSheetsDrawingPreset()],
 });
-const workbook = () => { const book = univerAPI.getActiveWorkbook(); if (!book) throw new Error('No workbook is open.'); return book; };
+const workbook = () => {
+  const book = current && univerAPI.getWorkbook(current.workbook.id);
+  if (!book) throw new Error('No workbook is open.');
+  return book;
+};
 function escape(value: unknown) { return String(value).replace(/[&<>"']/g, ch => ({ '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;' })[ch]!); }
 function toast(message: string) { $('#toast').textContent = message; $('#toast').hidden = false; clearTimeout(toastTimer); toastTimer = setTimeout(() => $('#toast').hidden = true, 6500); }
 function error(reason: unknown) { toast(reason instanceof Error ? reason.message : String(reason)); }
 function action(id: string, fn: () => void | Promise<void>) { $(id).addEventListener('click', () => { Promise.resolve().then(fn).catch(error); }); }
-function modal(title: string, body: string): AbortSignal {
-  modalSession?.abort();
-  const session = new AbortController();
+function modal(title: string, body: string, workbookId?: string): AbortSignal {
+  modalSession?.controller.abort();
+  const controller = new AbortController();
   content.innerHTML = `<div class="eyebrow">CLEARCELL WORKSPACE</div><h1>${title}</h1>${body}`;
   dialog.showModal();
-  modalSession = session;
-  return session.signal;
+  modalSession = { controller, workbookId };
+  return controller.signal;
 }
-function snapshot(): Document {
-  const data = workbook().save();
+function snapshot(book = workbook()): Document {
+  const data = book.save();
   return structuredClone({
     ...current,
     workbook: data,
@@ -166,7 +170,7 @@ async function flush() {
 }
 async function openDocument(document: Document, protectedSource?: File) {
   await flush();
-  const old = univerAPI.getActiveWorkbook();
+  const old = current && univerAPI.getWorkbook(current.workbook.id);
   if (old?.getId() === document.workbook.id) { closePanel(); return true; }
   if (encryptedSource && dirty && !window.confirm('Discard the unsaved changes to the encrypted workbook?')) return false;
   loading = true;
@@ -179,6 +183,11 @@ async function openDocument(document: Document, protectedSource?: File) {
     book = univerAPI.createWorkbook(deferred ? { ...data, resources: data.resources?.filter(item => item !== deferred) } : data);
   }
   catch (reason) { loading = false; throw reason; }
+  if (modalSession?.workbookId && modalSession.workbookId !== book.getId()) {
+    modalSession.controller.abort();
+    modalSession = undefined;
+    dialog.close();
+  }
   subscription?.dispose();
   liveTables?.dispose();
   validationSelection?.dispose();
@@ -224,7 +233,7 @@ function download(data: BlobPart, filename: string, mime = 'application/octet-st
   const blob = new Blob([data], { type: mime }); const url = URL.createObjectURL(blob);
   const a = document.createElement('a'); a.href = url; a.download = filename; a.click(); setTimeout(() => URL.revokeObjectURL(url), 30000);
 }
-function filename(extension: string) { return `${workbook().getName().replace(/[<>:"/\\|?*]/g, '_')}.${extension}`; }
+function filename(name: string, extension: string) { return `${name.replace(/[<>:"/\\|?*]/g, '_')}.${extension}`; }
 function closePanel() {
   activeQueryRequest?.abort();
   activeQueryRequest = undefined;
@@ -422,11 +431,13 @@ action('#print', async () => {
 });
 
 action('#download', () => {
+  const book = workbook();
+  const tables = liveTables;
   const vba = current.vba;
   const protectedSession = Boolean(encryptedSource);
-  const hasPivots = Boolean(current.pivots?.some(pivot => workbook().getSheetBySheetId(pivot.sheetId)));
+  const hasPivots = Boolean(current.pivots?.some(pivot => book.getSheetBySheetId(pivot.sheetId)));
   const queries = current.queries?.filter((query): query is PowerQuery => query.language === 'm' &&
-    (Boolean(query.excelMember) || Boolean(workbook().getSheetBySheetId(query.sheetId)))) ?? [];
+    (Boolean(query.excelMember) || Boolean(book.getSheetBySheetId(query.sheetId)))) ?? [];
   const signal = modal('Download workbook', `
     ${protectedSession ? '<p>Save the changes from this session in a password-encrypted Excel workbook.</p>'
       : '<p>A Clearcell workbook retains the editor snapshot, charts, pivot definitions, data queries, the data model, saved VBA source, scenarios, and any imported VBA project.</p>'}
@@ -445,7 +456,7 @@ action('#download', () => {
     ${queries.length ? '<label class="checkbox-label"><input id="save-m-queries" type="checkbox" checked> Include Power Query definitions in Excel exports</label>' : ''}
     <p class="fineprint">${exportNotice}</p>
     <p id="save-excel-error" class="compatibility-note" role="alert" hidden></p>
-  `);
+  `, book.getId());
   const encryptDownload = document.querySelector<HTMLInputElement>('#encrypt-download');
   const passwordInput = $<HTMLInputElement>('#export-password');
   const passwordConfirm = $<HTMLInputElement>('#export-password-confirm');
@@ -453,13 +464,15 @@ action('#download', () => {
   encryptDownload?.addEventListener('change', () => { $('#export-password-options').hidden = !encryptDownload.checked; });
   if (!protectedSession) {
     action('#save-native', async () => {
-      await liveTables?.settle();
-      download(JSON.stringify(snapshot()), filename('clearcell'), 'application/json');
+      await tables?.settle();
+      if (signal.aborted) return;
+      download(JSON.stringify(snapshot(book)), filename(book.getName(), 'clearcell'), 'application/json');
       dialog.close();
       toast('Workbook download started.');
     });
     action('#save-csv', () => {
-      download(exportCsv(snapshot().workbook, workbook().getActiveSheet().getSheetId()), filename('csv'), 'text/csv;charset=utf-8');
+      if (signal.aborted) return;
+      download(exportCsv(snapshot(book).workbook, book.getActiveSheet().getSheetId()), filename(book.getName(), 'csv'), 'text/csv;charset=utf-8');
       dialog.close();
     });
   }
@@ -478,15 +491,16 @@ action('#download', () => {
           if (!password) throw new Error('Enter a password for the Excel download.');
           if (password !== passwordConfirm.value) throw new Error('The Excel file passwords do not match.');
         }
-        const name = filename(format);
+        const name = filename(book.getName(), format);
         const pivots = $<HTMLInputElement>('#save-pivots')?.checked
-          ? current.pivots?.filter(pivot => workbook().getSheetBySheetId(pivot.sheetId)) : undefined;
+          ? current.pivots?.filter(pivot => book.getSheetBySheetId(pivot.sheetId)) : undefined;
         const savedQueries = $<HTMLInputElement>('#save-m-queries')?.checked ? queries : [];
-        await liveTables?.settle();
-        const book = exportSnapshot(workbook(), univer.__getInjector().get(FormulaDataModel));
+        await tables?.settle();
+        signal.throwIfAborted();
+        const data = exportSnapshot(book, univer.__getInjector().get(FormulaDataModel));
         const revision = version;
-        const charts = current.charts.filter(chart => [...chartSheets(chart)].every(id => Object.hasOwn(book.sheets, id)));
-        let bytes = await exportXlsx(book, format === 'xlsm' ? vba : undefined, pivots, charts, savedQueries);
+        const charts = current.charts.filter(chart => [...chartSheets(chart)].every(id => Object.hasOwn(data.sheets, id)));
+        let bytes = await exportXlsx(data, format === 'xlsm' ? vba : undefined, pivots, charts, savedQueries);
         if (password !== undefined) {
           bytes = await runExcelEncryption({ kind: 'encrypt', bytes, password }, signal);
         }
