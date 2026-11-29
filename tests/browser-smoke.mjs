@@ -207,7 +207,8 @@ async function testQueryReshape(page) {
     Wide = #table({"Location", "January", "February"}, {{"North", 17, null}, {"North", 49, 29}}),
     Long = Table.UnpivotOtherColumns(Wide, {"Location"}, "Month", "Units"),
     Pivoted = Table.Pivot(Long, List.Distinct(Long[Month]), "Month", "Units", List.Sum),
-    Plan = #table({"Location", "Budget"}, {{"North", 70}, {"South", 43}})
+    PlanSource = #table({"Location", "Budget"}, {{"North depot", 70}, {"South depot", 43}}),
+    Plan = Table.ReplaceValue(PlanSource, " depot", "", Replacer.ReplaceText, {"Location"})
   in Table.Join(Pivoted, "Location", Plan, "Location", JoinKind.FullOuter)`);
   await page.locator('#query-save').click();
   await page.getByRole('button', { name: 'Load to worksheet' }).click();

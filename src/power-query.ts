@@ -223,6 +223,54 @@ function asQueryDate(value: Value, target: MDateKind, culture = 'en-US') {
   throw new Error(`Value cannot be converted to ${target}.`);
 }
 
+function valueKind(value: Value): string {
+  if (value === null) return 'null';
+  if (typeof value === 'number' || typeof value === 'function') return typeof value;
+  if (typeof value === 'boolean') return 'logical';
+  if (typeof value === 'string') return 'text';
+  if (Array.isArray(value)) return 'list';
+  if (value instanceof Map) return 'record';
+  return value.kind === 'tableType' ? 'type' : value.kind;
+}
+
+function primitiveAssertion(node: Ast.TNode): Ast.TNullablePrimitiveType {
+  if (node.kind !== Ast.NodeKind.PrimitiveType && node.kind !== Ast.NodeKind.NullablePrimitiveType) {
+    throw new Error('Expected a primitive type assertion.');
+  }
+  return node;
+}
+
+function typeMatches(value: Value, declared: Ast.TNullablePrimitiveType): boolean {
+  if (declared.kind === Ast.NodeKind.NullablePrimitiveType && value === null) return true;
+  const name = (declared.kind === Ast.NodeKind.NullablePrimitiveType ? declared.paired : declared).primitiveTypeKind;
+  return name === 'any' || (name === 'anynonnull' ? value !== null : valueKind(value) === name);
+}
+
+function assertMType(value: Value, declared: Ast.TNullablePrimitiveType | undefined, label: string): Value {
+  if (declared && !typeMatches(value, declared)) {
+    const name = declared.kind === Ast.NodeKind.NullablePrimitiveType ? 'nullable ' + declared.paired.primitiveTypeKind : declared.primitiveTypeKind;
+    throw new Error(`${label} must have type ${name}.`);
+  }
+  return value;
+}
+
+function replaceText(value: Value, previous: Value, replacement: Value): Value {
+  const oldText = text(previous);
+  const newText = text(replacement);
+  if (value === null) return null;
+  const original = text(value);
+  if (!oldText.length) throw new Error('Enter text to replace.');
+  const growth = newText.length - oldText.length;
+  if (growth > 0) {
+    let length = original.length;
+    for (let at = original.indexOf(oldText); at >= 0; at = original.indexOf(oldText, at + oldText.length)) {
+      length += growth;
+      if (length > maxQueryFileBytes) throw new Error('The replacement exceeds the query text size limit.');
+    }
+  }
+  return original.replaceAll(oldText, () => newText);
+}
+
 function toNumber(value: Value): Scalar {
   if (isTemporal(value)) return queryTemporalNumber(value);
   if (value === null || typeof value === 'number') return value;
@@ -470,14 +518,32 @@ function evaluator() {
           const fn = handler.paired;
           const parameters = argsOf(fn.parameters.content);
           if (parameters.length > 1) throw new Error('M catch accepts at most one error parameter.');
-          const scope = new Map(environment);
-          if (parameters.length) scope.set(identifier(parameters[0].name.literal), () => details);
-          return evaluate(fn.expression, scope);
+          return callable(evaluate(fn, environment))(parameters.length ? [details] : []);
         }
         return node.handler ? value : valueRecord([['HasError', false], ['Value', value]]);
       }
       case Ast.NodeKind.IfExpression:
         return evaluate(logical(evaluate(node.condition, environment)) ? node.trueExpression : node.falseExpression, environment);
+      case Ast.NodeKind.FunctionExpression: {
+        const parameters = argsOf(node.parameters.content).map(parameter => ({
+          name: identifier(parameter.name.literal),
+          optional: Boolean(parameter.optionalConstant),
+          type: parameter.parameterType?.paired,
+        }));
+        if (new Set(parameters.map(parameter => parameter.name)).size !== parameters.length) {
+          throw new Error('Function parameter names must be unique.');
+        }
+        const required = parameters.filter(parameter => !parameter.optional).length;
+        return (args: Value[]) => {
+          if (args.length < required || args.length > parameters.length) throw new Error('The function received an incompatible number of arguments.');
+          const scope = new Map(environment);
+          for (const [index, parameter] of parameters.entries()) {
+            const argument = index < args.length ? assertMType(args[index], parameter.type, `Argument "${parameter.name}"`) : null;
+            scope.set(parameter.name, () => argument);
+          }
+          return assertMType(evaluate(node.expression, scope), node.functionReturnType?.paired, 'The function result');
+        };
+      }
       case Ast.NodeKind.EachExpression:
         return args => {
           if (args.length !== 1) throw new Error('An each expression requires one argument.');
@@ -529,6 +595,8 @@ function evaluator() {
         }
         return value;
       }
+      case Ast.NodeKind.AsExpression: return assertMType(evaluate(node.left, environment), primitiveAssertion(node.right), 'The value');
+      case Ast.NodeKind.IsExpression: return typeMatches(evaluate(node.left, environment), primitiveAssertion(node.right));
       case Ast.NodeKind.NullCoalescingExpression: return evaluate(node.left, environment) ?? evaluate(node.right, environment);
       case Ast.NodeKind.ArithmeticExpression:
       case Ast.NodeKind.RelationalExpression:
@@ -924,6 +992,37 @@ function evaluateParsedQuery(
       return apply ? apply(value) : value;
     })));
   });
+  for (const [name, upwards] of [['Table.FillDown', false], ['Table.FillUp', true]] as const) {
+    bind(name, 2, ([input, selected]) => {
+      const source = table(input);
+      const indexes = [...new Set(list(selected).map(name => indexOf(source, text(name))))];
+      if (!indexes.length) return source;
+      tick(source.rows.length * source.columns.length);
+      const rows = source.rows.map(row => [...row]);
+      const previous = new Array<Value>(indexes.length).fill(null);
+      for (let offset = 0; offset < rows.length; offset++) {
+        const row = rows[upwards ? rows.length - offset - 1 : offset];
+        for (const [slot, column] of indexes.entries()) {
+          if (row[column] === null) row[column] = previous[slot];
+          else previous[slot] = row[column];
+        }
+      }
+      return makeTable(source.columns, rows);
+    });
+  }
+  bind('Table.ReplaceValue', 5, ([input, oldValue, newValue, replacer, selected]) => {
+    const source = table(input);
+    const apply = callable(replacer);
+    const columns = new Set(list(selected).map(name => indexOf(source, text(name))));
+    if (!columns.size) return source;
+    tick(source.rows.length * source.columns.length);
+    return makeTable(source.columns, source.rows.map(row => {
+      const context = typeof oldValue === 'function' || typeof newValue === 'function' ? [rowRecord(source, row)] : [];
+      const previous = typeof oldValue === 'function' ? oldValue(context) : oldValue;
+      const next = typeof newValue === 'function' ? newValue(context) : newValue;
+      return row.map((value, column) => columns.has(column) ? apply([value, previous, next]) : value);
+    }));
+  });
   bind('Table.AddColumn', 3, ([input, name, compute]) => {
     const source = table(input);
     const evaluateColumn = callable(compute);
@@ -1308,6 +1407,12 @@ function evaluateParsedQuery(
     const test = callable(predicate);
     return list(input).filter(value => { tick(); const match = test([value]); return match !== null && logical(match); });
   });
+  bind('List.ReplaceValue', 4, ([input, oldValue, newValue, replacer]) => {
+    const apply = callable(replacer);
+    const elements = list(input);
+    tick(elements.length);
+    return elements.map(value => apply([value, oldValue, newValue]));
+  });
   bind('List.Distinct', [1, 2], ([input, criteria]) => {
     const seen = new Set<string>();
     const select = criteria == null ? undefined : callable(criteria);
@@ -1341,6 +1446,19 @@ function evaluateParsedQuery(
     return name === 'List.Sum' ? total : total / values.length;
   });
 
+  bind('Replacer.ReplaceValue', 3, ([value, oldValue, newValue]) => valuesEqual(value, oldValue) ? newValue : value);
+  for (const name of ['Replacer.ReplaceText', 'Text.Replace']) {
+    bind(name, 3, ([value, oldValue, newValue]) => replaceText(value, oldValue, newValue));
+  }
+  bind('Text.Length', 1, ([value]) => value === null ? null : text(value).length);
+  bind('Text.Repeat', 2, ([value, count]) => {
+    const repetitions = number(count);
+    if (!Number.isSafeInteger(repetitions) || repetitions < 0) throw new Error('Choose a nonnegative number of repetitions.');
+    if (value === null) return null;
+    const original = text(value);
+    if (original.length * repetitions > maxQueryFileBytes) throw new Error('The repeated text exceeds the query text size limit.');
+    return original.repeat(repetitions);
+  });
   bind('Text.Trim', 1, ([value]) => value === null ? null : text(value).trim());
   bind('Text.Upper', 1, ([value]) => value === null ? null : text(value).toUpperCase());
   bind('Text.Lower', 1, ([value]) => value === null ? null : text(value).toLowerCase());

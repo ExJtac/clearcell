@@ -6,6 +6,54 @@ import { evaluatePowerQuery as evaluateOutput } from '../src/power-query';
 
 const evaluatePowerQuery = async (...args: Parameters<typeof evaluateOutput>) => (await evaluateOutput(...args)).rows;
 
+it('fills worksheet data in either direction, preserving zero, false, and empty text', async () => {
+  const source = `let
+    Raw = #table({"Group","Code","Active"}, {{null,null,true}, {"North",0,false},
+      {null,null,null}, {"",false,null}, {null,null,true}}),
+    Down = Table.FillDown(Raw, {"Group","Active"}),
+    Up = Table.FillUp(Down, {"Code"})
+  in Up`;
+  await expect(evaluatePowerQuery(source, [], false)).resolves.toEqual([
+    ['Group', 'Code', 'Active'], [null, 0, true], ['North', 0, false], ['North', false, false],
+    ['', false, false], ['', null, true],
+  ]);
+  await expect(evaluatePowerQuery('Table.FillDown(#table({"Existing"}, {{null}}), {"Absent"})', [], false)).rejects.toThrow('Column "Absent"');
+});
+
+it('replaces whole cells, literal text, and row-dependent values with custom functions', async () => {
+  const source = `let
+    Raw = #table({"Name","Country","Status"}, {{"Anika","US","no code"},{"Ben","CA","no codes"},{null,"CA",null}}),
+    Clean = Table.ReplaceValue(Raw,"no code","none",Replacer.ReplaceValue,{"Status"}),
+    Decorated = Table.ReplaceValue(Clean,"code","$&",Replacer.ReplaceText,{"Status"}),
+    Result = Table.ReplaceValue(Decorated, each [Country] = "US", "?",
+      (value as nullable text, mask as logical, replacement as text) as nullable text =>
+        if mask and value is text then Text.Repeat(replacement, Text.Length(value)) else value,
+      {"Name","Country"})
+  in Result`;
+  await expect(evaluatePowerQuery(source, [], false)).resolves.toEqual([
+    ['Name','Country','Status'], ['?????','??','none'], ['Ben','CA','no $&s'], [null,'CA',null],
+  ]);
+  const byRow = `Table.ReplaceValue(#table({"Amount","Alternate"}, {{null,4},{3,6}}),
+    each if [Amount] = null then null else false, each [Alternate], Replacer.ReplaceValue, {"Amount"})`;
+  await expect(evaluatePowerQuery(byRow, [], false)).resolves.toEqual([['Amount','Alternate'], [4,4], [3,6]]);
+  await expect(evaluatePowerQuery('Table.FromList(List.ReplaceValue({1,2,null,2}, 2, 7, Replacer.ReplaceValue), Splitter.SplitByNothing())', [], false))
+    .resolves.toEqual([['Column1'], [1], [7], [null], [7]]);
+});
+
+it('checks function argument and result types and captures lexical variables', async () => {
+  const source = `let
+    Wrap = (prefix as text) => (value as text, optional suffix as nullable text) as text => prefix & value & (suffix ?? "!"),
+    Format = Wrap("New "),
+    Bad = (input as number) as text => input
+  in #table({"Output","Optional","Bad parameter","Bad return","Cast"}, {{
+    Format("sheet"), Format("row","."), try Format(7) otherwise "caught",
+    try Bad(7) otherwise "caught", null as nullable text
+  }})`;
+  await expect(evaluatePowerQuery(source, [], false)).resolves.toEqual([
+    ['Output','Optional','Bad parameter','Bad return','Cast'], ['New sheet!', 'New row.', 'caught', 'caught', null],
+  ]);
+});
+
 const joinFixture = `let
   Locations = #table({"Id", "Location"}, {{1,"North"}, {2,"East"}, {3,"West"}, {null,"Open"}}),
   Costs = #table({"Id", "Cost"}, {{2,20}, {2,25}, {3,30}, {4,40}, {null,50}})
