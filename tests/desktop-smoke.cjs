@@ -5,10 +5,11 @@ const path = require('node:path');
 
 const profile = mkdtempSync(path.join(tmpdir(), 'clearcell-desktop-'));
 app.setPath('userData', profile);
+let stage = 'startup and autosave';
 const timeout = setTimeout(() => {
-  console.error('The desktop renderer did not complete startup.');
+  console.error(`The desktop smoke test timed out during ${stage}.`);
   app.exit(1);
-}, 60_000);
+}, 120_000);
 
 app.once('browser-window-created', (_event, window) => {
   window.webContents.once('did-finish-load', async () => {
@@ -46,6 +47,7 @@ app.once('browser-window-created', (_event, window) => {
       if (!result.title.includes('Clearcell') || !result.canvas || result.total.f !== '=SUM(B8:D8)') {
         throw new Error(`Unexpected renderer state: ${JSON.stringify(result)}`);
       }
+      stage = 'Goal Seek';
       const goal = await window.webContents.executeJavaScript(`(async () => {
         const waitFor = async (find, failure) => {
           for (let attempt = 0; attempt < 200; attempt++) {
@@ -77,6 +79,7 @@ app.once('browser-window-created', (_event, window) => {
         return preview;
       })()`, true);
       if (goal !== 'Input 29000 gives 144800.') throw new Error(`Unexpected Goal Seek result: ${goal}`);
+      stage = 'live data table recalculation';
       const live = await window.webContents.executeJavaScript(`(async () => {
         const database = await new Promise((resolve, reject) => {
           const request = indexedDB.open('clearcell');
@@ -127,6 +130,7 @@ app.once('browser-window-created', (_event, window) => {
         }
       })()`, true);
       if (!live) throw new Error('The data table did not refresh.');
+      stage = 'Scenario Manager';
       const scenario = await window.webContents.executeJavaScript(`(async () => {
         const wait = async (find, failure) => {
           for (let attempt = 0; attempt < 200; attempt++) {
@@ -161,6 +165,7 @@ app.once('browser-window-created', (_event, window) => {
         return [...table.rows].at(-1).cells ? Array.from([...table.rows].at(-1).cells, cell => cell.textContent).join(',') : '';
       })()`, true);
       if (scenario !== 'C1,61,81') throw new Error(`Unexpected Scenario Manager results: ${scenario}`);
+      stage = 'Solver';
       const solver = await window.webContents.executeJavaScript(`(async () => {
         document.querySelector('dialog').close();
         const wait = async (find, failure) => {
@@ -189,12 +194,19 @@ app.once('browser-window-created', (_event, window) => {
         return report;
       })()`, true);
       if (solver !== 'Optimal solution · Objective 24') throw new Error(`Unexpected Solver result: ${solver}`);
+      stage = 'validation, formatting, charts, and tables';
       await testValidation(window);
+      stage = 'worksheet print preview and PDF rendering';
       await testPrint(window);
+      stage = 'workbook protection';
       await testProtection(window);
+      stage = 'legacy Excel import';
       await testBinaryExcel(window);
+      stage = 'cell notes';
       await testNote(window);
-      console.log(`Desktop startup, IndexedDB, Goal Seek, live data tables, scenario summaries, Solver, validation, charts, embedded images, conditional formatting, structured tables, worksheet PDF rendering, workbook protection, legacy Excel import, and cell notes passed on ${process.platform}.`);
+      stage = 'Power Query';
+      await testPowerQuery(window);
+      console.log(`Desktop startup, IndexedDB, Goal Seek, live data tables, scenario summaries, Solver, validation, charts, embedded images, conditional formatting, structured tables, worksheet PDF rendering, workbook protection, legacy Excel import, cell notes, and Power Query passed on ${process.platform}.`);
       clearTimeout(timeout);
       app.exit(0);
     } catch (error) {
@@ -522,4 +534,30 @@ async function testNote(window) {
   if (result.text !== 'A note from the desktop smoke test' || result.author !== 'Reviewer') {
     throw new Error('The worksheet note or its author did not persist.');
   }
+}
+
+async function testPowerQuery(window) {
+  const result = await window.webContents.executeJavaScript(`(async () => {
+    const wait = async test => {
+      for (let attempt = 0; attempt < 160; attempt++) {
+        const value = test();
+        if (value) return value;
+        await new Promise(resolve => setTimeout(resolve, 50));
+      }
+      throw new Error(document.querySelector('#toast').textContent || 'The worksheet query did not run.');
+    };
+    document.querySelector('dialog[open] .dialog-close')?.click();
+    document.querySelector('#transform').click();
+    const create = await wait(() => document.querySelector('#m-query-new'));
+    create.click();
+    const source = await wait(() => document.querySelector('#m-query-source'));
+    source.value = '#table({"Item","Amount"},{{"Pear",45}})';
+    document.querySelector('#query-save').click();
+    const run = await wait(() => document.querySelector('#query-run'));
+    run.click();
+    await wait(() => document.querySelector('#toast').textContent === 'Query results copied to a new worksheet.');
+    return [...document.querySelectorAll('[aria-label="Sheet tabs"] [role="tab"]')]
+      .some(tab => tab.getAttribute('aria-selected') === 'true' && tab.textContent.startsWith('Query'));
+  })()`, true);
+  if (!result) throw new Error('Power Query did not open the generated worksheet.');
 }

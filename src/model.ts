@@ -168,6 +168,10 @@ export function parseDocument(text: string): Result<Document> {
         || queryIds.has(String(query.id))) throw new Error('Query data is invalid.');
       if (query.language === 'm') {
         if (typeof query.source !== 'string' || !query.source.trim()) throw new Error('Power Query source is invalid.');
+        if (query.excelMember !== undefined && (!record(query.excelMember) || typeof query.excelMember.group !== 'string'
+          || !query.excelMember.group || typeof query.excelMember.name !== 'string' || !query.excelMember.name)) {
+          throw new Error('Excel Power Query section metadata is invalid.');
+        }
       } else if (query.language !== undefined || !Array.isArray(query.steps) || !query.steps.length || !query.steps.every(isTransform)) {
         throw new Error('Query steps are invalid.');
       }

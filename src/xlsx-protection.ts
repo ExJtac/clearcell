@@ -1,5 +1,6 @@
 import type { ICellData, IWorkbookData, IWorksheetData } from '@univerjs/core';
 import JSZip from 'jszip';
+import type { ExcelHashAlgorithm, ExcelHashInput } from './protection-hash';
 import { addRootChildren, isPartTag, readPart, scanXml, workbookPart, worksheetParts, xmlText } from './xlsx-package';
 
 export const structureProtectionKey = 'clearcellWorkbookProtection';
@@ -107,24 +108,25 @@ function legacyHash(password: string) {
   return (((hash << 1) & 0x7fff) ^ (hash >> 14) ^ password.length ^ 0xce4b).toString(16).toUpperCase().padStart(4, '0');
 }
 
-const algorithms = new Map([['SHA1','SHA-1'], ['SHA256','SHA-256'], ['SHA384','SHA-384'], ['SHA512','SHA-512']]);
+const algorithms = new Map<string, ExcelHashAlgorithm>([['SHA1','SHA-1'], ['SHA256','SHA-256'], ['SHA384','SHA-384'], ['SHA512','SHA-512']]);
 const toBase64 = (values: Uint8Array) => btoa(String.fromCharCode(...values));
 
-async function saltedHash(password: string, algorithm: string, salt: string, iterations: number) {
-  const saltBytes = Uint8Array.from(atob(salt), c => c.charCodeAt(0));
-  const initial = new Uint8Array(saltBytes.length + password.length * 2);
-  initial.set(saltBytes);
-  const p = new DataView(initial.buffer, saltBytes.length);
-  for (let index = 0; index < password.length; index++) p.setUint16(index * 2, password.charCodeAt(index), true);
-  let digest = new Uint8Array(await crypto.subtle.digest(algorithm, initial));
-  const block = new Uint8Array(digest.length + 4);
-  const counter = new DataView(block.buffer, digest.length);
-  for (let index = 0; index < iterations; index++) {
-    block.set(digest);
-    counter.setUint32(0, index, true);
-    digest = new Uint8Array(await crypto.subtle.digest(algorithm, block));
+async function saltedHash(password: string, algorithm: ExcelHashAlgorithm, salt: string, iterations: number) {
+  const input: ExcelHashInput = { password, algorithm, salt, iterations };
+  if (typeof Worker !== 'function') return (await import('./protection-hash')).computeExcelPasswordHash(input);
+  const worker = new Worker(new URL('./protection-hash.worker.ts', import.meta.url), { type: 'module' });
+  try {
+    return await new Promise<string>((resolve, reject) => {
+      worker.addEventListener('message', ({ data }: MessageEvent<{ digest?: string; error?: string }>) => {
+        if (typeof data.digest === 'string') resolve(data.digest);
+        else reject(new Error(data.error || 'Could not calculate the Excel password verifier.'));
+      }, { once: true });
+      worker.addEventListener('error', event => reject(new Error(event.message || 'Could not start the Excel password verifier.')), { once: true });
+      worker.postMessage(input);
+    });
+  } finally {
+    worker.terminate();
   }
-  return toBase64(digest);
 }
 
 export async function verifyProtectionPassword(source: Attributes, workbook: boolean, password: string) {

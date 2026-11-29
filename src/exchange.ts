@@ -9,9 +9,10 @@ import { loadChartSheetTabs, readExcelCharts } from './xlsx-charts/read';
 import { writeExcelCharts } from './xlsx-charts/write';
 import { loadExcelImages, writeExcelImages } from './xlsx-images';
 import { loadExcelLinks, writeExcelLinks } from './xlsx-links';
+import { readExcelQueries } from './xlsx-queries';
 import { cellNote, extractExcelNotes, loadExcelNotes, writeExcelNoteAuthors } from './xlsx-notes';
 import { cellProtection, cellProtectionKey, loadExcelProtection, writeExcelProtection } from './xlsx-protection';
-import { loadExcelFilters, prepareExcelJsTableFilters, supportsExcelFilter, workbookFilters, writeExcelFilters } from './xlsx-filters';
+import { loadExcelFilters, prepareExcelJsTables, supportsExcelFilter, workbookFilters, writeExcelFilters } from './xlsx-filters';
 import { readExcelConditional, writeExcelConditional } from './xlsx-conditional';
 import { readExcelPivots } from './xlsx-pivot/read';
 import { prepareExcelPivots, writeExcelPivots } from './xlsx-pivot/write';
@@ -26,7 +27,7 @@ import { extractDefinedNames, loadDefinedNames, writeWorkbookNamesAndPrintOption
 import { blankWorkbook, cellText, documentFor, uid, type Document, type Result } from './model';
 
 const borders = ['none', 'thin', 'hair', 'dotted', 'dashed', 'dashDot', 'dashDotDot', 'double', 'medium', 'mediumDashed', 'mediumDashDot', 'mediumDashDotDot', 'slantDashDot', 'thick'] as const;
-const importNotice = 'Excel compatibility is partial: cells, formulas, basic styles, merges, dimensions, hidden sheets, frozen panes, defined names, supported what-if data tables, scenarios, data validation rules, supported conditional formats, worksheet filters, structured tables, page setup, workbook and worksheet protection, hyperlinks, cell notes, embedded worksheet images, and supported charts are imported. Macro controls, queries, external links, and other workbook metadata are not imported. The original file is retained separately on this device.';
+const importNotice = 'Excel compatibility is partial: cells, formulas, basic styles, merges, dimensions, hidden sheets, frozen panes, defined names, supported what-if data tables, scenarios, data validation rules, supported conditional formats, worksheet filters, structured tables, page setup, workbook and worksheet protection, hyperlinks, cell notes, embedded worksheet images, and supported charts are imported. Macro controls, unsupported query or connection data, external workbook links, and other metadata have compatibility limits. The original file is retained separately on this device.';
 export const exportNotice = 'XLSX exports include cells, formulas, basic styles, merges, dimensions, frozen panes, and defined names. Supported worksheet PivotTables and live what-if data tables export with their saved results. Scenarios, standard Excel validation rules, supported conditional formats, worksheet value and comparison filters, structured tables, page setup, workbook and worksheet protection, hyperlinks, cell notes, embedded PNG, JPEG, and GIF worksheet images, and supported charts are included. Clearcell data queries, the data model, multi-select and checkbox rules, filter-by-color settings, other image types and groups, and other plugin data require the .clearcell format. Excel will recalculate formulas when opened.';
 
 function color(value: Partial<ExcelJS.Color> | undefined): string | undefined {
@@ -116,9 +117,9 @@ export async function importXlsx(bytes: ArrayBuffer, name: string): Promise<Resu
         patchedSheets = true;
       }
     }
-    const omittedFilters = await prepareExcelJsTableFilters(source.zip);
+    const { omitted: omittedFilters, changed: patchedTables } = await prepareExcelJsTables(source.zip);
     const notes = await extractExcelNotes(source.zip);
-    const readable = patchedSheets || omittedFilters || notes.size ? await source.zip.generateAsync({ type: 'arraybuffer', compression: 'DEFLATE' }) : source.bytes;
+    const readable = patchedSheets || patchedTables || notes.size ? await source.zip.generateAsync({ type: 'arraybuffer', compression: 'DEFLATE' }) : source.bytes;
     await excel.xlsx.load(readable);
     const book = blankWorkbook(name.replace(/\.xls[xm]$/i, ''));
     book.sheetOrder = []; book.sheets = {};
@@ -211,7 +212,11 @@ export async function importXlsx(bytes: ArrayBuffer, name: string): Promise<Resu
     if (omittedImages) warnings.push(`${omittedImages} embedded image(s) use unsupported media or placement.`);
     const { charts, omitted: omittedCharts } = await readExcelCharts(source.zip, book, chartTabs);
     if (omittedCharts) warnings.push(`${omittedCharts} chart(s) with unsupported sources or layouts were omitted.`);
-    return { ok: true, value: { ...documentFor(book), charts, warnings, ...(vba ? { vba } : {}), ...(pivots.length ? { pivots } : {}) } };
+    const { queries, omitted: omittedQueries, hasUnsupportedMashup } = await readExcelQueries(source.zip, book);
+    if (queries.length) warnings.push(`${queries.length} Excel Power Query definition(s) are available in Queries. Supported M expressions run against local workbook data.`);
+    if (omittedQueries || hasUnsupportedMashup) warnings.push('Some Power Query definitions could not be read.');
+    return { ok: true, value: { ...documentFor(book), charts, warnings, ...(vba ? { vba } : {}),
+      ...(pivots.length ? { pivots } : {}), ...(queries.length ? { queries } : {}) } };
   } catch (error) { return { ok: false, error: `Cannot open this XLSX workbook: ${error instanceof Error ? error.message : 'invalid file'}` }; }
 }
 

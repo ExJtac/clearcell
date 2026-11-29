@@ -318,8 +318,21 @@ function evaluator() {
 }
 
 type WorkbookSources = ReadonlyMap<string, () => Scalar[][]>;
+type QuerySection = { active: string; members: ReadonlyMap<string, string> };
 
-export async function evaluatePowerQuery(source: string, rows: Scalar[][], hasHeader: boolean, workbookSources: WorkbookSources = new Map()): Promise<Scalar[][]> {
+export async function readPowerQuerySection(source: string) {
+  const parsed = await TaskUtils.tryLexParse(DefaultSettings, source);
+  if (parsed.resultKind !== ResultKind.Ok || parsed.ast.kind !== Ast.NodeKind.Section) {
+    throw new Error('The Excel Power Query section is invalid.');
+  }
+  return parsed.ast.sectionMembers.elements.map(member => {
+    const expression = member.namePairedExpression;
+    const { positionStart, positionEnd } = expression.value.tokenRange;
+    return { name: identifier(expression.key.literal), source: source.slice(positionStart.codeUnit, positionEnd.codeUnit) };
+  });
+}
+
+export async function evaluatePowerQuery(source: string, rows: Scalar[][], hasHeader: boolean, workbookSources: WorkbookSources = new Map(), section?: QuerySection): Promise<Scalar[][]> {
   if (source.length > 65_536) throw new Error('Power Query source must be at most 65,536 characters.');
   const parsed = await TaskUtils.tryLexParse(DefaultSettings, source);
   if (parsed.resultKind !== ResultKind.Ok) throw new Error(parsed.error.message);
@@ -427,7 +440,26 @@ export async function evaluatePowerQuery(source: string, rows: Scalar[][], hasHe
   bind('Text.From', 1, ([value]) => convert(value, 'text'));
   bind('Number.From', 1, ([value]) => toNumber(value));
 
-  const output = table(evaluate(parsed.ast, env));
+  if (section) {
+    for (const [name, expression] of section.members) {
+      const member = name === section.active ? parsed : await TaskUtils.tryLexParse(DefaultSettings, expression);
+      let evaluating = false;
+      let result: Value | undefined;
+      env.set(name, () => {
+        if (result !== undefined) return result;
+        if (evaluating) throw new Error(`Circular Excel query reference "${name}".`);
+        if (member.resultKind !== ResultKind.Ok) throw new Error(member.error.message);
+        evaluating = true;
+        try {
+          return result = evaluate(member.ast, env);
+        } finally {
+          evaluating = false;
+        }
+      });
+    }
+  }
+  const execute = section ? env.get(section.active) : undefined;
+  const output = table(execute ? execute() : evaluate(parsed.ast, env));
   if (!output.columns.length) throw new Error('The result has no columns.');
   return [output.columns, ...output.rows.map(row => row.map(cell => {
     if (!isScalar(cell)) throw new Error('Expand lists, records, and tables into scalar columns before copying into a sheet.');

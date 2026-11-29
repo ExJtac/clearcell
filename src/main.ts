@@ -105,7 +105,8 @@ function snapshot(): Document {
     pivots: current.pivots?.filter(pivot => Object.hasOwn(data.sheets, pivot.sheetId)).map(pivot =>
       pivot.destination && !Object.hasOwn(data.sheets, pivot.destination.sheetId) ? { ...pivot, destination: undefined } : pivot
     ),
-    queries: current.queries?.filter(query => Object.hasOwn(data.sheets, query.sheetId)),
+    queries: current.queries?.flatMap<QuerySpec>(query => Object.hasOwn(data.sheets, query.sheetId) ? [query]
+      : query.language === 'm' && query.excelMember ? [{ ...query, sheetId: data.sheetOrder[0] }] : []),
     updatedAt: new Date().toISOString(),
   });
 }
@@ -755,7 +756,7 @@ function showQueries(activeId?: string) {
       <label>Saved query<select id="query-saved">${queries.map(query =>
         `<option value="${escape(query.id)}"${query.id === active.id ? ' selected' : ''}>${escape(query.title)}</option>`
       ).join('')}</select></label>
-      <p>${escape(sourceLabel(active.sheetId, active.range))}</p>
+      <p>${active.language === 'm' && active.excelMember ? 'Excel workbook sources' : escape(sourceLabel(active.sheetId, active.range))}</p>
       ${active.language === 'm' ? '<p>Power Query (M)</p>' : `<ol class="query-steps">${active.steps.map(step => `<li>${transforms[step]}</li>`).join('')}</ol>`}
       <button id="query-run" class="primary full">Run and copy to new sheet</button>
       <div class="pivot-actions">
@@ -783,13 +784,17 @@ function showQueries(activeId?: string) {
     const bookId = workbook().getId();
     running.disabled = true;
     try {
-      const source = rangeValues(active.sheetId, active.range);
+      const source = active.language === 'm' && active.excelMember ? [[null]] : rangeValues(active.sheetId, active.range);
       const isM = active.language === 'm';
       let rows: Scalar[][];
       if (isM) {
         const { evaluatePowerQuery } = await import('./power-query');
         if (workbook().getId() !== bookId) throw new Error('The active workbook changed during the query.');
-        rows = await evaluatePowerQuery(active.source, source, active.hasHeader, namedQuerySources());
+        const member = active.excelMember;
+        const section = member ? { active: member.name, members: new Map(queries.flatMap(query =>
+          query.language === 'm' && query.excelMember?.group === member.group
+            ? [[query.excelMember.name, query.source] as const] : [])) } : undefined;
+        rows = await evaluatePowerQuery(active.source, source, active.hasHeader, namedQuerySources(), section);
       } else {
         rows = runQuery(source, active);
       }
@@ -885,12 +890,19 @@ function namedQuerySources(): ReadonlyMap<string, () => Scalar[][]> {
     const id = sheet.getSheetId();
     sources.set(name.getName(), () => rangeValues(id, parsed.range));
   }
+  const workbookTables = univer.__getInjector().get(WorkbookTableService).tables(book.getId());
+  for (const table of workbookTables) {
+    const data = { ...table.range, startRow: table.range.startRow + (table.showHeader ? 1 : 0),
+      endRow: table.range.endRow - (table.showTotals ? 1 : 0) };
+    sources.set(table.name, () => [table.columns.map(column => column.name),
+      ...(data.startRow <= data.endRow ? typedRangeValues(table.sheetId, data) : [])]);
+  }
   return sources;
 }
 
 function editMQuery(query: PowerQuery) {
   modal('Power Query editor', `
-    <p><code>Source</code> reads the selected range. <code>Excel.CurrentWorkbook()</code> reads workbook-scoped named ranges with headers.</p>
+    <p><code>Source</code> reads the selected range. <code>Excel.CurrentWorkbook()</code> reads workbook tables and workbook-scoped named ranges with headers.</p>
     <label>Name<input id="query-title" value="${escape(query.title)}" maxlength="100"></label>
     <label class="checkbox-label"><input type="checkbox" id="query-header"> First row of Source is a header</label>
     <label>M code<textarea id="m-query-source" rows="12" maxlength="65536" spellcheck="false">${escape(query.source)}</textarea></label>

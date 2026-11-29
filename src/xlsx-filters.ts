@@ -2,7 +2,7 @@ import { Styles, Worksheet, type IWorkbookData } from '@univerjs/core';
 import { CustomFilterOperator, FilterModel, SHEET_FILTER_SNAPSHOT_ID, type IAutoFilter, type ICustomFilter, type IFilterColumn } from '@univerjs/preset-sheets-filter';
 import JSZip from 'jszip';
 import { children, elements, sub, type XmlElement } from './xlsx-elements';
-import { decodeXstring, isPartTag, parseRange, readPart, scanXml, sqrefRange, worksheetParts, xstring, type XmlTag } from './xlsx-package';
+import { decodeXstring, isPartTag, parseRange, patchTag, readPart, relationshipPart, relationships, relationType, scanXml, sqrefRange, target, worksheetParts, xstring, type XmlTag } from './xlsx-package';
 
 type WorksheetFilters = Record<string, IAutoFilter>;
 const operators = new Set<string>(Object.values(CustomFilterOperator));
@@ -11,8 +11,31 @@ const enabled = (value: string | undefined) => value === '1' || value === 'true'
 
 // ExcelJS rejects valid table filter criteria it cannot model. The original package remains available
 // to retrieve the filter. Keep the table range and filter button settings in the package it reads.
-export async function prepareExcelJsTableFilters(zip: JSZip) {
+export async function prepareExcelJsTables(zip: JSZip) {
   let omitted = 0;
+  let normalized = false;
+  for (const { path } of await worksheetParts(zip)) {
+    const targets = new Map((await relationships(zip, path)).filter(relation => relationType(relation, 'table') && relation.mode !== 'External')
+      .flatMap(relation => {
+        const part = target(path, relation);
+        // ExcelJS indexes ordinary table parts by their worksheet-relative package paths.
+        const name = /^xl\/tables\/([^/]+\.xml)$/.exec(part)?.[1];
+        const relative = name && `../tables/${name}`;
+        return relative && relation.target !== relative ? [[relation.id, relative] as const] : [];
+      }));
+    if (!targets.size) continue;
+    const rels = relationshipPart(path);
+    const xml = await readPart(zip, rels);
+    const tags: [XmlTag, string][] = [];
+    scanXml(xml, entry => {
+      const replacement = entry.depth === 1 && targets.get(entry.tag.attributes.Id?.value);
+      if (replacement) tags.push([entry, replacement]);
+    });
+    let readable = xml;
+    for (const [entry, relative] of tags.reverse()) readable = patchTag(readable, entry, 'Target', relative);
+    zip.file(rels, readable);
+    normalized = true;
+  }
   const criteria = new Set(['iconFilter', 'colorFilter', 'dynamicFilter', 'top10', 'sortState']);
   for (const path of Object.keys(zip.files).filter(name => /^xl\/tables\/table\d+\.xml$/.test(name))) {
     let xml = await readPart(zip, path);
@@ -35,7 +58,7 @@ export async function prepareExcelJsTableFilters(zip: JSZip) {
     if (removals.length) zip.file(path, xml);
     omitted += removals.length;
   }
-  return omitted;
+  return { omitted, changed: normalized || omitted > 0 };
 }
 
 function criterion(entry: XmlElement, colId: number): IFilterColumn | undefined {
