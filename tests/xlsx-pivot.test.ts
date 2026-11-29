@@ -138,6 +138,60 @@ it('ranks and filters population variance with large values and a small spread',
     .toEqual(['Grand total', null, 4]);
 });
 
+it('round-trips multiple custom subtotals on outer row and column fields without changing measure totals', async () => {
+  const book = blankWorkbook('Custom subtotal source');
+  const [sheetId] = book.sheetOrder;
+  const source = [
+    ['Region', 'City', 'Mode', 'Product', 'Amount'],
+    ['East', 'Metro', 'Road', 'A', 10], ['East', 'Metro', 'Sea', 'B', 30],
+    ['East', 'River', 'Road', 'A', 2], ['East', 'River', 'Road', 'B', 8], ['West', 'Ridge', 'Road', 'A', 13],
+  ];
+  for (const [r, values] of source.entries()) for (const [c, v] of values.entries()) {
+    (book.sheets[sheetId].cellData![r] ??= {})[c] = { v };
+  }
+  const rows: PivotSpec = {
+    id: 'row-custom', title: 'Custom rows', sheetId, rowField: 0, additionalRowFields: [1], columnField: 2, additionalColumnFields: [3],
+    valueField: 4, aggregate: 'max', totals: true,
+    rowSubtotals: [{ field: 0, position: 'after', functions: ['count', 'average'] }],
+    columnSubtotals: [{ field: 2, position: 'after' }],
+    range: { startRow: 0, endRow: source.length - 1, startColumn: 0, endColumn: 4 },
+  };
+  const columns: PivotSpec = {
+    ...rows, id: 'column-custom', title: 'Custom columns', rowSubtotals: undefined,
+    columnSubtotals: [{ field: 2, position: 'after', functions: ['sum', 'countNums'] }],
+  };
+  const rowSummary = summarizePivot(source, rows);
+  expect(rowSummary.output.find(row => row[0] === 'East Count')?.at(-1)).toBe(4);
+  expect(rowSummary.output.find(row => row[0] === 'East Average')?.at(-1)).toBe(12.5);
+  expect(rowSummary.output.find(row => row[0] === 'East Average')?.[rowSummary.output[0].indexOf('Road Total')]).toBeCloseTo(20 / 3);
+  expect(rowSummary.output.at(-1)?.at(-1)).toBe(30);
+  const columnSummary = summarizePivot(source, columns);
+  expect(columnSummary.output.at(-1)?.[columnSummary.output[0].indexOf('Road Sum')]).toBe(33);
+  expect(columnSummary.output.at(-1)?.[columnSummary.output[0].indexOf('Road Count Numbers')]).toBe(4);
+  expect(columnSummary.output.at(-1)?.at(-1)).toBe(30);
+
+  const bytes = await exportXlsx(book, undefined, [rows, columns]);
+  const zip = await JSZip.loadAsync(bytes);
+  const rowXml = await zip.file('xl/pivotTables/pivotTable1.xml')!.async('string');
+  const columnXml = await zip.file('xl/pivotTables/pivotTable2.xml')!.async('string');
+  expect(rowXml).toContain('countASubtotal="1" avgSubtotal="1"');
+  expect(rowXml).toContain('<item t="countA"/><item t="avg"/>');
+  expect(rowXml).toContain('<i t="countA">');
+  expect(columnXml).toContain('sumSubtotal="1" countSubtotal="1"');
+  expect(columnXml).toContain('<i t="count">');
+  const excel = new ExcelJS.Workbook();
+  await excel.xlsx.load(bytes);
+  expect(excel.getWorksheet(columns.title)?.getCell('E2').value).toBe('Road Sum');
+  const restored = await importXlsx(bytes, 'custom-subtotals.xlsx');
+  if (!restored.ok) throw new Error(restored.error);
+  expect(restored.value.pivots).toMatchObject([
+    { rowSubtotals: rows.rowSubtotals, columnSubtotals: rows.columnSubtotals },
+    { columnSubtotals: columns.columnSubtotals },
+  ]);
+  expect(buildPivot(source, restored.value.pivots![0])).toEqual(rowSummary.output);
+  expect(buildPivot(source, restored.value.pivots![1])).toEqual(columnSummary.output);
+});
+
 it('applies case-insensitive label conditions, ranges, and Excel wildcard escapes', () => {
   const tests: [PivotLabelOperator, string, string, boolean, string?][] = [
     ['captionEqual', 'R*i?', 'rIVeR', false],

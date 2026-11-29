@@ -6,15 +6,16 @@ import type { Scalar } from '../analytics';
 import type { PivotLabelFilter } from '../pivot-labels';
 import { isPivotValueDisplay, type PivotMeasureSort, type PivotValueFilter } from '../pivot-values';
 import { uid } from '../model';
-import { aggregates, isPivotLayout, maxPivotMeasures, pivotCategory, type Aggregate, type PivotMeasure, type PivotReportFilter, type PivotSpec, type PivotSubtotal } from '../pivot';
+import { aggregates, isPivotLayout, maxPivotMeasures, pivotCategory, pivotSubtotalFunctions, type Aggregate, type PivotMeasure, type PivotReportFilter, type PivotSpec, type PivotSubtotal } from '../pivot';
 import { readPart, scanXml, workbookPart, type XmlTag } from '../xlsx-package';
 import { cellCount, isPartTag, parseRange, relationshipId, relationships, relationType, target, workbookStructure } from '../xlsx-package';
 import { maxPivotCells } from './package';
 import { readPivotFilters } from './advanced-filters';
+import { excelPivotSubtotals } from './subtotals';
 
 type Source = { sheetId: string; range: IRange; fields: Scalar[][] };
 type PivotItem = { cacheIndex: number; hidden: boolean; customCaption: boolean };
-type PivotField = { items: PivotItem[]; multiple: boolean; outline?: boolean; subtotalTop: boolean; defaultSubtotal?: boolean };
+type PivotField = { items: PivotItem[]; multiple: boolean; outline?: boolean; subtotalTop: boolean; defaultSubtotal?: boolean; subtotals: Aggregate[] };
 type PageField = { field: number; selected?: number };
 type AxisItems = { count: number; grand: boolean; subtotalDepths: Set<number> };
 type LayoutPart = {
@@ -30,7 +31,6 @@ type LayoutPart = {
 };
 const enabled = (value: string | undefined) => value === '1' || value === 'true';
 const disabled = (value: string | undefined) => value === '0' || value === 'false';
-const customSubtotal = /^(sum|countA?|avg|max|min|product|stdDevP?|varP?)Subtotal$/;
 const axisItems = (): AxisItems => ({ count: 0, grand: false, subtotalDepths: new Set() });
 function supported(expression: unknown): asserts expression {
   if (!expression) throw new Error('Unsupported Excel PivotTable layout or source.');
@@ -83,9 +83,8 @@ function pivotLayout(xml: string): LayoutPart {
         outline: outline === undefined ? undefined : enabled(outline),
         subtotalTop: !disabled(attr('subtotalTop')),
         defaultSubtotal: defaultSubtotal === undefined ? undefined : enabled(defaultSubtotal),
+        subtotals: pivotSubtotalFunctions.filter(aggregate => enabled(attr(excelPivotSubtotals[aggregate].flag))),
       });
-      if ((attr('axis') === 'axisRow' || attr('axis') === 'axisCol')
-        && Object.keys(tag.attributes).some(name => customSubtotal.test(name) && enabled(attr(name)))) result.supported = false;
     }
     if (lastSection === 'pivotFields' && sortDirection) {
       if (depth === 3 && tag.local === 'autoSortScope') sortScope = { refs: 0, measures: [], supported: true };
@@ -152,11 +151,16 @@ function axisSubtotals(layout: LayoutPart, fields: number[], items: AxisItems): 
   const subtotals: PivotSubtotal[] = [];
   fields.forEach((field, depth) => {
     const settings = layout.fields[field];
-    if (field === -2 || field === inner || !settings || settings.defaultSubtotal === false) return;
+    if (field === -2 || !settings) return;
+    const position = (settings.outline ?? layout.outline) && settings.subtotalTop ? 'before' : 'after';
+    if (settings.subtotals.length) {
+      subtotals.push({ field, position: 'after', functions: settings.subtotals });
+      return;
+    }
+    if (field === inner || settings.defaultSubtotal === false) return;
     const sibling = fields[depth + 1] === -2;
     if (settings.defaultSubtotal === true || !items.count || items.subtotalDepths.has(depth + 1)
       || sibling && items.subtotalDepths.has(depth + 2)) {
-      const position = (settings.outline ?? layout.outline) && settings.subtotalTop ? 'before' : 'after';
       subtotals.push({ field, position });
     }
   });

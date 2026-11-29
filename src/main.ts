@@ -43,7 +43,7 @@ import { isTransform, parseAutomation, runQuery, transforms, type PowerQuery, ty
 import { queryNumberFormatKey, queryOutputMetadata, refreshQueryOutput, type QueryOutput } from './queries/load';
 import { bindPivotDateFilters, bindPivotFilters, bindPivotLabelFilters, bindPivotValueFilters } from './pivot-filters-ui';
 import { isPivotDateSerial } from './pivot-dates';
-import { aggregates, buildPivot, maxPivotMeasures, pivotMeasureNames, summarizePivot, type Aggregate, type PivotMeasure, type PivotSpec, type PivotSubtotal } from './pivot';
+import { aggregates, buildPivot, maxPivotMeasures, pivotMeasureNames, pivotSubtotalFunctions, summarizePivot, type Aggregate, type PivotMeasure, type PivotSpec, type PivotSubtotal } from './pivot';
 import { isPivotValueDisplay, pivotValueDisplays } from './pivot-values';
 import { maxQueryFileBytes } from './queries/files';
 import { isProcedureName, parseVba } from './vba/parser';
@@ -948,20 +948,42 @@ function editPivot(pivot: PivotSpec) {
     const extra = $(`#pivot-extra-${axis === 'row' ? 'rows' : 'columns'}`);
     const add = $<HTMLButtonElement>(`#pivot-add-${axis}`);
     const subtotalControls = $(`#pivot-${axis}-subtotals`);
-    const positions = new Map(subtotals.map(({ field, position }) => [field, position]));
-    const eligibleFields = () => [...new Set(chosenAxis(primary, fields).slice(0, -1))];
+    const settings = new Map(subtotals.map(subtotal => [subtotal.field, subtotal]));
+    const subtotalFields = () => [...new Set(chosenAxis(primary, fields).slice(0, -1))];
     const renderSubtotals = () => {
-      subtotalControls.innerHTML = eligibleFields().map(index => `<label>${escape(labels[index])} subtotal
-        <select data-subtotal-field="${index}"><option value="">None</option>
-          <option value="before">Before details</option><option value="after">After details</option>
-        </select></label>`).join('');
-      subtotalControls.querySelectorAll<HTMLSelectElement>('select').forEach(select => {
-        const index = Number(select.dataset.subtotalField);
-        select.value = positions.get(index) ?? '';
+      subtotalControls.innerHTML = subtotalFields().map(index => `<div data-subtotal-controls="${index}">
+        <label>${escape(labels[index])} subtotal
+          <select data-subtotal-field="${index}"><option value="">None</option>
+            <option value="before">Before details</option><option value="after">After details</option>
+          </select>
+        </label>
+        <details${settings.get(index)?.functions ? ' open' : ''}><summary>Custom subtotals for ${escape(labels[index])}</summary>
+          ${pivotSubtotalFunctions.map(aggregate => `<label class="checkbox-label"><input type="checkbox" value="${aggregate}">${aggregates[aggregate]}</label>`).join('')}
+        </details>
+      </div>`).join('');
+      subtotalControls.querySelectorAll<HTMLElement>('[data-subtotal-controls]').forEach(controls => {
+        const index = Number(controls.dataset.subtotalControls);
+        const select = controls.querySelector('select')!;
+        const before = select.querySelector<HTMLOptionElement>('option[value="before"]')!;
+        const choices = [...controls.querySelectorAll<HTMLInputElement>('input')];
+        const current = settings.get(index);
+        select.value = current?.position ?? '';
+        for (const choice of choices) choice.checked = current?.functions?.includes(choice.value as Aggregate) ?? false;
+        const update = () => {
+          const functions = choices.filter(choice => choice.checked).map(choice => choice.value as Aggregate);
+          before.disabled = functions.length > 0;
+          if (functions.length) select.value = 'after';
+          const position = select.value;
+          if (position === 'before' || position === 'after') {
+            settings.set(index, { field: index, position, functions: functions.length ? functions : undefined });
+          } else settings.delete(index);
+        };
         select.addEventListener('change', () => {
-          if (select.value === 'before' || select.value === 'after') positions.set(index, select.value);
-          else positions.delete(index);
+          if (!select.value) for (const choice of choices) choice.checked = false;
+          update();
         });
+        for (const choice of choices) choice.addEventListener('change', update);
+        update();
       });
     };
     const render = () => {
@@ -1004,10 +1026,7 @@ function editPivot(pivot: PivotSpec) {
       [...extra.querySelectorAll<HTMLSelectElement>('select')].at(-1)?.focus();
     });
     return () => {
-      const selected = eligibleFields().flatMap(field => {
-        const position = positions.get(field);
-        return position ? [{ field, position }] : [];
-      });
+      const selected = subtotalFields().flatMap(field => settings.get(field) ?? []);
       return selected.length ? selected : undefined;
     };
   };

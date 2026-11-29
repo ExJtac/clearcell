@@ -2,9 +2,10 @@ import JSZip from 'jszip';
 import { CellValueType, DateSystem, numfmt, type ICellData, type IRange, type IWorkbookData } from '@univerjs/core';
 import type { Scalar } from '../analytics';
 import { cellText } from '../model';
-import { hiddenPivotItems, insertAxisItem, pivotCategory, pivotColumnFields, pivotRowFields, selectedPivotItems, summarizePivot, type PivotSpec } from '../pivot';
+import { hiddenPivotItems, insertAxisItem, pivotCategory, pivotColumnFields, pivotRowFields, pivotSubtotalCaption, pivotSubtotalFunctions, selectedPivotItems, summarizePivot, type PivotSpec } from '../pivot';
 import { isPivotDateSerial, pivotTimestampFormat } from '../pivot-dates';
 import { writePivotFilters } from './advanced-filters';
+import { excelPivotSubtotals } from './subtotals';
 import { isPivotResultError, pivotResultErrorKey } from '../pivot-values';
 import { addRootChildren, contentTypesPart, officeRelationshipNamespace, readPart, scanXml, workbookPart, xmlText, xstring } from '../xlsx-package';
 import {
@@ -216,10 +217,10 @@ export function prepareExcelPivots(book: IWorkbookData, pivots: PivotSpec[]) {
       const labels = columnFields.map((field, level) => {
         const last = !multiple && level === columnFields.length - 1;
         const row = last ? rowHeadings : Array<null>(rowWidth).fill(null);
-        const values = summary.columnItems.flatMap(({ path, subtotal }, column) => {
+        const values = summary.columnItems.flatMap(({ path, subtotal, subtotalAggregate }, column) => {
           const previous = summary.columnItems[column - 1];
           const repeats = previous && !previous.subtotal && path.slice(0, level + 1).every((value, index) => value === previous.path[index]);
-          const value = subtotal ? (level === path.length - 1 ? `${summary.axisCaption(field, path[level])} Total` : null)
+          const value = subtotal ? (level === path.length - 1 ? pivotSubtotalCaption(summary.axisCaption(field, path[level]), subtotalAggregate) : null)
             : last || !repeats ? path[level] ?? null : null;
           return [value, ...Array<null>(measureCount - 1).fill(null)];
         });
@@ -383,7 +384,7 @@ function definitionXml(plan: PivotPlan, cacheId: number, items: Map<Scalar, numb
     for (const value of values.keys()) if (!positions.has(value)) positions.set(value, positions.size);
     return positions;
   });
-  const subtotals = new Map([...(pivot.rowSubtotals ?? []), ...(pivot.columnSubtotals ?? [])].map(({ field, position }) => [field, position]));
+  const subtotals = new Map([...(pivot.rowSubtotals ?? []), ...(pivot.columnSubtotals ?? [])].map(subtotal => [subtotal.field, subtotal]));
   const pages = new Map((pivot.reportFilters ?? []).map(page => [page.field, page]));
   const measureFields = new Set(summary.measures.map(measure => measure.field));
   const axes = plan.headers.map((_heading, index) => {
@@ -405,25 +406,32 @@ function definitionXml(plan: PivotPlan, cacheId: number, items: Map<Scalar, numb
     const nodes = [...fieldItems[index].keys()].map(value => `<item${isHidden(value) ? ' h="1"' : ''} x="${items[index].get(value)}"/>`);
     const tabular = axis === 'axisRow' && summary.rowHeadings.length > 1 || axis === 'axisCol' && columnFields.length > 1;
     const subtotal = subtotals.get(index);
-    const tabularLayout = tabular ? ` compact="0" outline="${xmlBool(subtotal === 'before')}" defaultSubtotal="${xmlBool(Boolean(subtotal))}"`
-      + (subtotal ? ` subtotalTop="${xmlBool(subtotal === 'before')}"` : '') : '';
-    const includeDefault = !tabular || Boolean(subtotal);
+    const functions = subtotal?.functions;
+    const custom = functions && pivotSubtotalFunctions.filter(aggregate => functions.includes(aggregate))
+      .map(aggregate => excelPivotSubtotals[aggregate]);
+    const top = subtotal?.position === 'before';
+    const tabularLayout = tabular || custom ? ` compact="0" outline="${xmlBool(top)}"`
+      + (custom ? custom.map(({ flag }) => ` ${flag}="1"`).join('') : ` defaultSubtotal="${xmlBool(Boolean(subtotal))}"`)
+      + (subtotal ? ` subtotalTop="${xmlBool(top)}"` : '') : '';
+    const subtotalItems = custom ? custom.map(({ item }) => `<item t="${item}"/>`)
+      : !tabular || subtotal ? ['<item t="default"/>'] : [];
     const sort = sorts.get(index);
     const settings = (measureFilters.has(index) ? ' measureFilter="1"' : '') + (sort ? ` sortType="${sort.direction}"` : '');
     const scope = sort ? '<autoSortScope><pivotArea dataOnly="0" outline="0" fieldPosition="0"><references count="1">'
       + `<reference field="4294967294" count="1" selected="0"><x v="${sort.measure}"/></reference></references></pivotArea></autoSortScope>` : '';
     return `<pivotField axis="${axis}"${format}${measure}${multi ? ' multipleItemSelectionAllowed="1"' : ''}
-      ${tabularLayout} showAll="0"${settings}><items count="${nodes.length + Number(includeDefault)}">${nodes.join('')}${includeDefault ? '<item t="default"/>' : ''}</items>${scope}</pivotField>`;
+      ${tabularLayout} showAll="0"${settings}><items count="${nodes.length + subtotalItems.length}">${nodes.join('')}${subtotalItems.join('')}</items>${scope}</pivotField>`;
   }).join('');
   const axisNodes = (prefix: 'row' | 'col', fields: number[], entries: typeof summary.rowItems, grand: boolean, measurePosition?: number) => {
     const layout = insertAxisItem(fields, measurePosition, -2);
     if (!layout.length) return `<${prefix}Items count="1"><i/></${prefix}Items>`;
     const identifier = (index: number | undefined) => index ? ` i="${index}"` : '';
-    const nodes = entries.map(({ path, measure, subtotal }) => {
+    const nodes = entries.map(({ path, measure, subtotal, subtotalAggregate }) => {
       const references = path.map((value, level) => fieldItems[fields[level]].get(value)!);
       const entryPosition = measurePosition !== undefined && measurePosition <= path.length ? measurePosition : undefined;
       const coordinates = insertAxisItem(references, entryPosition, measure ?? 0);
-      return `<i${subtotal ? ' t="default"' : ''}${identifier(measure)}>${coordinates.map(index => `<x v="${index}"/>`).join('')}</i>`;
+      const subtotalType = subtotalAggregate ? excelPivotSubtotals[subtotalAggregate].item : 'default';
+      return `<i${subtotal ? ` t="${subtotalType}"` : ''}${identifier(measure)}>${coordinates.map(index => `<x v="${index}"/>`).join('')}</i>`;
     });
     if (grand) {
       const measures = measurePosition === undefined ? [undefined] : summary.measures.map((_, index) => index);

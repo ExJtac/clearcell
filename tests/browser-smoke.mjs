@@ -140,6 +140,17 @@ async function testPivotFilter(page) {
   await page.locator('#pivot-aggregate').selectOption('product');
   await page.locator('#pivot-save').click();
   await preview.getByRole('row', { name: 'Grand total 120' }).waitFor();
+
+  await page.locator('#pivot-edit').click();
+  await page.locator('#pivot-add-row').click();
+  await page.locator('[data-pivot-row="0"]').selectOption('0');
+  const subtotal = page.locator('#pivot-row-subtotals [data-subtotal-controls="2"]');
+  await subtotal.locator('summary').click();
+  await subtotal.locator('[value="countNums"]').check();
+  await subtotal.locator('[value="average"]').check();
+  await page.locator('#pivot-save').click();
+  await preview.getByRole('row', { name: /2024-02-29 18:00:00.000 Count Numbers\s+1/ }).waitFor();
+  await preview.getByRole('row', { name: /2024-02-29 18:00:00.000 Average\s+12/ }).waitFor();
 }
 
 async function openSpreadsheet(browser, url) {
