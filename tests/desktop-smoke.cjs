@@ -161,7 +161,35 @@ app.once('browser-window-created', (_event, window) => {
         return [...table.rows].at(-1).cells ? Array.from([...table.rows].at(-1).cells, cell => cell.textContent).join(',') : '';
       })()`, true);
       if (scenario !== 'C1,61,81') throw new Error(`Unexpected Scenario Manager results: ${scenario}`);
-      console.log(`Desktop startup, IndexedDB, Goal Seek, live data tables, and scenario summaries passed on ${process.platform}.`);
+      const solver = await window.webContents.executeJavaScript(`(async () => {
+        document.querySelector('dialog').close();
+        const wait = async (find, failure) => {
+          for (let attempt = 0; attempt < 300; attempt++) {
+            const value = find();
+            if (value) return value;
+            await new Promise(resolve => setTimeout(resolve, 50));
+          }
+          throw new Error(failure());
+        };
+        document.querySelector('#what-if').click();
+        const button = await wait(() => document.querySelector('#what-if-solver'), () => 'What-if did not open.');
+        button.click();
+        await wait(() => document.querySelector('#solver-objective'), () => 'Solver did not open.');
+        document.querySelector('#solver-objective').value = 'B2';
+        document.querySelector('#solver-variables').value = 'B1';
+        document.querySelector('#solver-add-row').click();
+        await wait(() => document.querySelector('.solver-left'), () => 'The constraint editor did not open.');
+        document.querySelector('.solver-left').value = 'B1';
+        document.querySelector('.solver-right').value = '8';
+        document.querySelector('#solver-calculate').click();
+        await wait(() => document.querySelector('#solver-apply'), () => document.querySelector('#solver-status')?.textContent || 'Solver did not calculate.');
+        const report = document.querySelector('#solver-status').textContent;
+        document.querySelector('#solver-apply').click();
+        await wait(() => document.querySelector('#toast')?.textContent.includes('Solver solution applied'), () => 'Solver did not apply.');
+        return report;
+      })()`, true);
+      if (solver !== 'Optimal solution · Objective 24') throw new Error(`Unexpected Solver result: ${solver}`);
+      console.log(`Desktop startup, IndexedDB, Goal Seek, live data tables, scenario summaries, and Solver passed on ${process.platform}.`);
       clearTimeout(timeout);
       app.exit(0);
     } catch (error) {

@@ -14,7 +14,9 @@ import '@univerjs/sheets-numfmt/facade';
 import type { Scalar } from '../analytics';
 import { scalarCellData } from '../worksheet-writes';
 import { maxScenarioInputs, maxScenarioSummaryCells, scenarioCellValue } from './scenarios';
-import { maxDataTableCells, tableBody, workbookDataTables } from './tables';
+import { solveWorkbook } from './solver/run';
+import type { SolverRequest, SolverResult } from './solver/model';
+import { hasDataTableMarker, maxDataTableCells, tableBody, workbookDataTables } from './tables';
 import { goalSeek, type GoalSeekResult } from './seek';
 
 export type AnalysisCell = { sheetId: string; row: number; column: number };
@@ -22,12 +24,12 @@ type GoalSeekRequest = { kind: 'goal-seek'; formula: AnalysisCell; changing: Ana
 export type DataTableRequest = { kind: 'data-table'; sheetId: string; range: IRange; rowInput?: AnalysisCell; columnInput?: AnalysisCell };
 type TrialInput = { cell: AnalysisCell; value: Scalar };
 export type ScenarioSummaryRequest = { kind: 'scenario-summary'; scenarios: TrialInput[][]; results: AnalysisCell[] };
-export type AnalysisRequest = GoalSeekRequest | DataTableRequest | ScenarioSummaryRequest;
+export type AnalysisRequest = GoalSeekRequest | DataTableRequest | ScenarioSummaryRequest | SolverRequest;
 export type DataTableResult = { kind: 'data-table'; range: IRange; values: Scalar[][] };
 export type ScenarioSummaryResult = { kind: 'scenario-summary'; changing: AnalysisCell[]; inputs: Scalar[][]; results: Scalar[][] };
-export type AnalysisResult = GoalSeekResult | DataTableResult | ScenarioSummaryResult;
+export type AnalysisResult = GoalSeekResult | DataTableResult | ScenarioSummaryResult | SolverResult;
 
-export async function analyzeWorkbook(snapshot: IWorkbookData, request: AnalysisRequest): Promise<AnalysisResult> {
+export async function analyzeWorkbook(snapshot: IWorkbookData, request: AnalysisRequest, runtime?: ArrayBuffer): Promise<AnalysisResult> {
   // Isolate trial cells, formula calculations, permissions, and undo state from the live workbook.
   const engine = new Univer({ locale: LocaleType.EN_US, locales: { [LocaleType.EN_US]: SheetsEn } });
   try {
@@ -108,6 +110,33 @@ export async function analyzeWorkbook(snapshot: IWorkbookData, request: Analysis
       });
     }
 
+    if (request.kind === 'solver') {
+      const tables = request.setup.method === 'linear' ? [] : workbookDataTables(snapshot);
+      await recalculateLiveTables(tables);
+      return await solveWorkbook(snapshot, request, {
+        initial: position => {
+          if (hasDataTableMarker(cell(position).getCellData())) throw new Error('Choose changing cells outside data table results.');
+          return initialValue(position);
+        },
+        formula: position => cell(position).getFormula(),
+        value: valueOf,
+        linearValue: position => {
+          if (hasDataTableMarker(cell(position).getCellData())) throw new Error('A data table result requires a nonlinear Solver method.');
+          return valueOf(position);
+        },
+        trial: async (changes, includeTables) => {
+          await recalculate(changes);
+          if (includeTables) await recalculateLiveTables(tables);
+        },
+        expressions: async (sheetId, expressions) => {
+          const computed = await formula.executeFormulas({ [unitId]: { [sheetId]: { 0: { 0: expressions.map(input => '=' + input) } } } });
+          const results = computed[unitId]?.[sheetId]?.[0]?.[0];
+          if (!results || results.length !== expressions.length) throw new Error('Solver could not calculate a constraint formula.');
+          return results.map(result => result.value ?? null);
+        },
+      }, runtime);
+    }
+
     if (request.kind === 'scenario-summary') {
       const { scenarios, results } = request;
       if (!scenarios.length || scenarios.some(inputs => !inputs.length || inputs.length > maxScenarioInputs)
@@ -121,36 +150,16 @@ export async function analyzeWorkbook(snapshot: IWorkbookData, request: Analysis
         }
       }
       const liveTables = results.length ? workbookDataTables(snapshot) : [];
-      async function recalculateLiveTables() {
-        if (!liveTables.length) return;
-        for (let pass = 0; pass <= liveTables.length; pass++) {
-          let changed = false;
-          for (const { request } of liveTables) {
-            const restore = [request.rowInput, request.columnInput]
-              .flatMap(cell => cell ? [{ cell, value: valueOf(cell) }] : []);
-            const table = await evaluateDataTable(request);
-            const writes = table.values.flatMap((row, r) => row.flatMap((value, c) => {
-              const cell = { sheetId: request.sheetId, row: table.range.startRow + r, column: table.range.startColumn + c };
-              return value === valueOf(cell) ? [] : [{ cell, value }];
-            }));
-            changed ||= writes.length > 0;
-            await recalculate([...restore, ...writes]);
-          }
-          if (!changed || liveTables.length === 1) return;
-        }
-        throw new Error('The workbook data tables did not settle while calculating the scenarios.');
-      }
-
       const changing = [...originals.values()].map(trial => trial.cell);
       const inputColumns = [[...originals.values()].map(trial => trial.value)];
-      await recalculateLiveTables();
+      await recalculateLiveTables(liveTables);
       const resultColumns = [results.map(valueOf)];
       let previous: TrialInput[] = [];
       for (const trials of scenarios) {
         const current = new Map(trials.map(trial => [key(trial.cell), trial]));
         const restored = previous.filter(trial => !current.has(key(trial.cell))).map(trial => originals.get(key(trial.cell))!);
         await recalculate([...restored, ...trials]);
-        await recalculateLiveTables();
+        await recalculateLiveTables(liveTables);
         inputColumns.push([...originals.entries()].map(([id, initial]) => current.has(id) ? current.get(id)!.value : initial.value));
         resultColumns.push(results.map(valueOf));
         previous = trials;
@@ -159,6 +168,26 @@ export async function analyzeWorkbook(snapshot: IWorkbookData, request: Analysis
     }
 
     return await evaluateDataTable(request);
+
+    async function recalculateLiveTables(liveTables: ReturnType<typeof workbookDataTables>) {
+      if (!liveTables.length) return;
+      for (let pass = 0; pass <= liveTables.length; pass++) {
+        let changed = false;
+        for (const { request } of liveTables) {
+          const restore = [request.rowInput, request.columnInput]
+            .flatMap(cell => cell ? [{ cell, value: valueOf(cell) }] : []);
+          const table = await evaluateDataTable(request);
+          const writes = table.values.flatMap((row, r) => row.flatMap((value, c) => {
+            const cell = { sheetId: request.sheetId, row: table.range.startRow + r, column: table.range.startColumn + c };
+            return value === valueOf(cell) ? [] : [{ cell, value }];
+          }));
+          changed ||= writes.length > 0;
+          await recalculate([...restore, ...writes]);
+        }
+        if (!changed || liveTables.length === 1) return;
+      }
+      throw new Error('The workbook data tables did not settle during the calculation.');
+    }
 
     async function evaluateDataTable(request: DataTableRequest): Promise<DataTableResult> {
       const { sheetId, range, rowInput, columnInput } = request;

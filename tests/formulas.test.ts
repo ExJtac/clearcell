@@ -20,6 +20,7 @@ import { runWorksheetMacro } from '../src/vba/apply';
 import { importXlsx, exportXlsx } from '../src/exchange';
 import { applyScenario, saveScenarioCatalog, setupChangingCells } from '../src/what-if/scenario-edit';
 import { resolveScenario, scenarioCatalog, scenarioPositions } from '../src/what-if/scenarios';
+import { defaultSolver, readSolverSetup, saveSolverSetup } from '../src/what-if/solver/model';
 import { watchDataTables } from '../src/what-if/live';
 import { tableMarker, tableInputMarker, workbookDataTables, type DataTable } from '../src/what-if/tables';
 import { applyWorksheetWrites } from '../src/worksheet-writes';
@@ -220,4 +221,38 @@ it('applies a scenario atomically and follows its changing cell through a row in
   await expect.poll(() => sheet.getRange('C2').getValue()).toBe(56);
   await book.getWorkbookPermission().setReadOnly();
   expect(() => applyScenario(api, sheet, scenario)).toThrow();
+});
+
+
+it('persists Solver models as worksheet-scoped Excel names, preserving unrelated names', async () => {
+  const api = startEngine();
+  const book = api.createWorkbook(blankWorkbook());
+  const sheet = book.getActiveSheet();
+  sheet.setName('Cost & yield');
+  const definedName = book.newDefinedNameBuilder().setName('AssumedCost').setFormula('20').setScopeToWorkbook().build();
+  book.insertDefinedNameBuilder(definedName);
+  const setup = defaultSolver('C4', 'A1:B1, D3');
+  setup.constraints = [
+    { left: 'D3', relation: '<=', right: 'SUM(A2,B2)' },
+    { left: 'A1:B1', relation: 'integer', right: '' },
+  ];
+  saveSolverSetup(api, book, sheet, setup);
+  const initial = readSolverSetup(book.save(), sheet.getSheetId());
+  expect(initial).toMatchObject({
+    objective: "'Cost & yield'!$C$4",
+    variables: "'Cost & yield'!$A$1:$B$1,'Cost & yield'!$D$3",
+    constraints: [{ right: 'SUM(A2,B2)' }, { relation: 'integer' }],
+  });
+  const other = book.insertSheet('Another model');
+  saveSolverSetup(api, book, other, { ...setup, direction: 'min' });
+  saveSolverSetup(api, book, sheet, { ...setup, constraints: setup.constraints.slice(1) });
+  expect(readSolverSetup(book.save(), other.getSheetId())).toMatchObject({ direction: 'min', constraints: [{ relation: '<=' }, { relation: 'integer' }] });
+  expect(book.getDefinedName('AssumedCost')?.getFormulaOrRefString()).toBe('=20');
+  const xlsx = await exportXlsx(exportSnapshot(book));
+  const reopened = await importXlsx(xlsx, 'solver-model.xlsx');
+  if (!reopened.ok) throw new Error(reopened.error);
+  const snapshot = reopened.value.workbook;
+  expect(readSolverSetup(snapshot, snapshot.sheetOrder[0])).toMatchObject({
+    objective: "'Cost & yield'!$C$4", constraints: [{ relation: 'integer', left: "'Cost & yield'!$A$1:$B$1" }],
+  });
 });

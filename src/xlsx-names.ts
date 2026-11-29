@@ -115,19 +115,24 @@ export function loadDefinedNames(book: IWorkbookData, entries: ExcelName[]): num
   return omitted;
 }
 
-function serializedNames(book: IWorkbookData): string {
+export function definedNames(book: IWorkbookData) {
   const resource = book.resources?.find(item => item.name === namesResource);
-  if (!resource?.data) return '';
+  if (!resource?.data) return [];
   // The editor owns this resource. Refuse an invalid snapshot instead of dropping names from export.
   const names: unknown = JSON.parse(resource.data);
   if (!names || typeof names !== 'object' || Array.isArray(names)) throw new Error('Workbook names could not be exported.');
 
-  return Object.values(names).map(name => {
-    if (!name || typeof name.name !== 'string' || typeof name.formulaOrRefString !== 'string') {
-      throw new Error('Workbook names could not be exported.');
-    }
-    const local = name.localSheetId && name.localSheetId !== SCOPE_WORKBOOK_VALUE_DEFINED_NAME;
-    const index = local ? book.sheetOrder.indexOf(name.localSheetId) : -1;
+  const entries = Object.values(names);
+  if (entries.some(name => !name || typeof name.name !== 'string' || typeof name.formulaOrRefString !== 'string')) {
+    throw new Error('Workbook names could not be read.');
+  }
+  return entries as IDefinedNameMapItem[string][];
+}
+
+function serializedNames(book: IWorkbookData): string {
+  return definedNames(book).map(name => {
+    const local = name.localSheetId === SCOPE_WORKBOOK_VALUE_DEFINED_NAME ? undefined : name.localSheetId;
+    const index = local ? book.sheetOrder.indexOf(local) : -1;
     if (local && index < 0) throw new Error(`The scope of the name "${name.name}" is no longer available.`);
     const scope = index >= 0 ? ` localSheetId="${index}"` : '';
     const hidden = name.hidden ? ' hidden="1"' : '';

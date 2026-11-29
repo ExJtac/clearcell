@@ -70,6 +70,7 @@
     "electron": "45.5.0",
     "electron-builder": "^26.0.12",
     "exceljs": "4.4.0",
+    "highs": "1.16.0",
     "idb": "^8.0.3",
     "jszip": "3.10.2",
     "papaparse": "^5.5.3",
