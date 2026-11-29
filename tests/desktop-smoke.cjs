@@ -8,7 +8,7 @@ app.setPath('userData', profile);
 const timeout = setTimeout(() => {
   console.error('The desktop renderer did not complete startup.');
   app.exit(1);
-}, 45_000);
+}, 60_000);
 
 app.once('browser-window-created', (_event, window) => {
   window.webContents.once('did-finish-load', async () => {
@@ -127,7 +127,41 @@ app.once('browser-window-created', (_event, window) => {
         }
       })()`, true);
       if (!live) throw new Error('The data table did not refresh.');
-      console.log(`Desktop startup, IndexedDB, calculations, Goal Seek, and live data tables passed on ${process.platform}.`);
+      const scenario = await window.webContents.executeJavaScript(`(async () => {
+        const wait = async (find, failure) => {
+          for (let attempt = 0; attempt < 200; attempt++) {
+            const value = find();
+            if (value) return value;
+            await new Promise(resolve => setTimeout(resolve, 50));
+          }
+          throw new Error(failure());
+        };
+        const whatIf = document.querySelector('#what-if');
+        whatIf.click();
+        const manager = await wait(() => document.querySelector('#what-if-scenarios'), () => 'What-if panel did not open.');
+        manager.click();
+        const add = await wait(() => document.querySelector('#scenario-add'), () => 'Scenario Manager did not open.');
+        add.click();
+        await wait(() => document.querySelector('#scenario-addresses'), () => 'Scenario editor did not open.');
+        document.querySelector('#scenario-name').value = 'Higher margin';
+        document.querySelector('#scenario-addresses').value = 'B1';
+        document.querySelector('#scenario-load-cells').click();
+        const field = await wait(() => document.querySelector('input[aria-label="Value for B1"]'), () => document.querySelector('#scenario-edit-error')?.textContent || 'Changing cell did not load.');
+        field.value = '8';
+        document.querySelector('#scenario-save').click();
+        const summary = await wait(() => {
+          const button = document.querySelector('#scenario-summary');
+          return button && !button.disabled ? button : null;
+        }, () => document.querySelector('#scenario-edit-error')?.textContent || 'Scenario did not save.');
+        summary.click();
+        const resultField = await wait(() => document.querySelector('#scenario-results'), () => 'Scenario summary did not open.');
+        resultField.value = 'C1';
+        document.querySelector('#scenario-calculate').click();
+        const table = await wait(() => document.querySelector('[aria-label="Scenario summary preview"]'), () => document.querySelector('#scenario-summary-status')?.textContent || 'Scenario summary did not calculate.');
+        return [...table.rows].at(-1).cells ? Array.from([...table.rows].at(-1).cells, cell => cell.textContent).join(',') : '';
+      })()`, true);
+      if (scenario !== 'C1,61,81') throw new Error(`Unexpected Scenario Manager results: ${scenario}`);
+      console.log(`Desktop startup, IndexedDB, Goal Seek, live data tables, and scenario summaries passed on ${process.platform}.`);
       clearTimeout(timeout);
       app.exit(0);
     } catch (error) {

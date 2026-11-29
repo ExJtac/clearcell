@@ -3,7 +3,7 @@ import { CellValueType, type ICellData, type IRange, type IWorkbookData } from '
 import type { Scalar } from '../analytics';
 import { cellText } from '../model';
 import { pivotCategory, selectedPivotItems, summarizePivot, type PivotSpec } from '../pivot';
-import { addRootChildren, contentTypesPart, officeRelationshipNamespace, readPart, scanXml, workbookPart, xmlText } from '../xlsx-package';
+import { addRootChildren, contentTypesPart, officeRelationshipNamespace, readPart, scanXml, workbookPart, xmlText, xstring } from '../xlsx-package';
 import {
   addRelationship, cellCount, isPartTag, maxColumns, maxRows, reference, relationType, spreadsheetNamespace, target,
   workbookStructure, xmlDeclaration,
@@ -241,11 +241,6 @@ export function prepareExcelPivots(book: IWorkbookData, pivots: PivotSpec[]) {
       sourceName: book.sheets[pivot.sheetId].name ?? 'Sheet', outputName, destination, summary });
   }
   return { book: result, plans };
-}
-
-function xstring(value: string) {
-  return xmlText(value.replace(/_x[\da-f]{4}_/gi, match => '_x005F_' + match.slice(1))
-    .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\ufffe\uffff]/g, character => `_x${character.charCodeAt(0).toString(16).padStart(4, '0')}_`));
 }
 
 function sharedElement(value: Scalar) {

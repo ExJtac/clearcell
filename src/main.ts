@@ -199,10 +199,11 @@ function addOutput(name: string, rows: Scalar[][], hasHeader = true) {
     });
     cellData[r] = cells;
   });
-  book.insertSheet(`${name} ${index}`, {
+  const created = book.insertSheet(`${name} ${index}`, {
     sheet: { cellData, columnData, rowCount: Math.max(1000, rows.length), columnCount: Math.max(52, width) },
   });
   markDirty();
+  return created;
 }
 
 action('#new', async () => { await openDocument(documentFor(blankWorkbook())); toast('New workbook created. Your previous workbook is in Workbooks.'); });
@@ -228,7 +229,7 @@ action('#download', () => {
   const vba = current.vba;
   const hasPivots = Boolean(current.pivots?.some(pivot => workbook().getSheetBySheetId(pivot.sheetId)));
   modal('Download workbook', `
-    <p>A Clearcell workbook retains the editor snapshot, charts, pivot definitions, data queries, the data model, saved VBA source, and any imported VBA project.</p>
+    <p>A Clearcell workbook retains the editor snapshot, charts, pivot definitions, data queries, the data model, saved VBA source, scenarios, and any imported VBA project.</p>
     <div class="format-options">
       <button id="save-native"><strong>Clearcell workbook</strong><span>.clearcell · complete app data</span></button>
       <button id="save-xlsx"><strong>Excel workbook</strong><span>.xlsx · macro-free</span></button>
@@ -860,15 +861,44 @@ function editMacro(macro: Macro) {
 }
 
 action('#macros', () => showMacros());
-action('#what-if', async () => {
+async function openWhatIf() {
   const unit = workbook().getId();
   const { showWhatIf } = await import('./what-if/ui');
   if (workbook().getId() !== unit) return;
-  showWhatIf({ api: univerAPI, workbook, refresh: async () => { await liveTables?.refresh(); }, revision: () => version, $, action, panel: openPanel, modal, dialog, toast, escape });
-});
+  showWhatIf({
+    api: univerAPI, workbook, refresh: async () => { await liveTables?.refresh(); }, revision: () => version,
+    scenarios: async () => {
+      const { showScenarios } = await import('./what-if/scenario-ui');
+      if (workbook().getId() !== unit) return;
+      showScenarios({
+        api: univerAPI, workbook, revision: () => version, $, action, panel: openPanel, modal, dialog, toast, escape,
+        changed: markDirty, output: addOutput,
+        pivotOutput: rows => {
+          const layout = { rowField: 0, columnField: 1, valueField: 2, aggregate: 'sum', totals: false } as const;
+          const output = buildPivot(rows, layout);
+          const source = addOutput('Scenario results', rows);
+          const result = addOutput('Scenario PivotTable', output);
+          const pivot: PivotSpec = {
+            ...layout, id: uid(), title: result.getSheetName(), sheetId: source.getSheetId(),
+            range: { startRow: 0, endRow: rows.length - 1, startColumn: 0, endColumn: 2 },
+            destination: { sheetId: result.getSheetId(), range: { startRow: 0, endRow: output.length - 1, startColumn: 0, endColumn: output[0].length - 1 } },
+          };
+          current.pivots = [...(current.pivots ?? []), pivot];
+          markDirty();
+          showPivots(pivot.id);
+        },
+        back: () => { void openWhatIf().catch(error); },
+        savedWorkbooks: async () => (await listDocuments()).map(item => item.workbook),
+      });
+    },
+    $, action, panel: openPanel, modal, dialog, toast, escape,
+  });
+}
+
+action('#what-if', openWhatIf);
 
 action('#help', () => {
-  modal('Room for every idea.', `<p>Clearcell is an independent spreadsheet application built on Univer. It is an early implementation, not a complete Microsoft Excel replacement.</p><div class="guide-grid"><section><h3>Make a workbook</h3><p>Double-click a cell to edit, or select it and type. Start a formula with =. Use the ribbon for formatting, filters, sorting, conditional formats, and validation. Right-click sheet tabs or row and column headers for more actions.</p></section><section><h3>Keep your work</h3><p>Changes autosave in this installation. Workbooks lists earlier files. Browser storage can be cleared, so download a .clearcell backup for durable portability.</p></section></div><h3>Compatibility</h3><p>Charts support column, line, and pie views. Pivot tables group a source selection by row and column fields, support five aggregates, and can copy results to a worksheet. Data queries run saved transformation steps and copy the current results to a new sheet. Automation supports explicit workbook actions.</p><p>Still open: writing edited source back into Excel VBA projects, broader VBA language and Excel object model support, Excel add-ins, advanced M functions and connectors, importing and exporting Excel Power Pivot models, full DAX coverage, external data connections, advanced Excel PivotTable layouts and slicers, Solver, Excel data-table file interchange, complete Excel file fidelity, collaboration, and comprehensive function parity certification.</p>${current.warnings.map(w => `<p class="compatibility-note">${escape(w)}</p>`).join('')}<p class="fineprint">${exportNotice}</p><button id="download-source" class="quiet">Download original imported file</button>`);
+  modal('Room for every idea.', `<p>Clearcell is an independent spreadsheet application built on Univer. It is an early implementation, not a complete Microsoft Excel replacement.</p><div class="guide-grid"><section><h3>Make a workbook</h3><p>Double-click a cell to edit, or select it and type. Start a formula with =. Use the ribbon for formatting, filters, sorting, conditional formats, and validation. Right-click sheet tabs or row and column headers for more actions.</p></section><section><h3>Keep your work</h3><p>Changes autosave in this installation. Workbooks lists earlier files. Browser storage can be cleared, so download a .clearcell backup for durable portability.</p></section></div><h3>Compatibility</h3><p>Charts support column, line, and pie views. Pivot tables group a source selection by row and column fields, support five aggregates, and can copy results to a worksheet. Data queries run saved transformation steps and copy the current results to a new sheet. Automation supports explicit workbook actions.</p><p>Still open: writing edited source back into Excel VBA projects, broader VBA language and Excel object model support, Excel add-ins, advanced M functions and connectors, importing and exporting Excel Power Pivot models, full DAX coverage, external data connections, advanced Excel PivotTable layouts and slicers, Solver, complete Excel file fidelity, collaboration, and comprehensive function parity certification.</p>${current.warnings.map(w => `<p class="compatibility-note">${escape(w)}</p>`).join('')}<p class="fineprint">${exportNotice}</p><button id="download-source" class="quiet">Download original imported file</button>`);
   action('#download-source', async () => { const source = await getSource(current.workbook.id); if (!source) throw new Error('This workbook has no original imported file.'); download(source, source.name, source.type); });
 });
 window.addEventListener('beforeunload', event => { if (dirty) { event.preventDefault(); event.returnValue = ''; } });

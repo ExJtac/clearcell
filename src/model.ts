@@ -3,6 +3,7 @@ import { isPivotLayout, type PivotSpec } from './pivot';
 import { isDataModel, type DataModel } from './data-model/spec';
 import { isTransform, type QuerySpec } from './analytics';
 import { isProcedureName } from './vba/parser';
+import { isScenarioCatalog, scenarioCatalogKey } from './what-if/scenarios';
 import { isVbaProject, type VbaProject } from './xlsx-vba';
 
 export type ChartSpec = { id: string; title: string; sheetId: string; range: IRange; type: 'bar' | 'line' | 'pie' };
@@ -109,6 +110,7 @@ export function parseDocument(text: string): Result<Document> {
       const sheet = b.sheets[id];
       if (!record(sheet) || sheet.id !== id || typeof sheet.name !== 'string' || !record(sheet.cellData)) throw new Error('Worksheet data is invalid.');
       if (!Number.isSafeInteger(sheet.rowCount) || Number(sheet.rowCount) < 1 || !Number.isSafeInteger(sheet.columnCount) || Number(sheet.columnCount) < 1) throw new Error('Worksheet dimensions are invalid.');
+      if (record(sheet.custom) && sheet.custom[scenarioCatalogKey] !== undefined && !isScenarioCatalog(sheet.custom[scenarioCatalogKey])) throw new Error('Worksheet scenarios are invalid.');
       if (sheet.mergeData != null && (!Array.isArray(sheet.mergeData) || !sheet.mergeData.every(range => record(range) && ['startRow','endRow','startColumn','endColumn'].every(key => Number.isSafeInteger(range[key]) && Number(range[key]) >= 0) && Number(range.endRow) >= Number(range.startRow) && Number(range.endColumn) >= Number(range.startColumn) && Number(range.endRow) < Number(sheet.rowCount) && Number(range.endColumn) < Number(sheet.columnCount)))) throw new Error('Merged cell ranges are invalid.');
       for (const [r, row] of Object.entries(sheet.cellData)) {
         if (!/^\d+$/.test(r) || !Number.isSafeInteger(+r) || +r >= Number(sheet.rowCount) || !record(row)) throw new Error('Invalid cell row.');

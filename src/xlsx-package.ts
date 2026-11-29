@@ -18,6 +18,13 @@ export const xmlText = (value: string) => value.replace(/[&<>"'\r\n\t]/g, c => (
   '\r': '&#13;', '\n': '&#10;', '\t': '&#9;',
 })[c]!);
 
+export function xstring(value: string) {
+  return xmlText(value.replace(/_x[\da-f]{4}_/gi, match => '_x005F_' + match.slice(1))
+    .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\ufffe\uffff]/g, character => `_x${character.charCodeAt(0).toString(16).padStart(4, '0')}_`));
+}
+
+export const decodeXstring = (value: string) => value.replace(/_x([\da-f]{4})_/gi, (_match, hex: string) => String.fromCharCode(Number.parseInt(hex, 16)));
+
 export async function readPart(zip: JSZip, path: string): Promise<string> {
   const part = zip.file(path);
   if (!part) throw new Error(`The Excel package is missing ${path}.`);

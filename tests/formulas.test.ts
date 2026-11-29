@@ -18,6 +18,8 @@ import { blankWorkbook } from '../src/model';
 import { exportSnapshot } from '../src/export-snapshot';
 import { runWorksheetMacro } from '../src/vba/apply';
 import { importXlsx, exportXlsx } from '../src/exchange';
+import { applyScenario, saveScenarioCatalog, setupChangingCells } from '../src/what-if/scenario-edit';
+import { resolveScenario, scenarioCatalog, scenarioPositions } from '../src/what-if/scenarios';
 import { watchDataTables } from '../src/what-if/live';
 import { tableMarker, tableInputMarker, workbookDataTables, type DataTable } from '../src/what-if/tables';
 import { applyWorksheetWrites } from '../src/worksheet-writes';
@@ -188,4 +190,34 @@ it('refreshes edited data tables and dependent formulas, and undoes edits withou
   } finally {
     watcher.dispose();
   }
+});
+
+
+it('applies a scenario atomically and follows its changing cell through a row insertion', async () => {
+  const api = startEngine();
+  const book = api.createWorkbook(blankWorkbook());
+  const sheet = book.getActiveSheet();
+  sheet.getRange('A1:C1').setValues([[3, 5, '=A1*B1']]);
+  sheet.getRange('D3').setValue('Preserved');
+  const inputs = setupChangingCells(api, sheet, [
+    { row: 0, column: 0, value: 8 },
+    { row: 0, column: 1, value: 7 },
+  ]);
+  const scenario = { id: 'growth', name: 'Growth', inputs };
+  saveScenarioCatalog(sheet, { scenarios: [scenario] });
+  expect(scenarioCatalog(book.save().sheets[sheet.getSheetId()])).toMatchObject({ scenarios: [scenario] });
+  applyScenario(api, sheet, scenario);
+  await expect.poll(() => sheet.getRange('C1').getValue()).toBe(56);
+  expect(sheet.getRange('D3').getValue()).toBe('Preserved');
+  book.undo();
+  expect(sheet.getRange('A1:B1').getValues()).toEqual([[3, 5]]);
+  await expect.poll(() => sheet.getRange('C1').getValue()).toBe(15);
+  sheet.insertRowsBefore(0, 1);
+  expect(resolveScenario(scenario, scenarioPositions(book.save().sheets[sheet.getSheetId()])).map(input => input.row)).toEqual([1, 1]);
+  applyScenario(api, sheet, scenario);
+  expect(sheet.getRange('A1:B1').getValues()).toEqual([[null, null]]);
+  expect(sheet.getRange('A2:B2').getValues()).toEqual([[8, 7]]);
+  await expect.poll(() => sheet.getRange('C2').getValue()).toBe(56);
+  await book.getWorkbookPermission().setReadOnly();
+  expect(() => applyScenario(api, sheet, scenario)).toThrow();
 });

@@ -5,14 +5,16 @@ import { readVbaProject, writeVbaProject, type VbaProject } from './xlsx-vba';
 import { readExcelPivots } from './xlsx-pivot/read';
 import { prepareExcelPivots, writeExcelPivots } from './xlsx-pivot/write';
 import type { PivotSpec } from './pivot';
-import { dataTablePlaceholder, extractDataTables, loadDataTables, writeDataTables } from './xlsx-data-tables';
+import { readPart, worksheetParts } from './xlsx-package';
+import { readExcelScenarios, writeExcelScenarios } from './xlsx-scenarios';
+import { dataTablePlaceholder, extractDataTableFormulas, loadDataTables, writeDataTables, type ExcelTable } from './xlsx-data-tables';
 import { tableBody, workbookDataTables } from './what-if/tables';
 import { extractDefinedNames, loadDefinedNames, writeDefinedNames } from './xlsx-names';
 import { blankWorkbook, cellText, documentFor, uid, type Document, type Result } from './model';
 
 const borders = ['none', 'thin', 'hair', 'dotted', 'dashed', 'dashDot', 'dashDotDot', 'double', 'medium', 'mediumDashed', 'mediumDashDot', 'mediumDashDotDot', 'slantDashDot', 'thick'] as const;
-const importNotice = 'Excel compatibility is partial: cells, formulas, basic styles, merges, dimensions, hidden sheets, frozen panes, defined names, and supported what-if data tables are imported. Charts, macro controls, queries, external links, validation, conditional formats, and other workbook metadata are not imported. The original file is retained separately on this device.';
-export const exportNotice = 'XLSX exports include cells, formulas, basic styles, merges, dimensions, frozen panes, and defined names. Supported worksheet PivotTables and live what-if data tables export with their saved results. Clearcell charts, data queries, the data model, validation rules, conditional formats, images, and other plugin data require the .clearcell format. Excel will recalculate formulas when opened.';
+const importNotice = 'Excel compatibility is partial: cells, formulas, basic styles, merges, dimensions, hidden sheets, frozen panes, defined names, supported what-if data tables, and scenarios are imported. Charts, macro controls, queries, external links, validation, conditional formats, and other workbook metadata are not imported. The original file is retained separately on this device.';
+export const exportNotice = 'XLSX exports include cells, formulas, basic styles, merges, dimensions, frozen panes, and defined names. Supported worksheet PivotTables and live what-if data tables export with their saved results. Scenarios are included. Clearcell charts, data queries, the data model, validation rules, conditional formats, images, and other plugin data require the .clearcell format. Excel will recalculate formulas when opened.';
 
 function color(value: Partial<ExcelJS.Color> | undefined): string | undefined {
   return value?.argb ? `#${value.argb.slice(-6)}` : undefined;
@@ -79,8 +81,19 @@ export async function importXlsx(bytes: ArrayBuffer, name: string): Promise<Resu
   try {
     const excel = new ExcelJS.Workbook();
     const source = await extractDefinedNames(bytes);
-    const dataTables = await extractDataTables(source.bytes, source.zip);
-    await excel.xlsx.load(dataTables.bytes);
+    const dataTables = new Map<string, ExcelTable[]>();
+    const scenarioParts: { name: string; xml: string }[] = [];
+    for (const { name, path } of await worksheetParts(source.zip)) {
+      const original = await readPart(source.zip, path);
+      const { entries, xml } = extractDataTableFormulas(original);
+      if (/<(?:[\w.-]+:)?scenarios[\s/>]/.test(xml)) scenarioParts.push({ name, xml });
+      if (entries.length) {
+        dataTables.set(name, entries);
+        source.zip.file(path, xml);
+      }
+    }
+    const readable = dataTables.size ? await source.zip.generateAsync({ type: 'arraybuffer', compression: 'DEFLATE' }) : source.bytes;
+    await excel.xlsx.load(readable);
     if (!excel.worksheets.length) return { ok: false, error: 'This workbook has no worksheets.' };
     const book = blankWorkbook(name.replace(/\.xls[xm]$/i, ''));
     book.sheetOrder = []; book.sheets = {};
@@ -118,7 +131,7 @@ export async function importXlsx(bytes: ArrayBuffer, name: string): Promise<Resu
           (sheet.cellData[rn - 1] ??= {})[cn - 1] = data;
         });
       });
-      ws.columns.forEach((column, c) => { if (column.width || column.hidden) sheet.columnData[c] = { w: column.width ? column.width * 7 + 5 : undefined, hd: column.hidden ? 1 : 0 }; });
+      ws.columns?.forEach((column, c) => { if (column.width || column.hidden) sheet.columnData[c] = { w: column.width ? column.width * 7 + 5 : undefined, hd: column.hidden ? 1 : 0 }; });
       for (const address of ws.model.merges ?? []) {
         const [start, end = start] = address.split(':');
         const first = ws.getCell(start), last = ws.getCell(end);
@@ -127,8 +140,10 @@ export async function importXlsx(bytes: ArrayBuffer, name: string): Promise<Resu
       const view = ws.views?.find(v => v.state === 'frozen');
       if (view?.state === 'frozen') sheet.freeze = { startRow: view.ySplit || -1, startColumn: view.xSplit || -1, xSplit: view.xSplit ?? 0, ySplit: view.ySplit ?? 0 };
     });
-    const omittedTables = loadDataTables(book, dataTables.tables);
+    const omittedTables = loadDataTables(book, dataTables);
     if (omittedTables) warnings.push(`${omittedTables} what-if data table(s) have unsupported inputs or layouts. Their saved results remain in the worksheet cells.`);
+    const omittedScenarios = await readExcelScenarios(source.zip, book, scenarioParts);
+    if (omittedScenarios) warnings.push(`${omittedScenarios} scenario(s) with unsupported input references or properties were omitted.`);
     const omittedNames = loadDefinedNames(book, source.names);
     if (omittedNames) warnings.push(`${omittedNames} defined name(s) with invalid or duplicate definitions were omitted.`);
     if (book.sheetOrder.every(id => book.sheets[id].hidden)) book.sheets[book.sheetOrder[0]].hidden = 0;
@@ -187,7 +202,8 @@ export async function exportXlsx(workbook: IWorkbookData, vba?: VbaProject, pivo
   }
   const withNames = await writeDefinedNames(await excel.xlsx.writeBuffer() as unknown as ArrayBuffer, book);
   const withPivots = await writeExcelPivots(withNames, plans);
-  const bytes = await writeDataTables(withPivots, book);
+  const withTables = await writeDataTables(withPivots, book);
+  const bytes = await writeExcelScenarios(withTables, book);
   return vba ? writeVbaProject(bytes, book, vba) : bytes;
 }
 

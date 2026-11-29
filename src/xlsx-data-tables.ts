@@ -7,7 +7,7 @@ import { cellReference, isPartTag, parseRange, readPart, reference, scanXml, wor
 // A temporary ordinary formula lets ExcelJS serialize the cached result with the correct XML type.
 export const dataTablePlaceholder = '0';
 
-type ExcelTable = { address: string; attributes: XmlTag['tag']['attributes'] };
+export type ExcelTable = { address: string; attributes: XmlTag['tag']['attributes'] };
 type XmlEdit = { start: number; end: number; text: string };
 
 function applyEdits(xml: string, edits: XmlEdit[]) {
@@ -36,27 +36,16 @@ function formulaElements(xml: string, handle: (entry: XmlTag, end: number, addre
   });
 }
 
-/** ExcelJS does not model native data table formulas. Remove those elements before it reads the cached values. */
-export async function extractDataTables(bytes: ArrayBuffer, zip: JSZip) {
-  const tables = new Map<string, ExcelTable[]>();
-  for (const { name, path } of await worksheetParts(zip)) {
-    const xml = await readPart(zip, path);
-    if (!xml.includes('dataTable')) continue;
-    const edits: XmlEdit[] = [];
-    const entries: ExcelTable[] = [];
-    formulaElements(xml, (entry, end, address) => {
-      if (entry.tag.attributes.t?.value !== 'dataTable') return;
-      entries.push({ address, attributes: entry.tag.attributes });
-      edits.push({ start: entry.start, end, text: '' });
-    });
-    if (!entries.length) continue;
-    tables.set(name, entries);
-    zip.file(path, applyEdits(xml, edits));
-  }
-  return {
-    tables,
-    bytes: tables.size ? await zip.generateAsync({ type: 'arraybuffer', compression: 'DEFLATE' }) : bytes,
-  };
+/** Keep cached values in the worksheet stream sent to ExcelJS. */
+export function extractDataTableFormulas(xml: string) {
+  const edits: XmlEdit[] = [];
+  const entries: ExcelTable[] = [];
+  if (xml.includes('dataTable')) formulaElements(xml, (entry, end, address) => {
+    if (entry.tag.attributes.t?.value !== 'dataTable') return;
+    entries.push({ address, attributes: entry.tag.attributes });
+    edits.push({ start: entry.start, end, text: '' });
+  });
+  return { entries, xml: edits.length ? applyEdits(xml, edits) : xml };
 }
 
 const enabled = (value?: string) => value === '1' || value === 'true';

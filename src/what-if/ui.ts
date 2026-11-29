@@ -10,6 +10,7 @@ type Controls = {
   workbook: () => FWorkbook;
   refresh: () => Promise<void>;
   revision: () => number;
+  scenarios: () => void | Promise<void>;
   $: <T extends HTMLElement = HTMLElement>(selector: string) => T;
   action: (selector: string, handler: () => void | Promise<void>) => void;
   panel: (title: string, body: string) => void;
@@ -36,12 +37,14 @@ export function showWhatIf(ui: Controls) {
     <p>Find the input that brings a formula to a specified result.</p>
     <button id="what-if-table" class="quiet full">Data table from selection</button>
     <p>Compare formula results across a list or grid of trial values.</p>
+    <button id="what-if-scenarios" class="quiet full">Scenario Manager</button>
     ${tables.length ? '<h3>Live data tables</h3><button id="what-if-refresh" class="quiet full">Refresh data tables</button>' : ''}
     ${tables.map(({ request }, index) => `<div class="pivot-actions">
       <button id="what-if-select-${index}" class="quiet">${ui.escape(activeSheet.getRange(request.range).getA1Notation())}</button>
       <button id="what-if-remove-${index}" class="quiet">Remove table</button>
     </div>`).join('')}
   `);
+  ui.action('#what-if-scenarios', ui.scenarios);
   if (tables.length) ui.action('#what-if-refresh', async () => {
     await ui.refresh();
     ui.toast('Data tables recalculated.');

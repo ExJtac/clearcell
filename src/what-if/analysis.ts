@@ -12,15 +12,20 @@ import '@univerjs/sheets/facade';
 import '@univerjs/sheets-formula/facade';
 import '@univerjs/sheets-numfmt/facade';
 import type { Scalar } from '../analytics';
-import { maxDataTableCells, tableBody } from './tables';
+import { scalarCellData } from '../worksheet-writes';
+import { maxScenarioInputs, maxScenarioSummaryCells, scenarioCellValue } from './scenarios';
+import { maxDataTableCells, tableBody, workbookDataTables } from './tables';
 import { goalSeek, type GoalSeekResult } from './seek';
 
 export type AnalysisCell = { sheetId: string; row: number; column: number };
 type GoalSeekRequest = { kind: 'goal-seek'; formula: AnalysisCell; changing: AnalysisCell; target: number };
 export type DataTableRequest = { kind: 'data-table'; sheetId: string; range: IRange; rowInput?: AnalysisCell; columnInput?: AnalysisCell };
-export type AnalysisRequest = GoalSeekRequest | DataTableRequest;
+type TrialInput = { cell: AnalysisCell; value: Scalar };
+export type ScenarioSummaryRequest = { kind: 'scenario-summary'; scenarios: TrialInput[][]; results: AnalysisCell[] };
+export type AnalysisRequest = GoalSeekRequest | DataTableRequest | ScenarioSummaryRequest;
 export type DataTableResult = { kind: 'data-table'; range: IRange; values: Scalar[][] };
-export type AnalysisResult = GoalSeekResult | DataTableResult;
+export type ScenarioSummaryResult = { kind: 'scenario-summary'; changing: AnalysisCell[]; inputs: Scalar[][]; results: Scalar[][] };
+export type AnalysisResult = GoalSeekResult | DataTableResult | ScenarioSummaryResult;
 
 export async function analyzeWorkbook(snapshot: IWorkbookData, request: AnalysisRequest): Promise<AnalysisResult> {
   // Isolate trial cells, formula calculations, permissions, and undo state from the live workbook.
@@ -53,9 +58,13 @@ export async function analyzeWorkbook(snapshot: IWorkbookData, request: Analysis
       const value = range.getValue();
       return range.getCellData()?.t === CellValueType.BOOLEAN && value !== null ? value === true || value === 1 : value ?? null;
     };
-    const initialValue = (position: AnalysisCell) => {
+    const inputCell = (position: AnalysisCell) => {
       const range = cell(position);
       if (range.getFormula() || range.isMerged()) throw new Error('Choose an unmerged input cell without a formula.');
+      return range;
+    };
+    const initialValue = (position: AnalysisCell) => {
+      inputCell(position);
       const value = valueOf(position);
       if (value !== null && (typeof value !== 'number' || !Number.isFinite(value))) throw new Error('Changing cells must contain numbers or be blank.');
       return value ?? 0;
@@ -64,13 +73,12 @@ export async function analyzeWorkbook(snapshot: IWorkbookData, request: Analysis
       if (!cell(position).getFormula()) throw new Error('Choose a worksheet cell containing a formula.');
     };
 
-    type Input = { cell: AnalysisCell; value: number };
-    async function recalculate(inputs: Input[], full = false) {
+    async function recalculate(inputs: TrialInput[], full = false) {
       const updates = new Map<string, NonNullable<ISetRangeValuesMutationParams['cellValue']>>();
       const dirtyRanges = inputs.map(({ cell, value }) => {
         const data = updates.get(cell.sheetId) ?? {};
         updates.set(cell.sheetId, data);
-        (data[cell.row] ??= {})[cell.column] = { v: value, t: CellValueType.NUMBER };
+        (data[cell.row] ??= {})[cell.column] = scalarCellData(value);
         return { unitId, sheetId: cell.sheetId, range: { startRow: cell.row, endRow: cell.row, startColumn: cell.column, endColumn: cell.column } };
       });
       for (const [subUnitId, cellValue] of updates) {
@@ -100,60 +108,114 @@ export async function analyzeWorkbook(snapshot: IWorkbookData, request: Analysis
       });
     }
 
-    const { sheetId, range, rowInput, columnInput } = request;
-    const lastRow = range.endRow;
-    const lastColumn = range.endColumn;
-    const rowCount = lastRow - range.startRow;
-    const columnCount = lastColumn - range.startColumn;
-    const at = (row: number, column: number) => ({ sheetId, row, column });
-    if ((!rowInput && !columnInput) || rowCount < 1 || columnCount < 1 || rowCount * columnCount > maxDataTableCells) {
-      throw new Error(`Select a what-if table with input headers and up to ${maxDataTableCells} result cells.`);
-    }
-    for (const position of [rowInput, columnInput]) {
-      if (!position) continue;
-      if (position.sheetId === sheetId && position.row >= range.startRow && position.row <= range.endRow
-        && position.column >= range.startColumn && position.column <= range.endColumn) {
-        throw new Error('Select changing cells outside the data table.');
+    if (request.kind === 'scenario-summary') {
+      const { scenarios, results } = request;
+      if (!scenarios.length || scenarios.some(inputs => !inputs.length || inputs.length > maxScenarioInputs)
+        || results.length > maxScenarioSummaryCells) throw new Error('The scenario summary contains an invalid selection.');
+      const key = ({ sheetId, row, column }: AnalysisCell) => JSON.stringify([sheetId, row, column]);
+      const originals = new Map<string, TrialInput>();
+      for (const inputs of scenarios) {
+        for (const trial of inputs) {
+          const id = key(trial.cell);
+          if (!originals.has(id)) originals.set(id, { cell: trial.cell, value: scenarioCellValue(inputCell(trial.cell).getCellData()) });
+        }
       }
-      initialValue(position);
-    }
-    if (rowInput && columnInput && rowInput.sheetId === columnInput.sheetId
-      && rowInput.row === columnInput.row && rowInput.column === columnInput.column) throw new Error('Use different changing cells for the two inputs.');
+      const liveTables = results.length ? workbookDataTables(snapshot) : [];
+      async function recalculateLiveTables() {
+        if (!liveTables.length) return;
+        for (let pass = 0; pass <= liveTables.length; pass++) {
+          let changed = false;
+          for (const { request } of liveTables) {
+            const restore = [request.rowInput, request.columnInput]
+              .flatMap(cell => cell ? [{ cell, value: valueOf(cell) }] : []);
+            const table = await evaluateDataTable(request);
+            const writes = table.values.flatMap((row, r) => row.flatMap((value, c) => {
+              const cell = { sheetId: request.sheetId, row: table.range.startRow + r, column: table.range.startColumn + c };
+              return value === valueOf(cell) ? [] : [{ cell, value }];
+            }));
+            changed ||= writes.length > 0;
+            await recalculate([...restore, ...writes]);
+          }
+          if (!changed || liveTables.length === 1) return;
+        }
+        throw new Error('The workbook data tables did not settle while calculating the scenarios.');
+      }
 
-    const numberAt = (position: AnalysisCell): number => {
-      const value = valueOf(position);
-      if (typeof value !== 'number' || !Number.isFinite(value)) throw new Error('Enter numeric trial values in the data table headers.');
-      return value;
-    };
-    const rows = Array.from({ length: rowCount }, (_, i) => range.startRow + 1 + i);
-    const columns = Array.from({ length: columnCount }, (_, i) => range.startColumn + 1 + i);
-    const x = rowInput ? columns.map(column => numberAt(at(range.startRow, column))) : [];
-    const y = columnInput ? rows.map(row => numberAt(at(row, range.startColumn))) : [];
-    const result: Scalar[][] = rows.map(() => Array<Scalar>(columnCount).fill(null));
-
-    if (rowInput && columnInput) {
-      const target = at(range.startRow, range.startColumn);
-      formulaCell(target);
-      for (const [r, vertical] of y.entries()) for (const [c, horizontal] of x.entries()) {
-        await recalculate([{ cell: rowInput, value: horizontal }, { cell: columnInput, value: vertical }]);
-        result[r][c] = valueOf(target);
+      const changing = [...originals.values()].map(trial => trial.cell);
+      const inputColumns = [[...originals.values()].map(trial => trial.value)];
+      await recalculateLiveTables();
+      const resultColumns = [results.map(valueOf)];
+      let previous: TrialInput[] = [];
+      for (const trials of scenarios) {
+        const current = new Map(trials.map(trial => [key(trial.cell), trial]));
+        const restored = previous.filter(trial => !current.has(key(trial.cell))).map(trial => originals.get(key(trial.cell))!);
+        await recalculate([...restored, ...trials]);
+        await recalculateLiveTables();
+        inputColumns.push([...originals.entries()].map(([id, initial]) => current.has(id) ? current.get(id)!.value : initial.value));
+        resultColumns.push(results.map(valueOf));
+        previous = trials;
       }
-    } else if (columnInput) {
-      const targets = columns.map(column => at(range.startRow, column));
-      targets.forEach(formulaCell);
-      for (const [r, vertical] of y.entries()) {
-        await recalculate([{ cell: columnInput, value: vertical }]);
-        result[r] = targets.map(valueOf);
-      }
-    } else if (rowInput) {
-      const targets = rows.map(row => at(row, range.startColumn));
-      targets.forEach(formulaCell);
-      for (const [c, horizontal] of x.entries()) {
-        await recalculate([{ cell: rowInput, value: horizontal }]);
-        targets.forEach((target, r) => { result[r][c] = valueOf(target); });
-      }
+      return { kind: 'scenario-summary', changing, inputs: inputColumns, results: resultColumns };
     }
-    return { kind: 'data-table', range: tableBody(range), values: result };
+
+    return await evaluateDataTable(request);
+
+    async function evaluateDataTable(request: DataTableRequest): Promise<DataTableResult> {
+      const { sheetId, range, rowInput, columnInput } = request;
+      const lastRow = range.endRow;
+      const lastColumn = range.endColumn;
+      const rowCount = lastRow - range.startRow;
+      const columnCount = lastColumn - range.startColumn;
+      const at = (row: number, column: number) => ({ sheetId, row, column });
+      if ((!rowInput && !columnInput) || rowCount < 1 || columnCount < 1 || rowCount * columnCount > maxDataTableCells) {
+        throw new Error(`Select a what-if table with input headers and up to ${maxDataTableCells} result cells.`);
+      }
+      for (const position of [rowInput, columnInput]) {
+        if (!position) continue;
+        if (position.sheetId === sheetId && position.row >= range.startRow && position.row <= range.endRow
+          && position.column >= range.startColumn && position.column <= range.endColumn) {
+          throw new Error('Select changing cells outside the data table.');
+        }
+        initialValue(position);
+      }
+      if (rowInput && columnInput && rowInput.sheetId === columnInput.sheetId
+        && rowInput.row === columnInput.row && rowInput.column === columnInput.column) throw new Error('Use different changing cells for the two inputs.');
+
+      const numberAt = (position: AnalysisCell): number => {
+        const value = valueOf(position);
+        if (typeof value !== 'number' || !Number.isFinite(value)) throw new Error('Enter numeric trial values in the data table headers.');
+        return value;
+      };
+      const rows = Array.from({ length: rowCount }, (_, i) => range.startRow + 1 + i);
+      const columns = Array.from({ length: columnCount }, (_, i) => range.startColumn + 1 + i);
+      const x = rowInput ? columns.map(column => numberAt(at(range.startRow, column))) : [];
+      const y = columnInput ? rows.map(row => numberAt(at(row, range.startColumn))) : [];
+      const result: Scalar[][] = rows.map(() => Array<Scalar>(columnCount).fill(null));
+
+      if (rowInput && columnInput) {
+        const target = at(range.startRow, range.startColumn);
+        formulaCell(target);
+        for (const [r, vertical] of y.entries()) for (const [c, horizontal] of x.entries()) {
+          await recalculate([{ cell: rowInput, value: horizontal }, { cell: columnInput, value: vertical }]);
+          result[r][c] = valueOf(target);
+        }
+      } else if (columnInput) {
+        const targets = columns.map(column => at(range.startRow, column));
+        targets.forEach(formulaCell);
+        for (const [r, vertical] of y.entries()) {
+          await recalculate([{ cell: columnInput, value: vertical }]);
+          result[r] = targets.map(valueOf);
+        }
+      } else if (rowInput) {
+        const targets = rows.map(row => at(row, range.startColumn));
+        targets.forEach(formulaCell);
+        for (const [c, horizontal] of x.entries()) {
+          await recalculate([{ cell: rowInput, value: horizontal }]);
+          targets.forEach((target, r) => { result[r][c] = valueOf(target); });
+        }
+      }
+      return { kind: 'data-table', range: tableBody(range), values: result };
+    }
   } finally {
     engine.dispose();
   }

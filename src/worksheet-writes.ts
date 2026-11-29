@@ -8,6 +8,15 @@ export type WorksheetWrite = { row: number; column: number } & ({ kind: 'value';
 
 export type WorksheetEdit = WorksheetWrite | { row: number; column: number; kind: 'custom'; custom: ICellData['custom'] };
 
+export function scalarCellData(value: Scalar): Pick<ICellData, 'v' | 't'> {
+  return {
+    v: value,
+    t: typeof value === 'number' ? CellValueType.NUMBER
+      : typeof value === 'boolean' ? CellValueType.BOOLEAN
+      : typeof value === 'string' ? CellValueType.STRING : null,
+  };
+}
+
 export function applyWorksheetWrites(api: FUniver, sheet: FWorksheet, writes: WorksheetEdit[]): boolean {
   if (!writes.length) return true;
 
@@ -28,10 +37,7 @@ export function applyWorksheetWrites(api: FUniver, sheet: FWorksheet, writes: Wo
       : {
         ...(write.custom === undefined ? {} : { custom: write.custom }),
         f: null,
-        v: write.value,
-        t: typeof write.value === 'number' ? CellValueType.NUMBER
-          : typeof write.value === 'boolean' ? CellValueType.BOOLEAN
-          : typeof write.value === 'string' ? CellValueType.STRING : null,
+        ...scalarCellData(write.value),
       };
     (value[row] ??= {})[column] = { ...cell, p: null, si: null, ref: null, xf: null };
   }

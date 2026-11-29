@@ -1,7 +1,8 @@
-import { CellValueType, CommandType, type ICellData } from '@univerjs/core';
+import { CommandType, type ICellData } from '@univerjs/core';
 import type { FUniver } from '@univerjs/core/facade';
 import { SetRangeValuesMutation, type ISetRangeValuesMutationParams } from '@univerjs/sheets';
 import type { FWorkbook } from '@univerjs/sheets/facade';
+import { scalarCellData } from '../worksheet-writes';
 import { runAnalysis } from './client';
 import { hasDataTableMarker, workbookDataTables } from './tables';
 
@@ -42,10 +43,9 @@ export function watchDataTables(api: FUniver, book: FWorkbook, reportError: (err
             const rowIndex = result.range.startRow + r;
             const columnIndex = result.range.startColumn + c;
             const current = sheet.cellData?.[rowIndex]?.[columnIndex];
-            const type = typeof value === 'number' ? CellValueType.NUMBER : typeof value === 'boolean' ? CellValueType.BOOLEAN
-              : typeof value === 'string' ? CellValueType.STRING : null;
-            if ((current?.v ?? null) === value && (current?.t ?? null) === type) continue;
-            (cellValue[rowIndex] ??= {})[columnIndex] = { v: value, t: type };
+            const data = scalarCellData(value);
+            if ((current?.v ?? null) === value && (current?.t ?? null) === data.t) continue;
+            (cellValue[rowIndex] ??= {})[columnIndex] = data;
           }
         }
         if (Object.keys(cellValue).length && !api.syncExecuteCommand<ISetRangeValuesMutationParams>(
