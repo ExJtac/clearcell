@@ -44,7 +44,7 @@ import { queryNumberFormatKey, queryOutputMetadata, refreshQueryOutput, type Que
 import { bindPivotDateFilters, bindPivotFilters, bindPivotLabelFilters, bindPivotValueFilters } from './pivot-filters-ui';
 import { maxPivotFormulaLength } from './pivot-calculations';
 import { pivotDateFieldFormats } from './pivot-dates';
-import { excelTextCellType } from './formulas/xlsx-errors';
+import { excelCellError, excelTextCellType, setExcelCellError } from './formulas/xlsx-errors';
 import { aggregates, buildPivot, maxPivotMeasures, pivotColumnFields, pivotItems, pivotMeasureNames, pivotRowFields, pivotSubtotalFunctions, summarizePivot, type Aggregate, type PivotMeasure, type PivotSpec, type PivotSubtotal } from './pivot';
 import { hasPivotDisplayBaseField, isPivotComparisonDisplay, isPivotResultError, isPivotValueDisplay, pivotDisplayNumberFormat, pivotValueDisplays, type PivotBaseItem } from './pivot-values';
 import { maxQueryFileBytes } from './queries/files';
@@ -272,11 +272,21 @@ function sourceRange(sheetId: string, range: IRange) {
 function rangeValues(sheetId: string, range: IRange): Scalar[][] {
   return sourceRange(sheetId, range).getValues().map(row => row.map(value => value ?? null));
 }
-function typedValues(source: ReturnType<typeof sourceRange>): Scalar[][] {
+function typedValues(source: ReturnType<typeof sourceRange>, errors?: Map<Scalar[], Map<number, string>>): Scalar[][] {
   const cells = source.getCellDatas();
-  return source.getValues().map((row, r) => row.map((value, c) =>
-    cells[r][c]?.t === CellValueType.BOOLEAN && value !== null ? value === true || value === 1 : value ?? null
-  ));
+  return source.getValues().map((row, r) => {
+    let rowErrors: Map<number, string> | undefined;
+    const values = row.map((value, c) => {
+      const cell = cells[r][c];
+      if (errors && cell && typeof value === 'string' && value.startsWith('#') && !cell.p?.body?.dataStream) {
+        const error = excelCellError(cell, value);
+        if (error) (rowErrors ??= new Map()).set(c, error.error);
+      }
+      return cell?.t === CellValueType.BOOLEAN && value !== null ? value === true || value === 1 : value ?? null;
+    });
+    if (rowErrors) errors?.set(values, rowErrors);
+    return values;
+  });
 }
 
 function typedRangeValues(sheetId: string, range: IRange): Scalar[][] {
@@ -285,10 +295,11 @@ function typedRangeValues(sheetId: string, range: IRange): Scalar[][] {
 
 function pivotSourceData(pivot: PivotSpec, fields?: number[]) {
   const range = sourceRange(pivot.sheetId, pivot.range);
-  const rows = typedValues(range);
-  if (fields?.length === 0) return { rows, displayed: new Map<number, string>(), dateFields: new Set<number>() };
+  const errors = new Map<Scalar[], Map<number, string>>();
+  const rows = typedValues(range, errors);
+  if (fields?.length === 0) return { rows, errors, displayed: new Map<number, string>(), dateFields: new Set<number>() };
   const numberFormats = range.getNumberFormats();
-  return { rows, ...pivotDateFieldFormats(rows, (row, column) => numberFormats[row]?.[column], fields) };
+  return { rows, errors, ...pivotDateFieldFormats(rows, (row, column) => numberFormats[row]?.[column], fields) };
 }
 
 function selected() {
@@ -299,8 +310,8 @@ function selected() {
 }
 
 type OutputOptions = { hasHeader?: boolean; linkedQueryId?: string; numberFormat?: QueryOutput['numberFormat'];
-  textType?: (value: string, row: number, column: number) => CellValueType };
-function addOutput(name: string, rows: Scalar[][], { hasHeader = true, linkedQueryId, numberFormat, textType }: OutputOptions = {}) {
+  writeTextCell?: (cell: ICellData, value: string, row: number, column: number) => void };
+function addOutput(name: string, rows: Scalar[][], { hasHeader = true, linkedQueryId, numberFormat, writeTextCell }: OutputOptions = {}) {
   if (!rows.length || !rows[0].length) throw new Error('No output rows.');
   const book = workbook();
   const names = new Set(book.getSheets().map(sheet => sheet.getSheetName().toLowerCase()));
@@ -315,7 +326,7 @@ function addOutput(name: string, rows: Scalar[][], { hasHeader = true, linkedQue
     row.forEach((value, c) => {
       if (value === null) return;
       const t = typeof value === 'number' ? CellValueType.NUMBER
-        : typeof value === 'boolean' ? CellValueType.BOOLEAN : textType?.(value, r, c) ?? CellValueType.STRING;
+        : typeof value === 'boolean' ? CellValueType.BOOLEAN : CellValueType.STRING;
       const format = typeof value === 'number' ? numberFormat?.(r, c) : undefined;
       const style = hasHeader && r === 0 ? { bl: 1 as const } : format ? { n: { pattern: format } } : undefined;
       cells[c] = {
@@ -323,6 +334,7 @@ function addOutput(name: string, rows: Scalar[][], { hasHeader = true, linkedQue
         ...(style ? { s: style } : {}),
         ...(format && linkedQueryId ? { custom: { [queryNumberFormatKey]: format } } : {}),
       };
+      if (typeof value === 'string') writeTextCell?.(cells[c], value, r, c);
     });
     cellData[r] = cells;
   });
@@ -789,9 +801,9 @@ function showPivots(activeId?: string) {
   const preview = $('#pivot-preview');
   try {
     const formatFields = [...pivotRowFields(active), ...pivotColumnFields(active)];
-    const { rows: source, displayed } = pivotSourceData(active, formatFields);
+    const { rows: source, displayed, errors } = pivotSourceData(active, formatFields);
     const dateSystem = workbook().getWorkbook().getDateSystem();
-    const { output: rows, numberFormat } = summarizePivot(source, active, dateSystem, undefined, displayed);
+    const { output: rows, numberFormat } = summarizePivot(source, active, dateSystem, undefined, { dateFormats: displayed, errors });
     const cell = (tag: 'th' | 'td', value: Scalar) => `<${tag}>${escape(value ?? '')}</${tag}>`;
     const display = (value: Scalar, row: number, column: number) => {
       const format = numberFormat(row, column);
@@ -807,12 +819,14 @@ function showPivots(activeId?: string) {
       <button id="pivot-copy" class="quiet full">Copy to new sheet</button>
     `;
     action('#pivot-copy', () => {
-      const { rows, displayed } = pivotSourceData(active, formatFields);
-      const { output, numberFormat, measureAt } = summarizePivot(rows, active, dateSystem, undefined, displayed);
+      const { rows, displayed, errors } = pivotSourceData(active, formatFields);
+      const { output, numberFormat, measureAt } = summarizePivot(rows, active, dateSystem, undefined, { dateFormats: displayed, errors });
       addOutput('Pivot', output, {
         numberFormat,
-        textType: (value, row, column) => active.errorCaption === undefined && measureAt(row, column) && isPivotResultError(value)
-          ? CellValueType.STRING : excelTextCellType(value),
+        writeTextCell: (cell, value, row, column) => {
+          if (active.errorCaption === undefined && measureAt(row, column) && isPivotResultError(value)) setExcelCellError(cell, value);
+          else cell.t = excelTextCellType(value);
+        },
       });
       toast('Pivot results copied to a new worksheet.');
     });

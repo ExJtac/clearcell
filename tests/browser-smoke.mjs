@@ -254,6 +254,35 @@ async function testPivotFilter(page) {
   assert.equal(await east.getByRole('cell').nth(1).textContent(), '100');
 }
 
+async function testPivotSourceErrors(page) {
+  const rows = [['Group', 'Units', 'Price'], ['East', '#VALUE!', 10], ['East', '#VALUE!', '#DIV/0!'],
+    ['East', 5, 20], ['West', 4, 8]];
+  const cellData = Object.fromEntries(rows.map((row, r) => [r, Object.fromEntries(row.map((v, c) => [c, {
+    v, t: typeof v === 'number' ? CellValueType.NUMBER : r === 2 && c === 1 ? CellValueType.FORCE_STRING : CellValueType.STRING,
+  }]))]));
+  const source = {
+    format: 'clearcell', version: 1, updatedAt: new Date().toISOString(), warnings: [], charts: [],
+    workbook: {
+      id: 'pivot-source-errors', name: 'Pivot errors', appVersion: '1.6.2', locale: 'enUS', sheetOrder: ['source'],
+      styles: {}, sheets: { source: { id: 'source', name: 'Source', rowCount: 1000, columnCount: 52, cellData } },
+    },
+    pivots: [{ id: 'source-errors', title: 'Source errors', sheetId: 'source',
+      range: { startRow: 0, endRow: 4, startColumn: 0, endColumn: 2 },
+      rowField: 0, columnField: null, valueField: 1, aggregate: 'countNums', totals: true,
+      additionalMeasures: [{ field: 1, aggregate: 'count' }, { field: 2, aggregate: 'average' }, { field: 1, aggregate: 'sum' }],
+    }],
+  };
+  await page.locator('#file').setInputFiles({ name: 'Pivot-errors.clearcell', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify(source)) });
+  await page.waitForFunction(() => document.querySelector('#document-name').value === 'Pivot errors');
+  await waitForCell(page, 1, 1, '#VALUE!', 'Pivot errors', false, undefined, CellValueType.STRING);
+  await page.locator('#pivot').click();
+  const preview = page.locator('#pivot-preview table');
+  await preview.getByRole('row', { name: 'East 1 3 #DIV/0! #VALUE!', exact: true }).waitFor();
+  await preview.getByRole('row', { name: 'Grand total #VALUE! #VALUE! #DIV/0! #VALUE!', exact: true }).waitFor();
+  await page.locator('#pivot-copy').click();
+  await waitForCell(page, 1, 3, '#DIV/0!', 'Pivot errors', true, undefined, CellValueType.STRING);
+}
+
 async function openSpreadsheet(browser, url) {
   const page = await browser.newPage({ viewport: { width: 1440, height: 940 } });
   page.setDefaultTimeout(20_000);
@@ -489,6 +518,7 @@ async function testBrowser(browser, url, endpoint, source, arraySource, projectB
 
   const pivotPage = await openSpreadsheet(browser, url);
   await testPivotFilter(pivotPage);
+  await testPivotSourceErrors(pivotPage);
   await pivotPage.close();
 
   const queryPage = await openSpreadsheet(browser, url);

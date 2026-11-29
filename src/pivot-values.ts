@@ -67,8 +67,7 @@ export function pivotDisplayNumberFormat(display?: PivotValueDisplay) {
   if (!display || display === 'runTotal' || display === 'rankAscending' || display === 'rankDescending' || display === 'difference') return undefined;
   return display === 'index' ? pivotIndexFormat : pivotPercentFormat;
 }
-export const isPivotResultError = (value: unknown): value is '#DIV/0!' | '#NUM!' | '#N/A' | '#NULL!' =>
-  value === '#DIV/0!' || value === '#NUM!' || value === '#N/A' || value === '#NULL!';
+export const isPivotResultError = (value: unknown): value is string => typeof value === 'string' && value.startsWith('#');
 
 export function comparePivotBaseValue(value: Scalar, base: Scalar, display: PivotComparisonDisplay): Scalar {
   if (isPivotResultError(base)) return base;

@@ -75,6 +75,9 @@ export type PivotSpec = PivotLayout & {
   destination?: { sheetId: string; range: IRange; filterRange?: IRange };
 };
 
+export type PivotSourceErrors = ReadonlyMap<Scalar[], ReadonlyMap<number, string>>;
+export type PivotSourceMetadata = { dateFormats?: ReadonlyMap<number, string>; errors?: PivotSourceErrors };
+type SourceError = { code: string; order: number };
 type Accumulator = {
   count: number;
   numbers: number;
@@ -82,6 +85,7 @@ type Accumulator = {
   min: number;
   max: number;
   product?: number;
+  firstError?: SourceError;
   moments?: { mean: number; squaredDeviations: number };
 };
 
@@ -102,8 +106,12 @@ function multiply(left: number, right: number) {
   return left === 0 || right === 0 ? 0 : left * right;
 }
 
-function accumulate(acc: Accumulator, value: Scalar) {
+function accumulate(acc: Accumulator, value: Scalar, error?: SourceError) {
   if (value !== null && value !== '') acc.count++;
+  if (error) {
+    acc.firstError ??= error;
+    return;
+  }
   if (typeof value !== 'number' || !Number.isFinite(value)) return;
   acc.numbers++;
   acc.sum += value;
@@ -117,8 +125,11 @@ function accumulate(acc: Accumulator, value: Scalar) {
   }
 }
 
-function result(acc: Accumulator | undefined, aggregate: Aggregate): Scalar {
+const countsValues = (aggregate: Aggregate) => aggregate === 'count' || aggregate === 'countNums';
+
+function result(acc: Accumulator | undefined, aggregate: Aggregate, showCountErrors = false): Scalar {
   if (!acc) return null;
+  if (acc.firstError && (showCountErrors || !countsValues(aggregate))) return acc.firstError.code;
   if (aggregate === 'count' || aggregate === 'sum') return acc[aggregate];
   if (aggregate === 'countNums') return acc.numbers;
   if (aggregate === 'product') return !acc.numbers ? 0 : Number.isFinite(acc.product) ? acc.product! : '#NUM!';
@@ -291,8 +302,8 @@ export function selectedPivotItems(filter: PivotReportFilter): (value: Scalar) =
 }
 
 /** Pivot totals aggregate source records, including for averages and extrema. */
-export function buildPivot(rows: readonly Scalar[][], layout: PivotLayout, dateSystem?: DateSystem, today?: Date): Scalar[][] {
-  return summarizePivot(rows, layout, dateSystem, today).output;
+export function buildPivot(rows: readonly Scalar[][], layout: PivotLayout, dateSystem?: DateSystem, today?: Date, source?: PivotSourceMetadata): Scalar[][] {
+  return summarizePivot(rows, layout, dateSystem, today, source).output;
 }
 
 type AxisGroup = {
@@ -367,6 +378,7 @@ function mergeAccumulators(target: Accumulator[], values: Accumulator[]) {
 }
 
 function mergeAccumulator(target: Accumulator, value: Accumulator) {
+  if (value.firstError && (!target.firstError || value.firstError.order < target.firstError.order)) target.firstError = value.firstError;
   if (target.product !== undefined && value.product !== undefined) target.product = multiply(target.product, value.product);
   if (target.moments && value.moments && value.numbers) {
     const combined = target.numbers + value.numbers;
@@ -384,27 +396,33 @@ function mergeAccumulator(target: Accumulator, value: Accumulator) {
 
 type MeasurePlan = { fields: readonly number[]; aggregate: Aggregate; calculation?: ReturnType<typeof compilePivotCalculations>[number] };
 
-function readMeasure(plan: MeasurePlan, source: Accumulator[], positions: readonly number[], subtotal?: Aggregate): Scalar {
-  if (!plan.calculation) return result(source[positions[0]], subtotal ?? plan.aggregate);
+function readMeasure(plan: MeasurePlan, source: Accumulator[], positions: readonly number[], subtotal?: Aggregate, showCountErrors = false): Scalar {
+  if (!plan.calculation) return result(source[positions[0]], subtotal ?? plan.aggregate, showCountErrors);
   if (subtotal) return null;
-  const { calculation } = plan;
-  return calculation.evaluate(field => source[positions[plan.fields.indexOf(field)]].sum);
+  return plan.calculation.evaluate(field => {
+    const value = source[positions[plan.fields.indexOf(field)]];
+    return value.firstError?.code ?? value.sum;
+  });
 }
 
-function filterPivotValues(rows: readonly Scalar[][], rule: PivotValueFilter, axis: number[], measure: MeasurePlan) {
+function filterPivotValues(rows: readonly Scalar[][], rule: PivotValueFilter, axis: number[], measure: MeasurePlan, errors?: PivotSourceErrors) {
   const parents = axis.slice(0, axis.indexOf(rule.field));
   const parentKey = (row: Scalar[]) => parents.length ? JSON.stringify(parents.map(field => pivotCategory(row[field]))) : '';
   const groups = new Map<string, Map<Scalar, Accumulator[]>>();
   const functions = [measure.aggregate];
   const positions = measure.fields.map((_, index) => index);
-  for (const row of rows) {
+  for (const [order, row] of rows.entries()) {
     const parent = parentKey(row);
     let siblings = groups.get(parent);
     if (!siblings) groups.set(parent, siblings = new Map());
     const item = pivotCategory(row[rule.field]);
     let acc = siblings.get(item);
     if (!acc) siblings.set(item, acc = measure.fields.map(() => empty(functions)));
-    measure.fields.forEach((field, index) => accumulate(acc[index], row[field] ?? null));
+    const sourceErrors = errors?.get(row);
+    measure.fields.forEach((field, index) => {
+      const code = sourceErrors?.get(field);
+      accumulate(acc[index], row[field] ?? null, code ? { code, order } : undefined);
+    });
   }
   const allowed = new Map<string, Set<Scalar>>();
   for (const [parent, siblings] of groups) {
@@ -533,7 +551,7 @@ function axisMeasureItems<T extends AxisGroup>(groups: T[], position: number | u
 }
 
 export function summarizePivot(rows: readonly Scalar[][], layout: PivotLayout, dateSystem = DateSystem.Date1900, today = new Date(),
-  sourceDateFormats?: ReadonlyMap<number, string>) {
+  source?: PivotSourceMetadata) {
   const header = rows[0];
   if (!header || !isPivotLayout(layout, header.length)) throw new Error('Choose valid pivot fields.');
   const measures = pivotMeasures(layout);
@@ -570,7 +588,7 @@ export function summarizePivot(rows: readonly Scalar[][], layout: PivotLayout, d
   const pages = (layout.reportFilters ?? []).map(filter => ({ field: filter.field, includes: selectedPivotItems(filter) }));
   const labels = (layout.labelFilters ?? []).map(filter => ({ field: filter.field, includes: selectedPivotLabel(filter) }));
   const dates = (layout.dateFilters ?? []).map(filter => ({ field: filter.field, includes: selectedPivotDate(filter, dateSystem, today) }));
-  const dateFormats = new Map(sourceDateFormats);
+  const dateFormats = new Map(source?.dateFormats);
   for (const { field } of dates) dateFormats.set(field, pivotCalendarFormat);
   const visible = (row: Scalar[]) => !row.every(value => value === null || value === '')
     && !labels.some(rule => !rule.includes(row[rule.field]))
@@ -588,7 +606,7 @@ export function summarizePivot(rows: readonly Scalar[][], layout: PivotLayout, d
     input = rows.slice(1).filter(visible);
     for (const rule of valueFilters) {
       const axis = rowFields.includes(rule.field) ? rowFields : columnFields;
-      input = filterPivotValues(input, rule, axis, measurePlans[rule.measure]);
+      input = filterPivotValues(input, rule, axis, measurePlans[rule.measure], source?.errors);
     }
   }
   for (let index = valueFilters.length ? 0 : 1; index < input.length; index++) {
@@ -618,12 +636,15 @@ export function summarizePivot(rows: readonly Scalar[][], layout: PivotLayout, d
       column = axisGroup(columnPath, columnOrder, newAccumulators());
       columns.set(columnKey, column);
     }
-    for (const [index, field] of valueFields.entries()) {
+    const sourceErrors = source?.errors?.get(row);
+    for (const [offset, field] of valueFields.entries()) {
       const value = row[field] ?? null;
-      accumulate(cell[index], value);
-      accumulate(column.totals[index], value);
-      accumulate(group.totals[index], value);
-      accumulate(grand[index], value);
+      const code = sourceErrors?.get(field);
+      const error = code ? { code, order: index } : undefined;
+      accumulate(cell[offset], value, error);
+      accumulate(column.totals[offset], value, error);
+      accumulate(group.totals[offset], value, error);
+      accumulate(grand[offset], value, error);
     }
   }
 
@@ -698,15 +719,18 @@ export function summarizePivot(rows: readonly Scalar[][], layout: PivotLayout, d
     (_key, group, columnKey: string | undefined) => columnKey === undefined ? group.totals : group.cells.get(columnKey));
   const columnAncestors = pivotAncestorTotals(columns, newAccumulators,
     (key, group, row: RowGroup | undefined) => row ? row.cells.get(key) : group.totals);
+  const errorsInOtherSummaries = measurePlans.some((plan, index) =>
+    !countsValues(plan.aggregate) && measureIndexes[index].some(offset => grand[offset].firstError));
   const renderValues = (row: RowGroup | undefined, col: ColumnGroup | undefined, measure?: number) => {
     const rowTotals = row?.totals ?? grand;
     const colTotals = col?.totals ?? grand;
     const cell = row ? col ? row.cells.get(col.key) : row.totals : colTotals;
+    const showCountErrors = errorsInOtherSummaries && (!row || !col || Boolean(row.subtotal || col.subtotal));
     const render = (index: number) => {
       const { display, baseField } = measures[index];
       const plan = measurePlans[index];
       const subtotal = row?.subtotalAggregate ?? col?.subtotalAggregate;
-      const read = (accumulators: Accumulator[] | undefined) => accumulators ? readMeasure(plan, accumulators, measureIndexes[index], subtotal) : null;
+      const read = (accumulators: Accumulator[] | undefined) => accumulators ? readMeasure(plan, accumulators, measureIndexes[index], subtotal, showCountErrors) : null;
       const value = read(cell);
       if (isPivotParentDisplay(display)) {
         const rowBase = baseField === undefined ? -1 : rowFields.indexOf(baseField);
@@ -745,6 +769,7 @@ export function summarizePivot(rows: readonly Scalar[][], layout: PivotLayout, d
       }
       const from = display === 'percentOfTotal' ? grand : display === 'percentOfRow' ? rowTotals : colTotals;
       const denominator = read(from);
+      if (isPivotResultError(denominator)) return denominator;
       return typeof denominator === 'number' && denominator !== 0 ? value / denominator : '#DIV/0!';
     };
     return measure === undefined ? measures.map((_, index) => render(index)) : [render(measure)];

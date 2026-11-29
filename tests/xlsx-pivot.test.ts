@@ -1,4 +1,4 @@
-import { DateSystem, numfmt } from '@univerjs/core';
+import { CellValueType, DateSystem, numfmt } from '@univerjs/core';
 import ExcelJS from 'exceljs';
 import JSZip from 'jszip';
 import { expect, it, vi } from 'vitest';
@@ -954,6 +954,56 @@ it('evaluates calculated PivotTable fields against group sums and exchanges thei
     { name: 'Squared net', formula: 'Net^2' }, { name: 'Adjusted net', formula: "'Squared net'+Net*5%" },
   ]);
   expect(buildPivot(grid, reopened.value.pivots![0])).toEqual(output);
+});
+
+it('preserves true source errors beside matching text and applies Excel count rules to PivotTable totals', async () => {
+  const book = blankWorkbook('Pivot source errors');
+  const [sheetId] = book.sheetOrder;
+  const rows = [
+    ['Group', 'Units', 'Price'],
+    ['East', '#VALUE!', 10], ['East', '#VALUE!', '#DIV/0!'], ['East', 5, 20],
+    ['West', '#DIV/0!', 4], ['West', 4, 8], ['Plain text', '#VALUE!', 7],
+  ];
+  for (const [row, values] of rows.entries()) {
+    const cells = book.sheets[sheetId].cellData![row] ??= {};
+    for (const [column, v] of values.entries()) {
+      const isLiteral = column === 1 && (row === 2 || row === 6);
+      cells[column] = { v, t: typeof v === 'number' ? CellValueType.NUMBER : isLiteral ? CellValueType.FORCE_STRING : CellValueType.STRING };
+    }
+  }
+  const pivot: PivotSpec = {
+    id: 'pivot-errors', title: 'Error values', sheetId, rowField: 0, columnField: null, valueField: 1,
+    aggregate: 'countNums', totals: true,
+    range: { startRow: 0, endRow: rows.length - 1, startColumn: 0, endColumn: 2 },
+    additionalMeasures: [{ field: 1, aggregate: 'count' }, { field: 2, aggregate: 'average' }, { field: 1, aggregate: 'sum' }],
+  };
+  const bytes = await exportXlsx(book, undefined, [pivot]);
+  const cache = await (await JSZip.loadAsync(bytes)).file('xl/pivotCache/pivotCacheDefinition1.xml')!.async('string');
+  expect(cache).toContain('<e v="#VALUE!"/><s v="#VALUE!"/>');
+  expect(cache).toContain('<e v="#DIV/0!"/>');
+  const workbook = new ExcelJS.Workbook();
+  await workbook.xlsx.load(bytes);
+  const results = workbook.getWorksheet(pivot.title)!;
+  const values = (row: number) => Array.from({ length: 5 }, (_, column) => results.getRow(row).getCell(column + 1).value);
+  expect(values(3)).toEqual(['East', 1, 3, { error: '#DIV/0!' }, { error: '#VALUE!' }]);
+  expect(values(4)).toEqual(['West', 1, 2, 6, { error: '#DIV/0!' }]);
+  expect(values(5)).toEqual(['Plain text', 0, 1, 7, 0]);
+  expect(values(6)).toEqual(['Grand total', { error: '#VALUE!' }, { error: '#VALUE!' }, { error: '#DIV/0!' }, { error: '#VALUE!' }]);
+  const reopened = await importXlsx(bytes, 'pivot-source-errors.xlsx');
+  if (!reopened.ok) throw new Error(reopened.error);
+  const relaunch = new ExcelJS.Workbook();
+  await relaunch.xlsx.load(await exportXlsx(reopened.value.workbook, undefined, reopened.value.pivots));
+  expect(relaunch.getWorksheet(pivot.title)!.getRow(6).values).toEqual(results.getRow(6).values);
+
+  const countsOnly = new ExcelJS.Workbook();
+  await countsOnly.xlsx.load(await exportXlsx(book, undefined, [{ ...pivot, additionalMeasures: [{ field: 1, aggregate: 'count' }] }]));
+  expect(countsOnly.getWorksheet(pivot.title)!.getRow(6).values).toEqual([, 'Grand total', 2, 6]);
+
+  const hierarchy = [['Region', 'City', 'Quantity'], ['East', 'A', 2], ['East', 'B', '#DIV/0!'], ['East', 'A', '#VALUE!']];
+  const errors = new Map([[hierarchy[2], new Map([[2, '#DIV/0!']])], [hierarchy[3], new Map([[2, '#VALUE!']])]]);
+  const subtotal = buildPivot(hierarchy, { ...pivot, valueField: 2, aggregate: 'sum', additionalMeasures: undefined,
+    additionalRowFields: [1], rowSubtotals: [{ field: 0, position: 'after' }] }, undefined, undefined, { errors });
+  expect(subtotal.find(([caption]) => caption === 'East Total')).toEqual(['East Total', null, '#DIV/0!']);
 });
 
 it('moves a growing pivot to a new export sheet without overwriting adjacent workbook data', async () => {

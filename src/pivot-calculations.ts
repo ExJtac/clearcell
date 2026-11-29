@@ -3,7 +3,7 @@ import type { Scalar } from './analytics';
 export type PivotCalculatedField = { name: string; formula: string };
 export const maxPivotFormulaLength = 8192;
 
-type NumericResult = number | '#DIV/0!' | '#NUM!';
+type NumericResult = number | string;
 type Operator = '+' | '-' | '*' | '/' | '^' | '%' | 'negate';
 type Instruction = { kind: 'number'; value: number } | { kind: 'field'; index: number } | { kind: 'operator'; operator: Operator };
 type CompiledFormula = { instructions: Instruction[]; references: Set<number> };
@@ -122,12 +122,12 @@ export function compilePivotCalculations(fields: readonly PivotCalculatedField[]
   };
   return formulas.map((_, index) => ({
     sourceFields: dependencies(width + index),
-    evaluate(sourceSum: (field: number) => number): NumericResult {
+    evaluate(sourceSum: (field: number) => NumericResult): NumericResult {
       const results = new Map<number, NumericResult>();
       const valueAt = (field: number): NumericResult => {
         if (field < width) {
           const value = sourceSum(field);
-          return Number.isFinite(value) ? value : '#NUM!';
+          return typeof value === 'string' || Number.isFinite(value) ? value : '#NUM!';
         }
         const prior = results.get(field);
         if (prior !== undefined) return prior;
