@@ -2,7 +2,11 @@
 
 An independent, local-first spreadsheet workspace for the browser and Electron desktop. Clearcell is a work in progress with partial Microsoft Excel compatibility.
 
-## Run
+## Install the desktop preview
+
+Download the free desktop preview for macOS, Windows x64, or Linux x64. The release page lists the installer formats, verified platforms, and signing details. [GitHub Releases](https://github.com/ExJtac/clearcell/releases)
+
+## Build from source
 
 Use Node.js from `.nvmrc`, then:
 
@@ -20,7 +24,7 @@ npm run desktop
 
 `npm run package:desktop` creates an unpacked application for the current host. `npm run dist:desktop` creates platform installers (macOS DMG/ZIP, Windows NSIS, Linux AppImage/DEB). Build installers on their corresponding operating systems. Release signing/notarization requires the publisher's certificates and configuration; unsigned development builds are not signed releases.
 
-Run `npm run test:package` after assembling the app to verify startup, formula calculation, and autosave with an isolated profile. The **Verify browser and desktop** workflow can also create downloadable installer artifacts on demand.
+Run `npm run test:package` after assembling the app to verify startup, formula calculation, autosave, and plain and password-encrypted XLSX exchange with an isolated profile. The **Verify browser and desktop** workflow can also create downloadable installer artifacts on demand.
 
 Builds, developer caches, and desktop packages go in a per-checkout folder under the system temporary directory. Build and package commands print their output paths. Set `CLEARCELL_TEMP_DIR` to use a specific folder outside the checkout.
 
@@ -92,7 +96,7 @@ npm run install:browsers
 npm run test:browser
 ```
 
-The browser smoke test exercises formula calculation, autosave, XLSM import, execution of an embedded VBA procedure, and XLSM export in Chromium, Firefox, and WebKit. Run `npm run test:browser -- chromium firefox` to select browser engines. On Linux, `npm run install:browsers -- --with-deps` installs the required system libraries for an isolated test machine.
+The browser smoke test exercises formula calculation, autosave, Power Query local and web sources, PivotTable filters, XLSM exchange, embedded VBA, and password-encrypted Excel workbooks in Chromium, Firefox, and WebKit. Run `npm run test:browser -- chromium firefox` to select browser engines. On Linux, `npm run install:browsers -- --with-deps` installs the required system libraries for an isolated test machine.
 
 Tests exercise real XLSX bytes, both date systems, shared formulas, editable PivotTable round-trips, CSV quoting/newlines, malformed native files, analytics, automation validation, VBA worksheet changes and Undo, relational DAX reports, live what-if recalculation, native Excel structured-table, data-table, validation, conditional formatting, chart, and chart-sheet round-trips, and the actual Univer calculation engine. The formula regression covers representative arithmetic, aggregation, conditional, lookup, text, date, error, and dependency-recalculation behavior. It does **not** establish correctness for every Excel function or workbook.
 

@@ -1,7 +1,9 @@
+import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import path from 'node:path';
 import { setTimeout as pause } from 'node:timers/promises';
+import ExcelJS from 'exceljs';
 import { chromium } from 'playwright';
 
 const release = process.env.CLEARCELL_RELEASE_DIR;
@@ -40,15 +42,8 @@ async function readPort() {
   throw new Error('The packaged app did not start its test connection.');
 }
 
-let browser;
-try {
-  const port = await readPort();
-  browser = await chromium.connectOverCDP(`http://127.0.0.1:${port}`, { timeout: 15_000 });
-  const [context] = browser.contexts();
-  const page = context.pages()[0] ?? await context.waitForEvent('page', { timeout: 15_000 });
-  await page.locator('#editor canvas').first().waitFor({ timeout: 20_000 });
-  await page.getByText('Saved on this device', { exact: true }).waitFor({ timeout: 20_000 });
-  await page.waitForFunction(async () => {
+async function waitForSavedCell(page, row, column, value, name) {
+  await page.waitForFunction(async ({ name, row, column, value }) => {
     const database = await new Promise((resolve, reject) => {
       const request = indexedDB.open('clearcell');
       request.onsuccess = () => resolve(request.result);
@@ -60,12 +55,70 @@ try {
         query.onsuccess = () => resolve(query.result);
         query.onerror = () => reject(query.error);
       });
-      return documents.some(({ workbook }) => workbook.sheets[workbook.sheetOrder[0]].cellData?.[7]?.[4]?.v === 144300);
+      return documents.some(({ workbook }) => (!name || workbook.name === name)
+        && workbook.sheets[workbook.sheetOrder[0]].cellData?.[row]?.[column]?.v === value);
     } finally {
       database.close();
     }
-  }, undefined, { timeout: 20_000 });
-  console.log(`Packaged Clearcell started, rendered the editor, calculated a formula and saved on ${process.platform} ${process.arch}.`);
+  }, { name, row, column, value }, { timeout: 20_000 });
+}
+
+async function downloadWorkbook(page, password) {
+  await page.locator('#download').click();
+  if (password) {
+    await page.locator('#encrypt-download').check();
+    await page.locator('#export-password').fill(password);
+    await page.locator('#export-password-confirm').fill(password);
+  }
+  const [download] = await Promise.all([
+    page.waitForEvent('download'),
+    page.locator('#save-xlsx').click(),
+  ]);
+  const parts = [];
+  for await (const chunk of await download.createReadStream()) parts.push(chunk);
+  return Buffer.concat(parts);
+}
+
+async function testWorkbookExchange(page) {
+  const workbook = new ExcelJS.Workbook();
+  const sheet = workbook.addWorksheet('Stock');
+  sheet.getCell('A1').value = 'Units';
+  sheet.getCell('A2').value = 19;
+  sheet.getCell('B2').value = { formula: 'SUM(A2,10)', result: 0 };
+  const attach = (name, bytes) => page.locator('#file').setInputFiles({
+    name, mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', buffer: Buffer.from(bytes),
+  });
+  await attach('Packaged inventory.xlsx', await workbook.xlsx.writeBuffer());
+  await waitForSavedCell(page, 1, 1, 29, 'Packaged inventory');
+
+  const exported = new ExcelJS.Workbook();
+  await exported.xlsx.load(await downloadWorkbook(page));
+  const formula = exported.getWorksheet('Stock').getCell('B2').value;
+  assert.deepEqual(formula, { formula: 'SUM(A2,10)', result: 29 });
+
+  const password = 'Synthetic packaged workbook test';
+  const encrypted = await downloadWorkbook(page, password);
+  assert.equal(encrypted.subarray(0, 8).toString('hex'), 'd0cf11e0a1b11ae1');
+  await attach('Packaged encrypted.xlsx', encrypted);
+  const unlock = page.locator('#unlock-workbook');
+  await unlock.locator('input').fill(password);
+  await unlock.getByRole('button', { name: 'Unlock workbook' }).click();
+  await page.locator('#save-state').getByText('Encrypted workbook · Session only', { exact: true }).waitFor();
+  assert.equal(await page.locator('#document-name').inputValue(), 'Packaged encrypted');
+}
+
+let browser;
+try {
+  const port = await readPort();
+  browser = await chromium.connectOverCDP(`http://127.0.0.1:${port}`, { timeout: 15_000 });
+  const [context] = browser.contexts();
+  const page = context.pages()[0] ?? await context.waitForEvent('page', { timeout: 15_000 });
+  page.setDefaultTimeout(20_000);
+  await page.locator('#editor canvas').first().waitFor({ timeout: 20_000 });
+  await page.getByText('Saved on this device', { exact: true }).waitFor({ timeout: 20_000 });
+  await waitForSavedCell(page, 7, 4, 144300);
+  await testWorkbookExchange(page);
+  console.log(`Packaged Clearcell started, calculated and saved formulas, and round-tripped plain and encrypted XLSX on ${process.platform} ${process.arch}.`);
 } finally {
   try {
     await browser?.close();
