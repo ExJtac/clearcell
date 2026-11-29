@@ -13,6 +13,16 @@ export function utf16le(text: string) {
   return bytes;
 }
 
-export function saltedPasswordHash(algorithm: ExcelHashAlgorithm, salt: Uint8Array, password: string) {
-  return excelHashes[algorithm](concatBytes(salt, utf16le(password)));
+export function spinExcelPasswordHash(algorithm: ExcelHashAlgorithm, salt: Uint8Array, password: string, spins: number, order: 'prefix' | 'suffix') {
+  const hash = excelHashes[algorithm];
+  let digest = hash(concatBytes(salt, utf16le(password)));
+  const input = new Uint8Array(digest.length + 4);
+  const counter = new DataView(input.buffer, order === 'prefix' ? 0 : digest.length, 4);
+  const digestOffset = order === 'prefix' ? 4 : 0;
+  for (let index = 0; index < spins; index++) {
+    counter.setUint32(0, index, true);
+    input.set(digest, digestOffset);
+    digest = hash(input);
+  }
+  return digest;
 }

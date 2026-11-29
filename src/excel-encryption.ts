@@ -1,9 +1,11 @@
 import { cbc } from '@noble/ciphers/aes.js';
+import { equalBytes } from '@noble/ciphers/utils.js';
 import { hmac } from '@noble/hashes/hmac';
 import { concatBytes } from '@noble/hashes/utils';
 import { isCompoundFile, openCompoundFile } from './compound-file';
 import { littleEndianWords, writeEncryptedOfficeContainer } from './excel-encryption-container';
-import { excelHashes, saltedPasswordHash, type ExcelHashAlgorithm } from './excel-hash';
+import { decryptStandardEncryption, readStandardEncryption } from './excel-encryption-standard';
+import { excelHashes, spinExcelPasswordHash, type ExcelHashAlgorithm } from './excel-hash';
 import { scanXml, type XmlTag } from './xlsx-package';
 
 const encryptionNamespace = 'http://schemas.microsoft.com/office/2006/encryption';
@@ -21,6 +23,7 @@ const blockKeys = {
 
 type Parameters = { algorithm: ExcelHashAlgorithm; keyBytes: number; salt: Uint8Array };
 type Descriptor = {
+  kind: 'agile';
   payload: Parameters;
   password: Parameters & { spins: number; verifier: Uint8Array; verifierHash: Uint8Array; key: Uint8Array };
   integrity: { key: Uint8Array; value: Uint8Array };
@@ -38,13 +41,6 @@ function resize(bytes: Uint8Array, length: number, padding: number) {
   if (padding) padded.fill(padding, bytes.length);
   padded.set(bytes);
   return padded;
-}
-
-function equals(a: Uint8Array, b: Uint8Array) {
-  if (a.length !== b.length) return false;
-  let difference = 0;
-  for (let index = 0; index < a.length; index++) difference |= a[index] ^ b[index];
-  return difference === 0;
 }
 
 function decodeField(attributes: XmlTag['tag']['attributes'], name: string, length?: number) {
@@ -67,10 +63,13 @@ function parameters(attributes: XmlTag['tag']['attributes']): Parameters {
   return { algorithm, keyBytes: bits / 8, salt: decodeField(attributes, 'saltValue', saltSize) };
 }
 
-function parseDescriptor(info: Uint8Array): Descriptor {
+function parseDescriptor(info: Uint8Array): Descriptor | ReturnType<typeof readStandardEncryption> {
   if (info.length < 8 || info.length > 64_000) throw invalid();
   const view = bytesView(info);
-  if (view.getUint16(0, true) !== 4 || view.getUint16(2, true) !== 4) throw unsupported();
+  const major = view.getUint16(0, true);
+  const minor = view.getUint16(2, true);
+  if (minor === 2 && [2, 3, 4].includes(major)) return readStandardEncryption(info);
+  if (major !== 4 || minor !== 4) throw unsupported();
   if (view.getUint32(4, true) !== 0x40) throw invalid();
   let payload: Descriptor['payload'] | undefined;
   let password: Descriptor['password'] | undefined;
@@ -105,19 +104,12 @@ function parseDescriptor(info: Uint8Array): Descriptor {
   if (!password) throw unsupported();
   if (!payload || !integrity || password.key.length !== aligned(payload.keyBytes)
     || integrity.value.length !== aligned(excelHashes[payload.algorithm].outputLen)) throw invalid();
-  return { payload, password, integrity };
+  return { kind: 'agile', payload, password, integrity };
 }
 
 function passwordKeys(options: Parameters, spins: number, password: string) {
   const hash = excelHashes[options.algorithm];
-  let digest = saltedPasswordHash(options.algorithm, options.salt, password);
-  const input = new Uint8Array(4 + digest.length);
-  const counter = bytesView(input);
-  for (let index = 0; index < spins; index++) {
-    counter.setUint32(0, index, true);
-    input.set(digest, 4);
-    digest = hash(input);
-  }
+  const digest = spinExcelPasswordHash(options.algorithm, options.salt, password, spins, 'prefix');
   return (blockKey: Uint8Array) => resize(hash(concatBytes(digest, blockKey)), options.keyBytes, 0x36);
 }
 
@@ -146,18 +138,19 @@ export function readEncryptedOfficePackage(bytes: Uint8Array) {
 }
 
 export function decryptExcelPackage(file: NonNullable<ReturnType<typeof readEncryptedOfficePackage>>, password: string): ArrayBuffer {
+  if (file.descriptor.kind === 'standard') return decryptStandardEncryption(file.descriptor, password, file.stream, file.length);
   const { payload, password: wrapper, integrity } = file.descriptor;
   const key = passwordKeys(wrapper, wrapper.spins, password);
   const vector = resize(wrapper.salt, blockSize, 0x36);
   const verifier = decrypt(key(blockKeys.verifier), vector, wrapper.verifier).subarray(0, wrapper.salt.length);
   const verification = excelHashes[wrapper.algorithm](verifier);
   const expected = decrypt(key(blockKeys.verifierHash), vector, wrapper.verifierHash);
-  if (!equals(verification, expected.subarray(0, verification.length))) throw new Error('The Excel file password is incorrect.');
+  if (!equalBytes(verification, expected.subarray(0, verification.length))) throw new Error('The Excel file password is incorrect.');
   const secret = decrypt(key(blockKeys.key), vector, wrapper.key).subarray(0, payload.keyBytes);
   const authKey = decrypt(secret, iv(payload, blockKeys.hmacKey), integrity.key);
   const authValue = decrypt(secret, iv(payload, blockKeys.hmacValue), integrity.value);
   const authentication = hmac(excelHashes[payload.algorithm], authKey, file.stream);
-  if (!equals(authentication, authValue.subarray(0, authentication.length))) throw new Error('The encrypted Excel file did not pass its integrity check.');
+  if (!equalBytes(authentication, authValue.subarray(0, authentication.length))) throw new Error('The encrypted Excel file did not pass its integrity check.');
 
   const plain = new Uint8Array(file.length);
   for (let offset = 0, index = 0; offset < file.length; offset += segmentSize, index++) {
