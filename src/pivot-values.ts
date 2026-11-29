@@ -8,6 +8,8 @@ export const pivotValueOperators = {
   valueBetween: 'Between',
   valueNotBetween: 'Not between',
   count: 'Top or bottom items',
+  percent: 'Top or bottom percent of total',
+  sum: 'Top or bottom cumulative sum',
 } as const;
 export type PivotValueOperator = keyof typeof pivotValueOperators;
 export type PivotValueFilter = { field: number; measure: number; operator: PivotValueOperator; value: number; end?: number; bottom?: boolean };
@@ -16,10 +18,23 @@ export const isPivotValueOperator = (operator: unknown): operator is PivotValueO
   typeof operator === 'string' && Object.hasOwn(pivotValueOperators, operator);
 export const isPivotValueRange = (operator: PivotValueOperator) => operator === 'valueBetween' || operator === 'valueNotBetween';
 export const isPivotValueOperand = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value);
+export const isPivotRank = (operator: string): operator is 'count' | 'percent' | 'sum' =>
+  operator === 'count' || operator === 'percent' || operator === 'sum';
+export const isPivotRankLimit = (operator: 'count' | 'percent' | 'sum', value: number) =>
+  Number.isFinite(value) && value >= 0 && (operator !== 'count' || Number.isSafeInteger(value)) && (operator !== 'percent' || value <= 100);
 
-export function selectionThreshold(scores: number[], { bottom, value }: PivotValueFilter) {
+export function selectionThreshold(scores: number[], { bottom, value, operator }: PivotValueFilter): number | undefined {
+  if (value === 0 || !scores.length) return undefined;
   scores.sort((a, b) => bottom ? a - b : b - a);
-  return scores[Math.min(value, scores.length) - 1];
+  if (operator === 'count') return scores[Math.min(value, scores.length) - 1];
+  if (operator === 'percent' && value === 100) return scores.at(-1);
+  const limit = operator === 'percent' ? scores.reduce((sum, score) => sum + score, 0) * (value / 100) : value;
+  let total = 0;
+  for (const score of scores) {
+    total += score;
+    if (total >= limit || limit - total <= Number.EPSILON * Math.abs(limit) * scores.length) return score;
+  }
+  return scores.at(-1);
 }
 
 export function selectedPivotValue(score: number, { operator, value, end }: PivotValueFilter) {
@@ -32,6 +47,6 @@ export function selectedPivotValue(score: number, { operator, value, end }: Pivo
     case 'valueLessThanOrEqual': return score <= value;
     case 'valueBetween': return score >= value && score <= end!;
     case 'valueNotBetween': return score < value || score > end!;
-    case 'count': throw new Error('A rank filter requires the other values in its group.');
+    case 'count': case 'percent': case 'sum': throw new Error('A rank filter requires the other values in its group.');
   }
 }

@@ -1,7 +1,7 @@
 import type { IRange } from '@univerjs/core';
 import type { Scalar } from './analytics';
 import { isPivotLabelOperator, isPivotLabelRange, selectedPivotLabel, type PivotLabelFilter } from './pivot-labels';
-import { isPivotValueOperand, isPivotValueOperator, isPivotValueRange, selectedPivotValue, selectionThreshold, type PivotMeasureSort, type PivotValueFilter } from './pivot-values';
+import { isPivotRank, isPivotRankLimit, isPivotValueOperand, isPivotValueOperator, isPivotValueRange, selectedPivotValue, selectionThreshold, type PivotMeasureSort, type PivotValueFilter } from './pivot-values';
 
 export const aggregates = {
   sum: 'Sum',
@@ -186,7 +186,7 @@ export function isPivotLayout(value: Record<string, unknown>, width: number): bo
       record(measure) && field(measure.field) && aggregate(measure.aggregate) && caption(measure.name)))
     && byAxisField(value.valueFilters, ({ operator, value, end, bottom }) => isPivotValueOperator(operator) && isPivotValueOperand(value)
       && (isPivotValueRange(operator) ? isPivotValueOperand(end) : end === undefined)
-      && (operator === 'count' ? Number.isSafeInteger(value) && value > 0 && (bottom === undefined || typeof bottom === 'boolean') : bottom === undefined))
+      && (isPivotRank(operator) ? isPivotRankLimit(operator, value) && (bottom === undefined || typeof bottom === 'boolean') : bottom === undefined))
     && byAxisField(value.measureSorts, ({ direction }) => direction === 'ascending' || direction === 'descending')
     && (value.rowMeasurePosition === undefined || Array.isArray(measures) && measures.length > 0
       && typeof value.rowMeasurePosition === 'number' && Number.isSafeInteger(value.rowMeasurePosition)
@@ -268,9 +268,11 @@ function filterPivotValues(rows: readonly Scalar[][], rule: PivotValueFilter, ax
       const score = result(acc, measure.aggregate);
       return typeof score === 'number' && Number.isFinite(score) ? [{ item, score }] : [];
     });
-    const threshold = rule.operator === 'count' ? selectionThreshold(scores.map(entry => entry.score), rule) : undefined;
-    const selected = rule.operator !== 'count' ? scores.filter(({ score }) => selectedPivotValue(score, rule))
-      : scores.filter(({ score }) => rule.bottom ? score <= threshold! : score >= threshold!);
+    const rank = isPivotRank(rule.operator);
+    const threshold = rank ? selectionThreshold(scores.map(entry => entry.score), rule) : undefined;
+    const selected = rank
+      ? scores.filter(({ score }) => threshold !== undefined && (rule.bottom ? score <= threshold : score >= threshold))
+      : scores.filter(({ score }) => selectedPivotValue(score, rule));
     allowed.set(parent, new Set(selected.map(({ item }) => item)));
   }
   return rows.filter(row => allowed.get(parentKey(row))?.has(pivotCategory(row[rule.field])));

@@ -168,6 +168,31 @@ it('uses the new subtotals when applying each successive value filter', () => {
     .toEqual([['B', 95], ['Grand total', 95]]);
 });
 
+it('ranks by cumulative percent or sum and exchanges the native rank settings', async () => {
+  const { book, pivot } = fixture();
+  const rows = [['Group', 'Period', 'Net'], ['A', 'Q1', 70], ['B', 'Q1', 20], ['C', 'Q1', 10]];
+  const sheet = book.sheets[pivot.sheetId];
+  rows.forEach((row, r) => row.forEach((v, c) => { sheet.cellData![r + 2][c + 2] = { v }; }));
+  const grouped = { ...pivot, columnField: null, aggregate: 'sum' as const, range: { ...pivot.range, endRow: 5 } };
+  const percent = { field: 0, measure: 0, operator: 'percent' as const, value: 75 };
+  const sum = { field: 0, measure: 0, operator: 'sum' as const, value: 25, bottom: true };
+  expect(buildPivot(rows, { ...grouped, valueFilters: [percent] }).slice(1))
+    .toEqual([['A', 70], ['B', 20], ['Grand total', 90]]);
+  expect(buildPivot(rows, { ...grouped, valueFilters: [sum] }).slice(1))
+    .toEqual([['B', 20], ['C', 10], ['Grand total', 30]]);
+  expect(buildPivot(rows, { ...grouped, valueFilters: [{ ...percent, value: 100 }] }).at(-1)).toEqual(['Grand total', 100]);
+  expect(buildPivot(rows, { ...grouped, valueFilters: [{ ...percent, value: 0 }] })).toHaveLength(2);
+  const bytes = await exportXlsx(book, undefined, [
+    { ...grouped, valueFilters: [percent] }, { ...grouped, id: 'sum-ranking', title: 'Bottom sum', valueFilters: [sum] },
+  ]);
+  const parts = await JSZip.loadAsync(bytes);
+  expect(await parts.file('xl/pivotTables/pivotTable1.xml')!.async('string')).toContain('<top10 percent="1" val="75" filterVal="75"/>');
+  expect(await parts.file('xl/pivotTables/pivotTable2.xml')!.async('string')).toContain('<top10 top="0" val="25" filterVal="25"/>');
+  const result = await importXlsx(bytes, 'ranked.xlsx');
+  if (!result.ok) throw new Error(result.error);
+  expect(result.value.pivots?.map(pivot => pivot.valueFilters)).toEqual([[percent], [sum]]);
+});
+
 it('preserves native comparison filters, bottom-item selection, and measure sort across XLSX', async () => {
   const { book, pivot } = fixture();
   const cells = book.sheets[pivot.sheetId].cellData!;

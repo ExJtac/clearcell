@@ -1,5 +1,5 @@
 import type { PivotLabelFilter } from '../pivot-labels';
-import { isPivotValueOperator, isPivotValueRange, type PivotValueFilter } from '../pivot-values';
+import { isPivotRank, isPivotRankLimit, isPivotValueOperator, isPivotValueRange, type PivotValueFilter } from '../pivot-values';
 import { children, elements, sub, type XmlElement } from '../xlsx-elements';
 import { parseRange } from '../xlsx-package';
 import { readPivotLabelFilter, writePivotLabelFilter } from './label-filters';
@@ -19,10 +19,10 @@ function readValueFilter(filter: XmlElement, column: XmlElement, field: number):
   const { type: operator, iMeasureFld, stringValue1, stringValue2 } = filter.attributes;
   if (!isPivotValueOperator(operator) || !unsigned(iMeasureFld) || stringValue1 !== undefined || stringValue2 !== undefined) return undefined;
   const measure = Number(iMeasureFld);
-  if (operator === 'count') {
+  if (isPivotRank(operator)) {
     const top = sub(column, 'top10');
     const value = number(top?.attributes.val);
-    if (!top || enabled(top.attributes.percent) || !Number.isSafeInteger(value) || value < 1) return undefined;
+    if (!top || (operator !== 'percent' && enabled(top.attributes.percent)) || !isPivotRankLimit(operator, value)) return undefined;
     return { field, measure, operator, value, ...(disabled(top.attributes.top) ? { bottom: true } : {}) };
   }
   const custom = sub(column, 'customFilters');
@@ -77,7 +77,8 @@ function writeValueFilter(rule: PivotValueFilter, id: number, order: number) {
   const { field, measure, operator, value, end, bottom } = rule;
   const match = (name: string, value: number) => `<customFilter operator="${name}" val="${value}"/>`;
   const between = operator === 'valueBetween';
-  const criteria = operator === 'count' ? `<top10${bottom ? ' top="0"' : ''} val="${value}" filterVal="${value}"/>`
+  const criteria = isPivotRank(operator)
+    ? `<top10${bottom ? ' top="0"' : ''}${operator === 'percent' ? ' percent="1"' : ''} val="${value}" filterVal="${value}"/>`
     : `<customFilters${between ? ' and="1"' : ''}>`
       + (isPivotValueRange(operator)
         ? match(between ? 'greaterThanOrEqual' : 'lessThan', value) + match(between ? 'lessThanOrEqual' : 'greaterThan', end!)

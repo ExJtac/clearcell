@@ -88,8 +88,8 @@ async function testPivotFilter(page) {
   await page.locator('#pivot-edit').click();
   await page.locator('#pivot-value-filters summary').click();
   const rank = page.locator('[data-value-filter-field="0"]');
-  await rank.locator('[data-condition]').selectOption('count');
-  await rank.locator('[data-amount]').fill('1');
+  await rank.locator('[data-condition]').selectOption('percent');
+  await rank.locator('[data-amount]').fill('50');
   await page.locator('#pivot-save').click();
   await preview.getByRole('row', { name: 'Grand total 12' }).waitFor();
   assert.equal(await preview.getByRole('cell', { name: 'East', exact: true }).count(), 0);

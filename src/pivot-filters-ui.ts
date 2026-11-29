@@ -1,7 +1,7 @@
 import type { Scalar } from './analytics';
 import { pivotItems, selectedPivotItems, type PivotReportFilter } from './pivot';
 import { isPivotLabelOperator, isPivotLabelRange, pivotLabelOperators, type PivotLabelFilter } from './pivot-labels';
-import { isPivotValueOperator, isPivotValueRange, pivotValueOperators, type PivotMeasureSort, type PivotValueFilter } from './pivot-values';
+import { isPivotRank, isPivotRankLimit, isPivotValueOperator, isPivotValueRange, pivotValueOperators, type PivotMeasureSort, type PivotValueFilter } from './pivot-values';
 
 type LabelOptions = {
   host: HTMLDetailsElement;
@@ -100,12 +100,13 @@ export function bindPivotValueFilters({ host, labels, filters, sorts, axisFields
         const operator = condition.value;
         const active = isPivotValueOperator(operator);
         const range = active && isPivotValueRange(operator);
-        const rank = operator === 'count';
+        const rank = isPivotRank(operator);
         measure.closest('label')!.hidden = !active;
         bottom.closest('label')!.hidden = !rank;
         amount.closest('label')!.hidden = !active;
         end.closest('label')!.hidden = !range;
-        fieldset.querySelector('[data-amount-label]')!.textContent = rank ? 'Number of items' : 'Value';
+        fieldset.querySelector('[data-amount-label]')!.textContent = operator === 'count' ? 'Number of items'
+          : operator === 'percent' ? 'Percent of total' : operator === 'sum' ? 'Cumulative sum' : 'Value';
         if (active) rules.set(field, { field, operator, measure: Number(measure.value), value: amount.valueAsNumber,
           ...(range ? { end: end.valueAsNumber } : {}), ...(rank && bottom.value === '1' ? { bottom: true } : {}) });
         else rules.delete(field);
@@ -117,7 +118,7 @@ export function bindPivotValueFilters({ host, labels, filters, sorts, axisFields
         else sorting.delete(field);
       };
       condition.addEventListener('change', () => {
-        if (condition.value === 'count' && !amount.value) amount.value = '10';
+        if (isPivotRank(condition.value) && !amount.value) amount.value = '10';
         updateRule();
       });
       for (const input of [measure, bottom]) input.addEventListener('change', updateRule);
@@ -141,7 +142,11 @@ export function bindPivotValueFilters({ host, labels, filters, sorts, axisFields
       const valueFilters = [...rules.values()].filter(rule => fields.has(rule.field));
       const measureSorts = [...sorting.values()].filter(sort => fields.has(sort.field));
       for (const rule of valueFilters) {
-        if (rule.operator === 'count' && (!Number.isSafeInteger(rule.value) || rule.value < 1)) throw new Error('Enter a positive whole number for each rank filter.');
+        if (isPivotRank(rule.operator) && !isPivotRankLimit(rule.operator, rule.value)) {
+          if (rule.operator === 'count') throw new Error('Enter a nonnegative whole number of items.');
+          if (rule.operator === 'percent') throw new Error('Enter a percentage from 0 to 100.');
+          throw new Error('Enter a nonnegative cumulative sum.');
+        }
         if (!Number.isFinite(rule.value) || isPivotValueRange(rule.operator) && !Number.isFinite(rule.end)) throw new Error('Enter a number for each value filter limit.');
       }
       return { valueFilters: valueFilters.length ? valueFilters : undefined, measureSorts: measureSorts.length ? measureSorts : undefined };
