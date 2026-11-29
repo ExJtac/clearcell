@@ -72,8 +72,8 @@ async function testPivotFilter(page) {
     }],
   };
   await page.locator('#file').setInputFiles({ name: 'Pivot labels.clearcell', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify(source)) });
-  await page.locator('#toast').getByText('Opened Pivot labels.clearcell.', { exact: true }).waitFor();
   await page.waitForFunction(() => document.querySelector('#document-name').value === 'Pivot labels');
+  await waitForCell(page, 3, 1, 12, 'Pivot labels');
   await page.locator('#pivot').click();
   await page.locator('#pivot-edit').click();
   await page.locator('#pivot-label-filters summary').click();
@@ -85,20 +85,37 @@ async function testPivotFilter(page) {
   await preview.getByRole('cell', { name: 'Northeast', exact: true }).waitFor();
   await preview.getByRole('cell', { name: '22', exact: true }).waitFor();
   assert.equal(await preview.getByRole('cell', { name: 'West', exact: true }).count(), 0);
+  await page.locator('#pivot-edit').click();
+  await page.locator('#pivot-value-filters summary').click();
+  const rank = page.locator('[data-value-filter-field="0"]');
+  await rank.locator('[data-condition]').selectOption('count');
+  await rank.locator('[data-amount]').fill('1');
+  await page.locator('#pivot-save').click();
+  await preview.getByRole('row', { name: 'Grand total 12' }).waitFor();
+  assert.equal(await preview.getByRole('cell', { name: 'East', exact: true }).count(), 0);
 }
 
-async function testBrowser(browser, url, source, arraySource, projectBytes) {
+async function openSpreadsheet(browser, url) {
   const page = await browser.newPage({ viewport: { width: 1440, height: 940 } });
   page.setDefaultTimeout(20_000);
   await page.goto(url);
   await page.locator('#editor canvas').first().waitFor();
   await page.locator('#save-state').getByText('Saved on this device', { exact: true }).waitFor();
-  await waitForCell(page, 7, 4, 144300);
+  return page;
+}
 
-  await page.locator('#file').setInputFiles({ name: 'Dynamic arrays.xlsx', mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', buffer: arraySource });
-  await page.locator('#toast').getByText('Opened Dynamic arrays.xlsx with compatibility limits.', { exact: true }).waitFor();
-  await waitForCell(page, 0, 3, 90, 'Dynamic arrays');
-  await testPivotFilter(page);
+async function testBrowser(browser, url, source, arraySource, projectBytes) {
+  const formulaPage = await openSpreadsheet(browser, url);
+  await waitForCell(formulaPage, 7, 4, 144300);
+  await formulaPage.locator('#file').setInputFiles({ name: 'Dynamic arrays.xlsx', mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', buffer: arraySource });
+  await waitForCell(formulaPage, 0, 3, 90, 'Dynamic arrays');
+  await formulaPage.close();
+
+  const pivotPage = await openSpreadsheet(browser, url);
+  await testPivotFilter(pivotPage);
+  await pivotPage.close();
+
+  const page = await openSpreadsheet(browser, url);
   await page.locator('#file').setInputFiles({ name: 'VBA workbook.xlsm', mimeType: 'application/vnd.ms-excel.sheet.macroEnabled.12', buffer: source });
   await page.waitForFunction(() => document.querySelector('#document-name').value === 'VBA workbook');
   await page.locator('#macros').click();
@@ -139,7 +156,7 @@ try {
     const browser = await browsers[name].launch();
     try {
       await testBrowser(browser, url, source, arraySource, projectBytes);
-      console.log(`${name} ${browser.version()} passed formulas, spill references, autosave, PivotTable label filters, XLSM import, embedded VBA and XLSM export.`);
+      console.log(`${name} ${browser.version()} passed formulas, spill references, autosave, PivotTable label and value filters, XLSM import, embedded VBA and XLSM export.`);
     } finally {
       await browser.close();
     }

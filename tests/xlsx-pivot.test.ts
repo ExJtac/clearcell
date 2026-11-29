@@ -132,6 +132,96 @@ it('round-trips editable Excel label filters on both axes together with item fil
   expect(excel.getWorksheet(pivot.title)!.getCell('B4').value).toBe(100);
 });
 
+it('ranks siblings by their measure, retains ties, and recalculates weighted totals', () => {
+  const rows = [
+    ['Area', 'Product', 'Amount'],
+    ['East', 'A', 20], ['East', 'A', 10], ['East', 'B', 30], ['East', 'C', 30], ['East', 'Skip', 500],
+    ['West', 'A', 100], ['West', 'B', 40], ['West', 'A', 20],
+  ];
+  const { pivot } = fixture();
+  const layout = {
+    ...pivot, additionalRowFields: [1], columnField: null, hiddenRows: undefined,
+    hiddenRowItems: [{ field: 1, items: ['Skip'] }],
+    rowSubtotals: [{ field: 0, position: 'after' as const }],
+    measureSorts: [{ field: 1, measure: 0, direction: 'descending' as const }],
+    valueFilters: [{ field: 1, measure: 0, operator: 'count' as const, value: 1 }],
+  };
+  expect(buildPivot(rows, layout)).toEqual([
+    ['Area', 'Product', 'Average of Amount'],
+    ['East', 'B', 30], ['East', 'C', 30], ['East Total', null, 30],
+    ['West', 'A', 60], ['West Total', null, 60],
+    ['Grand total', null, 45],
+  ]);
+  rows[3][2] = 100;
+  expect(buildPivot(rows, { ...layout, valueFilters: [{ ...layout.valueFilters[0], value: 2 }] }).slice(1, 3))
+    .toEqual([['East', 'B', 100], ['East', 'C', 30]]);
+});
+
+it('uses the new subtotals when applying each successive value filter', () => {
+  const { pivot } = fixture();
+  const rows = [['Group', 'Month', 'Net'], ['A', 'Jan', 100], ['A', 'Feb', 3], ['B', 'Jan', 1], ['B', 'Feb', 95]];
+  const row = { field: 0, measure: 0, operator: 'count' as const, value: 1 };
+  const column = { field: 1, measure: 0, operator: 'count' as const, value: 1, bottom: true };
+  expect(buildPivot(rows, { ...pivot, aggregate: 'sum', valueFilters: [row, column] }).slice(1))
+    .toEqual([['A', 3], ['Grand total', 3]]);
+  expect(buildPivot(rows, { ...pivot, aggregate: 'sum', valueFilters: [column, row] }).slice(1))
+    .toEqual([['B', 95], ['Grand total', 95]]);
+});
+
+it('preserves native comparison filters, bottom-item selection, and measure sort across XLSX', async () => {
+  const { book, pivot } = fixture();
+  const cells = book.sheets[pivot.sheetId].cellData!;
+  cells[2][5] = { v: 'Access' };
+  for (let r = 3; r <= 8; r++) cells[r][5] = { v: 'Public' };
+  cells[9] = { 2: { v: 'Hardware' }, 3: { v: 'Q1' }, 4: { v: 200 }, 5: { v: 'Private' } };
+  pivot.range = { ...pivot.range, endRow: 9, endColumn: 5 };
+  pivot.hiddenSourceItems = [{ field: 3, items: ['Private'] }];
+  pivot.valueFilters = [
+    { field: 0, measure: 0, operator: 'valueBetween', value: 50, end: 75 },
+    { field: 1, measure: 0, operator: 'count', value: 1, bottom: true },
+  ];
+  pivot.measureSorts = [{ field: 0, measure: 0, direction: 'descending' }];
+  const bytes = await exportXlsx(book, undefined, [pivot]);
+  const zip = await JSZip.loadAsync(bytes);
+  const xml = await zip.file('xl/pivotTables/pivotTable1.xml')!.async('string');
+  expect(xml).toContain('measureFilter="1" sortType="descending"');
+  expect(xml).toContain('<reference field="4294967294" count="1" selected="0"><x v="0"/>');
+  expect(xml).toContain('<top10 top="0" val="1" filterVal="1"/>');
+  const excel = new ExcelJS.Workbook();
+  await excel.xlsx.load(bytes);
+  const grid = excel.getWorksheet(pivot.title)!;
+  expect(grid.getCell('A3').value).toBe('Services');
+  expect(grid.getCell('B4').value).toBe(20);
+  const loaded = await importXlsx(bytes, 'value-filtered.xlsx');
+  if (!loaded.ok) throw new Error(loaded.error);
+  expect(loaded.value.pivots?.[0]).toMatchObject({
+    valueFilters: pivot.valueFilters, measureSorts: pivot.measureSorts, hiddenSourceItems: pivot.hiddenSourceItems,
+  });
+  expect(parseDocument(JSON.stringify(loaded.value))).toMatchObject({ ok: true, value: { pivots: [{ valueFilters: pivot.valueFilters }] } });
+});
+
+it('retains imported item order when new categories appear, with independent measure sorting on nested items', async () => {
+  const { book, pivot } = fixture();
+  const rows = [['Group', 'Period', 'Net'], ['Hardware', 'Q1', 9], ['New', 'Q1', 10], ['Services', 'Q2', 20], ['Services', 'Q1', 100]];
+  const data = book.sheets[pivot.sheetId].cellData!;
+  rows.forEach((row, r) => row.forEach((v, c) => { data[r + 2][c + 2] = { v }; }));
+  pivot.range = { ...pivot.range, endRow: 6 };
+  pivot.additionalRowFields = [1];
+  pivot.columnField = null;
+  pivot.axisItemOrder = [{ field: 0, items: ['Services', 'Hardware'] }, { field: 1, items: ['Q2', 'Q1'] }];
+  pivot.measureSorts = [{ field: 1, measure: 0, direction: 'descending' }];
+  expect(buildPivot(rows, pivot).slice(1, -1)).toEqual([
+    ['Services', 'Q1', 100], ['Services', 'Q2', 20], ['Hardware', 'Q1', 9], ['New', 'Q1', 10],
+  ]);
+  const bytes = await exportXlsx(book, undefined, [pivot]);
+  const result = await importXlsx(bytes, 'ordered.xlsx');
+  if (!result.ok) throw new Error(result.error);
+  expect(result.value.pivots?.[0]).toMatchObject({
+    axisItemOrder: [{ field: 0, items: ['Services', 'Hardware', 'New'] }, { field: 1, items: ['Q2', 'Q1'] }],
+    measureSorts: pivot.measureSorts,
+  });
+});
+
 it('moves a growing pivot to a new export sheet without overwriting adjacent workbook data', async () => {
   const { book, pivot } = fixture();
   const result = await importXlsx(await exportXlsx(book, undefined, [pivot]), 'existing.xlsx');

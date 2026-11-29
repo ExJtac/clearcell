@@ -209,11 +209,11 @@ app.once('browser-window-created', (_event, window) => {
       await testNote(window);
       stage = 'Power Query';
       await testPowerQuery(window);
-      stage = 'nested PivotTable rows, columns, measures, and label filters';
+      stage = 'nested PivotTable rows, columns, measures, and filters';
       await testPivotAxes(window);
       stage = 'encrypted Excel import, export, and session storage';
       await testEncryptedWorkbook(window);
-      console.log(`Desktop startup, IndexedDB, Goal Seek, live data tables, scenario summaries, Solver, validation, charts, embedded images, conditional formatting, structured tables, worksheet PDF rendering, workbook protection, legacy Excel import, cell notes, Power Query, PivotTable hierarchies, measures, label filters, and encrypted Excel workbooks passed on ${process.platform}.`);
+      console.log(`Desktop startup, IndexedDB, Goal Seek, live data tables, scenario summaries, Solver, validation, charts, embedded images, conditional formatting, structured tables, worksheet PDF rendering, workbook protection, legacy Excel import, cell notes, Power Query, PivotTable hierarchies, measures, label and value filters, and encrypted Excel workbooks passed on ${process.platform}.`);
       clearTimeout(timeout);
       app.exit(0);
     } catch (error) {
@@ -793,9 +793,24 @@ async function testPivotAxes(window) {
       return next !== subtotals && next;
     });
     const saved = await editFields('[data-label-field="0"] input');
-    saved.closest('dialog').querySelector('.dialog-close').click();
+    const filterByValue = document.querySelector('[data-value-filter-field="1"]');
+    document.querySelector('#pivot-value-filters summary').click();
+    const condition = filterByValue.querySelector('[data-condition]');
+    condition.value = 'count';
+    condition.dispatchEvent(new Event('change'));
+    const measure = filterByValue.querySelector('[data-measure]');
+    measure.value = '1';
+    measure.dispatchEvent(new Event('change'));
+    const count = filterByValue.querySelector('[data-amount]');
+    count.value = '1';
+    count.dispatchEvent(new Event('input'));
+    document.querySelector('#pivot-save').click();
+    const ranked = await wait(() => {
+      const next = document.querySelector('#pivot-preview table');
+      return next !== filtered && next;
+    });
     return { header, last, vertical: [...vertical.rows].map(text), subtotals: [...subtotals.rows].map(text),
-      filtered: [...filtered.rows].map(text), rule: saved.value };
+      filtered: [...filtered.rows].map(text), rule: saved.value, ranked: [...ranked.rows].map(text) };
   })()`, true);
   const expected = ['Region', 'City', ...['Retail / Q1', 'Retail / Q2', 'Trade / Q1', 'Grand total'].flatMap(group =>
     [`${group} / Count nonempty of Amount`, `${group} / Total amount`])].join(',');
@@ -822,6 +837,10 @@ async function testPivotAxes(window) {
   }
   if (values.filtered.some(row => row.includes('West')) || !values.filtered.at(-1).endsWith(',22') || values.rule !== 'EAS') {
     throw new Error(`Unexpected PivotTable label filter: ${JSON.stringify(values)}`);
+  }
+  if (values.ranked.some(row => row.includes('Metro')) || !values.ranked.some(row => row.includes('River'))
+    || !values.ranked.at(-1).endsWith(',12')) {
+    throw new Error(`Unexpected PivotTable value filter: ${JSON.stringify(values.ranked)}`);
   }
 }
 

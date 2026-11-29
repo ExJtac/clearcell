@@ -1,6 +1,7 @@
 import type { Scalar } from './analytics';
 import { pivotItems, selectedPivotItems, type PivotReportFilter } from './pivot';
 import { isPivotLabelOperator, isPivotLabelRange, pivotLabelOperators, type PivotLabelFilter } from './pivot-labels';
+import { isPivotValueOperator, isPivotValueRange, pivotValueOperators, type PivotMeasureSort, type PivotValueFilter } from './pivot-values';
 
 type LabelOptions = {
   host: HTMLDetailsElement;
@@ -49,6 +50,101 @@ export function bindPivotLabelFilters({ host, labels, filters, axisFields, escap
     read() {
       const filters = [...new Set(axisFields())].flatMap(field => draft.get(field) ?? []);
       return filters.length ? filters : undefined;
+    },
+  };
+}
+
+type ValueOptions = Omit<LabelOptions, 'filters'> & {
+  filters: PivotValueFilter[];
+  sorts: PivotMeasureSort[];
+  measureNames: () => string[];
+};
+
+export function bindPivotValueFilters({ host, labels, filters, sorts, axisFields, measureNames, escape }: ValueOptions) {
+  const list = host.querySelector('div')!;
+  const rules = new Map(filters.map(rule => [rule.field, { ...rule }]));
+  const sorting = new Map(sorts.map(sort => [sort.field, { ...sort }]));
+  const conditions = Object.entries(pivotValueOperators).map(([key, caption]) => `<option value="${key}">${caption}</option>`).join('');
+  const render = () => {
+    const fields = [...new Set(axisFields())];
+    host.hidden = !fields.length;
+    const choices = measureNames().map((name, index) => `<option value="${index}">${escape(name)}</option>`).join('');
+    list.innerHTML = fields.map(field => `<fieldset class="pivot-filter" data-value-filter-field="${field}">
+      <legend>${escape(labels[field])}</legend>
+      <label>Filter condition<select data-condition><option value="">None</option>${conditions}</select></label>
+      <label hidden>Filter by value<select data-measure>${choices}</select></label>
+      <label hidden>Rank<select data-bottom><option value="0">Top</option><option value="1">Bottom</option></select></label>
+      <label hidden><span data-amount-label>Value</span><input data-amount type="number" step="any"></label>
+      <label hidden>End value<input data-end type="number" step="any"></label>
+      <label>Sort order<select data-sort><option value="">Source order</option>
+        <option value="ascending">Smallest to largest</option><option value="descending">Largest to smallest</option>
+      </select></label>
+      <label hidden>Sort by value<select data-sort-measure>${choices}</select></label>
+    </fieldset>`).join('');
+    list.querySelectorAll('fieldset').forEach((fieldset, index) => {
+      const field = fields[index];
+      const select = (name: string) => fieldset.querySelector<HTMLSelectElement>(`[data-${name}]`)!;
+      const getInput = (name: string) => fieldset.querySelector<HTMLInputElement>(`[data-${name}]`)!;
+      const condition = select('condition'), measure = select('measure'), bottom = select('bottom');
+      const amount = getInput('amount'), end = getInput('end');
+      const order = select('sort'), sortMeasure = select('sort-measure');
+      const rule = rules.get(field), sort = sorting.get(field);
+      condition.value = rule?.operator ?? '';
+      measure.value = String(rule?.measure ?? 0);
+      bottom.value = rule?.bottom ? '1' : '0';
+      amount.value = rule ? String(rule.value) : '';
+      end.value = rule?.end === undefined ? '' : String(rule.end);
+      order.value = sort?.direction ?? '';
+      sortMeasure.value = String(sort?.measure ?? 0);
+      const updateRule = () => {
+        const operator = condition.value;
+        const active = isPivotValueOperator(operator);
+        const range = active && isPivotValueRange(operator);
+        const rank = operator === 'count';
+        measure.closest('label')!.hidden = !active;
+        bottom.closest('label')!.hidden = !rank;
+        amount.closest('label')!.hidden = !active;
+        end.closest('label')!.hidden = !range;
+        fieldset.querySelector('[data-amount-label]')!.textContent = rank ? 'Number of items' : 'Value';
+        if (active) rules.set(field, { field, operator, measure: Number(measure.value), value: amount.valueAsNumber,
+          ...(range ? { end: end.valueAsNumber } : {}), ...(rank && bottom.value === '1' ? { bottom: true } : {}) });
+        else rules.delete(field);
+      };
+      const updateSort = () => {
+        const direction = order.value;
+        sortMeasure.closest('label')!.hidden = direction === '';
+        if (direction === 'ascending' || direction === 'descending') sorting.set(field, { field, direction, measure: Number(sortMeasure.value) });
+        else sorting.delete(field);
+      };
+      condition.addEventListener('change', () => {
+        if (condition.value === 'count' && !amount.value) amount.value = '10';
+        updateRule();
+      });
+      for (const input of [measure, bottom]) input.addEventListener('change', updateRule);
+      for (const input of [amount, end]) input.addEventListener('input', updateRule);
+      for (const input of [order, sortMeasure]) input.addEventListener('change', updateSort);
+      updateRule();
+      updateSort();
+    });
+  };
+  render();
+  return {
+    render,
+    removeMeasure(index: number) {
+      for (const draft of [rules, sorting]) for (const [field, rule] of draft) {
+        if (rule.measure === index) draft.delete(field);
+        else if (rule.measure > index) rule.measure--;
+      }
+    },
+    read() {
+      const fields = new Set(axisFields());
+      const valueFilters = [...rules.values()].filter(rule => fields.has(rule.field));
+      const measureSorts = [...sorting.values()].filter(sort => fields.has(sort.field));
+      for (const rule of valueFilters) {
+        if (rule.operator === 'count' && (!Number.isSafeInteger(rule.value) || rule.value < 1)) throw new Error('Enter a positive whole number for each rank filter.');
+        if (!Number.isFinite(rule.value) || isPivotValueRange(rule.operator) && !Number.isFinite(rule.end)) throw new Error('Enter a number for each value filter limit.');
+      }
+      return { valueFilters: valueFilters.length ? valueFilters : undefined, measureSorts: measureSorts.length ? measureSorts : undefined };
     },
   };
 }

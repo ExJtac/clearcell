@@ -3,12 +3,13 @@ import { DateSystem, type IRange, type IWorkbookData } from '@univerjs/core';
 import type JSZip from 'jszip';
 import type { Scalar } from '../analytics';
 import type { PivotLabelFilter } from '../pivot-labels';
+import type { PivotMeasureSort, PivotValueFilter } from '../pivot-values';
 import { uid } from '../model';
 import { aggregates, isPivotLayout, maxPivotMeasures, pivotCategory, type Aggregate, type PivotMeasure, type PivotReportFilter, type PivotSpec, type PivotSubtotal } from '../pivot';
 import { readPart, scanXml, workbookPart, type XmlTag } from '../xlsx-package';
 import { cellCount, isPartTag, parseRange, relationshipId, relationships, relationType, target, workbookStructure } from '../xlsx-package';
 import { maxPivotCells } from './package';
-import { readPivotLabelFilters } from './label-filters';
+import { readPivotFilters } from './advanced-filters';
 
 type Source = { sheetId: string; range: IRange; fields: Scalar[][] };
 type PivotItem = { cacheIndex: number; hidden: boolean; customCaption: boolean };
@@ -22,6 +23,8 @@ type LayoutPart = {
   rowItems: AxisItems; colItems: AxisItems;
   fields: PivotField[]; pages: PageField[]; pageRows: number; pageColumns: number; supported: boolean;
   labelFilters?: PivotLabelFilter[];
+  valueFilters?: PivotValueFilter[];
+  measureSorts: PivotMeasureSort[];
 };
 const enabled = (value: string | undefined) => value === '1' || value === 'true';
 const disabled = (value: string | undefined) => value === '0' || value === 'false';
@@ -34,11 +37,13 @@ function supported(expression: unknown): asserts expression {
 function pivotLayout(xml: string): LayoutPart {
   const result: LayoutPart = {
     name: '', cacheId: '', rowTotals: true, columnTotals: true, outline: false, rows: [], columns: [], data: [],
-    rowItems: axisItems(), colItems: axisItems(), fields: [], pages: [], pageRows: 0, pageColumns: 1, supported: true,
+    rowItems: axisItems(), colItems: axisItems(), fields: [], pages: [], pageRows: 0, pageColumns: 1, supported: true, measureSorts: [],
   };
   let lastSection = '';
   let subtotalDepth: number | undefined;
   let hasFilters = false;
+  let sortDirection: PivotMeasureSort['direction'] | undefined;
+  let sortScope: { refs: number; measures: number[]; supported: boolean } | undefined;
   scanXml(xml, entry => {
     if (!isPartTag(entry)) return;
     const { tag, depth } = entry;
@@ -69,6 +74,8 @@ function pivotLayout(xml: string): LayoutPart {
     if (depth === 2 && lastSection === 'pivotFields' && tag.local === 'pivotField') {
       const outline = attr('outline');
       const defaultSubtotal = attr('defaultSubtotal');
+      const sort = attr('sortType');
+      sortDirection = sort === 'ascending' || sort === 'descending' ? sort : undefined;
       result.fields.push({
         items: [], multiple: enabled(attr('multipleItemSelectionAllowed')),
         outline: outline === undefined ? undefined : enabled(outline),
@@ -77,6 +84,15 @@ function pivotLayout(xml: string): LayoutPart {
       });
       if ((attr('axis') === 'axisRow' || attr('axis') === 'axisCol')
         && Object.keys(tag.attributes).some(name => customSubtotal.test(name) && enabled(attr(name)))) result.supported = false;
+    }
+    if (lastSection === 'pivotFields' && sortDirection) {
+      if (depth === 3 && tag.local === 'autoSortScope') sortScope = { refs: 0, measures: [], supported: true };
+      if (sortScope && depth === 4 && tag.local === 'pivotArea' && attr('offset') !== undefined) sortScope.supported = false;
+      if (sortScope && depth === 6 && tag.local === 'reference') {
+        sortScope.refs++;
+        if (!['4294967294', '-2'].includes(attr('field') ?? '') || ![undefined, '1'].includes(attr('count'))) sortScope.supported = false;
+      }
+      if (sortScope && depth === 7 && tag.local === 'x') sortScope.measures.push(Number(attr('v') ?? 0));
     }
     if (lastSection === 'rowItems' || lastSection === 'colItems') {
       const axis = result[lastSection];
@@ -102,14 +118,22 @@ function pivotLayout(xml: string): LayoutPart {
       result.data.push({ field: index('fld'), aggregate: aggregate as Aggregate, name: attr('name') });
     }
   }, ({ depth, tag }) => {
+    if (depth === 3 && tag.local === 'autoSortScope' && sortScope && lastSection === 'pivotFields') {
+      if (sortDirection && sortScope.supported && sortScope.refs === 1 && sortScope.measures.length === 1) {
+        result.measureSorts.push({ field: result.fields.length - 1, measure: sortScope.measures[0], direction: sortDirection });
+      }
+      sortScope = undefined;
+    }
     if (depth === 2 && tag.local === 'i' && subtotalDepth !== undefined && (lastSection === 'rowItems' || lastSection === 'colItems')) {
       result[lastSection].subtotalDepths.add(subtotalDepth);
       subtotalDepth = undefined;
     }
   });
   if (hasFilters) {
-    result.labelFilters = readPivotLabelFilters(xml);
-    if (!result.labelFilters || result.labelFilters.some(rule => result.fields[rule.field]?.items.some(item => item.customCaption))) {
+    const filters = readPivotFilters(xml);
+    result.labelFilters = filters?.labelFilters;
+    result.valueFilters = filters?.valueFilters;
+    if (!filters || result.labelFilters?.some(rule => result.fields[rule.field]?.items.some(item => item.customCaption))) {
       result.supported = false;
     }
   }
@@ -277,6 +301,8 @@ export async function readExcelPivots(zip: JSZip, book: IWorkbookData, tables: W
       const source = await sources.get(cachePath)!;
       const rowTotals = columns.length && layout.colItems.count ? layout.colItems.grand : layout.rowTotals;
       const columnTotals = rows.length && layout.rowItems.count ? layout.rowItems.grand : layout.columnTotals;
+      const measureSorts = layout.measureSorts.filter(rule => rule.measure >= 0 && rule.measure < layout.data.length
+        && Number.isInteger(rule.measure) && (rows.includes(rule.field) || columns.includes(rule.field)));
       const pivot: PivotSpec = {
         id: uid(), title: layout.name, sheetId: source.sheetId, range: source.range,
         destination: layout.pages.length && !filterRange(layout, outputRange) ? undefined
@@ -289,9 +315,25 @@ export async function readExcelPivots(zip: JSZip, book: IWorkbookData, tables: W
         rowSubtotals: axisSubtotals(layout, layout.rows, layout.rowItems),
         columnSubtotals: axisSubtotals(layout, layout.columns, layout.colItems),
         labelFilters: layout.labelFilters,
+        valueFilters: layout.valueFilters,
+        measureSorts: measureSorts.length ? measureSorts : undefined,
         totals: columnTotals && rowTotals, rowTotals, columnTotals,
       };
       pivot.reportFilters = reportFilters(layout, source);
+      const pageFields = new Set(pivot.reportFilters?.map(page => page.field));
+      const axisFields = new Set([...rows, ...columns]);
+      const hiddenSourceItems = layout.fields.flatMap((_definition, field) => {
+        if (axisFields.has(field) || pageFields.has(field)) return [];
+        const items = hiddenValues(layout, source, field);
+        return items?.length ? [{ field, items }] : [];
+      });
+      if (hiddenSourceItems.length) pivot.hiddenSourceItems = hiddenSourceItems;
+      const axisItemOrder = [...axisFields].flatMap(field => {
+        const items = layout.fields[field]?.items.filter(item => Number.isSafeInteger(item.cacheIndex) && item.cacheIndex >= 0);
+        if (!items?.length || !source.fields[field] || items.some(item => item.cacheIndex >= source.fields[field].length)) return [];
+        return [{ field, items: [...new Set(items.map(item => cacheValue(source, field, item.cacheIndex)))] }];
+      });
+      if (axisItemOrder.length) pivot.axisItemOrder = axisItemOrder;
       supported(isPivotLayout(pivot, source.fields.length));
       if (pivot.rowField !== null) pivot.hiddenRows = hiddenValues(layout, source, pivot.rowField);
       pivot.hiddenRowItems = pivot.additionalRowFields?.flatMap(field => {

@@ -41,8 +41,8 @@ import { ClearcellSpillPlugin } from './formulas/spill';
 import { watchDataTables } from './what-if/live';
 import { isTransform, parseAutomation, runQuery, transforms, type PowerQuery, type QuerySpec, type Scalar, type StepQuery } from './analytics';
 import { queryOutputMetadata, refreshQueryOutput } from './queries/load';
-import { bindPivotFilters, bindPivotLabelFilters } from './pivot-filters-ui';
-import { aggregates, buildPivot, maxPivotMeasures, type Aggregate, type PivotMeasure, type PivotSpec, type PivotSubtotal } from './pivot';
+import { bindPivotFilters, bindPivotLabelFilters, bindPivotValueFilters } from './pivot-filters-ui';
+import { aggregates, buildPivot, maxPivotMeasures, pivotMeasureNames, type Aggregate, type PivotMeasure, type PivotSpec, type PivotSubtotal } from './pivot';
 import { isProcedureName, parseVba } from './vba/parser';
 import type { EmbeddedModule } from './vba/project';
 import type { MacroSource } from './vba/runtime';
@@ -803,9 +803,13 @@ function editPivot(pivot: PivotSpec) {
     <label id="pivot-value-layout" hidden>Values position<select id="pivot-value-position"></select></label>
     <label class="checkbox-label"><input type="checkbox" id="pivot-row-totals"> Show the grand total column</label>
     <label class="checkbox-label"><input type="checkbox" id="pivot-column-totals"> Show the grand total row</label>
-    ${(pivot.hiddenRows?.length || pivot.hiddenRowItems?.length || pivot.hiddenColumns?.length || pivot.hiddenColumnItems?.length) ? '<label class="checkbox-label"><input type="checkbox" id="pivot-clear-filters"> Clear imported item filters</label>' : ''}
+    ${(pivot.hiddenRows?.length || pivot.hiddenRowItems?.length || pivot.hiddenColumns?.length || pivot.hiddenColumnItems?.length || pivot.hiddenSourceItems?.length) ? '<label class="checkbox-label"><input type="checkbox" id="pivot-clear-filters"> Clear imported item filters</label>' : ''}
     <details id="pivot-label-filters"${pivot.labelFilters?.length ? ' open' : ''}>
       <summary>Label filters</summary>
+      <div></div>
+    </details>
+    <details id="pivot-value-filters"${pivot.valueFilters?.length || pivot.measureSorts?.length ? ' open' : ''}>
+      <summary>Value filters and sorting</summary>
       <div></div>
     </details>
     <section id="pivot-report-filters"></section>
@@ -828,7 +832,14 @@ function editPivot(pivot: PivotSpec) {
     primary.value === '' ? [] : [Number(primary.value), ...chosenFields(extras)];
   const rowAxes = () => chosenAxis(rowField, extraRows);
   const columnAxes = () => chosenAxis(columnField, extraColumns);
+  const axisFields = () => [...rowAxes(), ...columnAxes()];
+  const valueField = field('#pivot-values');
+  const primaryAggregate = field('#pivot-aggregate');
+  const valueLabel = $<HTMLInputElement>('#pivot-value-label');
   const measures: PivotMeasure[] = (pivot.additionalMeasures ?? []).map(measure => ({ ...measure }));
+  const primaryMeasure = (): PivotMeasure => ({
+    field: Number(valueField.value), aggregate: primaryAggregate.value as Aggregate, name: valueLabel.value.trim() || undefined,
+  });
   const valuePosition = field('#pivot-value-position');
   let rowMeasurePosition = pivot.rowMeasurePosition;
   const renderValuePosition = () => {
@@ -845,7 +856,7 @@ function editPivot(pivot: PivotSpec) {
   });
   const reportFilters = bindPivotFilters({
     host: $('#pivot-report-filters'), data, labels, filters: pivot.reportFilters ?? [], escape,
-    occupiedFields: () => [...rowAxes(), ...columnAxes()],
+    occupiedFields: axisFields,
     displayNames: index => {
       const column = pivot.range.startColumn + index;
       return sourceRange(pivot.sheetId, { ...pivot.range, startColumn: column, endColumn: column }).getDisplayValues();
@@ -853,11 +864,18 @@ function editPivot(pivot: PivotSpec) {
   });
   const labelFilters = bindPivotLabelFilters({
     host: $<HTMLDetailsElement>('#pivot-label-filters'), labels, filters: pivot.labelFilters ?? [], escape,
-    axisFields: () => [...rowAxes(), ...columnAxes()],
+    axisFields,
   });
+  const valueFilters = bindPivotValueFilters({
+    host: $<HTMLDetailsElement>('#pivot-value-filters'), labels, filters: pivot.valueFilters ?? [], sorts: pivot.measureSorts ?? [], escape, axisFields,
+    measureNames: () => pivotMeasureNames([primaryMeasure(), ...measures], data[0]),
+  });
+  for (const select of [valueField, primaryAggregate]) select.addEventListener('change', valueFilters.render);
+  valueLabel.addEventListener('input', valueFilters.render);
   const renderFilters = () => {
     reportFilters.render();
     labelFilters.render();
+    valueFilters.render();
   };
   const bindAxis = (axis: 'row' | 'column', fields: (number | undefined)[], primary: HTMLSelectElement, subtotals: PivotSubtotal[] = []) => {
     const extra = $(`#pivot-extra-${axis === 'row' ? 'rows' : 'columns'}`);
@@ -946,21 +964,23 @@ function editPivot(pivot: PivotSpec) {
       const label = section.querySelector('input')!;
       source.value = String(measure.field);
       aggregate.value = measure.aggregate;
-      source.addEventListener('change', () => { measure.field = Number(source.value); });
-      aggregate.addEventListener('change', () => { measure.aggregate = aggregate.value as Aggregate; });
-      label.addEventListener('input', () => { measure.name = label.value.trim() || undefined; });
+      source.addEventListener('change', () => { measure.field = Number(source.value); valueFilters.render(); });
+      aggregate.addEventListener('change', () => { measure.aggregate = aggregate.value as Aggregate; valueFilters.render(); });
+      label.addEventListener('input', () => { measure.name = label.value.trim() || undefined; valueFilters.render(); });
       section.querySelector('button')!.addEventListener('click', () => {
         measures.splice(index, 1);
+        valueFilters.removeMeasure(index + 1);
         renderMeasures();
       });
     });
     addValue.disabled = measures.length + 1 >= maxPivotMeasures;
     renderValuePosition();
+    valueFilters.render();
   };
   renderMeasures();
   action('#pivot-add-value', () => {
-    const primary = field('#pivot-aggregate').value;
-    measures.push({ field: Number(field('#pivot-values').value), aggregate: primary === 'count' ? 'sum' : 'count' });
+    const { field: source, aggregate } = primaryMeasure();
+    measures.push({ field: source, aggregate: aggregate === 'count' ? 'sum' : 'count' });
     renderMeasures();
     [...extraValues.querySelectorAll<HTMLSelectElement>('[data-value-field]')].at(-1)?.focus();
   });
@@ -973,6 +993,7 @@ function editPivot(pivot: PivotSpec) {
       const columns = chosenFields(extraColumns);
       const occupied = [...rowAxes(), ...columnAxes()];
       if (new Set(occupied).size !== occupied.length) throw new Error('Choose distinct row and column fields.');
+      const primary = primaryMeasure();
       const updated: PivotSpec = {
         ...pivot,
         title: $<HTMLInputElement>('#pivot-title').value.trim() || 'Pivot table',
@@ -980,9 +1001,9 @@ function editPivot(pivot: PivotSpec) {
         additionalRowFields: rows.length ? rows : undefined,
         columnField: column === '' ? null : Number(column),
         additionalColumnFields: columns.length ? columns : undefined,
-        valueField: Number(field('#pivot-values').value),
-        aggregate: field('#pivot-aggregate').value as Aggregate,
-        valueName: $<HTMLInputElement>('#pivot-value-label').value.trim() || undefined,
+        valueField: primary.field,
+        aggregate: primary.aggregate,
+        valueName: primary.name,
         additionalMeasures: measures.length ? measures : undefined,
         rowMeasurePosition: measures.length && valuePosition.value !== '' ? Number(valuePosition.value) : undefined,
         rowSubtotals: readRowSubtotals(),
@@ -991,12 +1012,16 @@ function editPivot(pivot: PivotSpec) {
         columnTotals: $<HTMLInputElement>('#pivot-column-totals').checked,
         reportFilters: reportFilters.read(),
         labelFilters: labelFilters.read(),
+        ...valueFilters.read(),
       };
       const clearFilters = $<HTMLInputElement>('#pivot-clear-filters')?.checked;
       if (clearFilters || updated.rowField !== pivot.rowField) updated.hiddenRows = undefined;
       if (clearFilters || updated.columnField !== pivot.columnField) updated.hiddenColumns = undefined;
       updated.hiddenRowItems = clearFilters ? undefined : pivot.hiddenRowItems?.filter(entry => updated.additionalRowFields?.includes(entry.field));
       updated.hiddenColumnItems = clearFilters ? undefined : pivot.hiddenColumnItems?.filter(entry => updated.additionalColumnFields?.includes(entry.field));
+      updated.hiddenSourceItems = clearFilters ? undefined : pivot.hiddenSourceItems?.filter(entry =>
+        !occupied.includes(entry.field) && !updated.reportFilters?.some(rule => rule.field === entry.field));
+      updated.axisItemOrder = pivot.axisItemOrder?.filter(entry => occupied.includes(entry.field));
       buildPivot(typedRangeValues(updated.sheetId, updated.range), updated);
       const pivots = current.pivots ?? [];
       current.pivots = pivots.some(entry => entry.id === pivot.id)

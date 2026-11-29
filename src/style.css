@@ -71,7 +71,7 @@
 
 #pivot-report-filters { border-top: 1px solid #dce5df; margin-top: 18px; padding-top: 12px; }
 #pivot-report-filters h2 { font-size: 15px; }
-#pivot-label-filters summary { cursor: pointer; margin: 14px 0; font-size: 14px; font-weight: 600; }
+:is(#pivot-label-filters, #pivot-value-filters) summary { cursor: pointer; margin: 14px 0; font-size: 14px; font-weight: 600; }
 .pivot-filter { border: 1px solid #dce5df; border-radius: 8px; margin: 0 0 10px; padding: 0 12px 12px; }
 .pivot-filter legend { color: #4f6859; font-size: 12px; }
 .pivot-filter-status { font-size: 12px; margin-bottom: 8px; }

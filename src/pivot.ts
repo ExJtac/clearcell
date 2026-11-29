@@ -1,6 +1,7 @@
 import type { IRange } from '@univerjs/core';
 import type { Scalar } from './analytics';
 import { isPivotLabelOperator, isPivotLabelRange, selectedPivotLabel, type PivotLabelFilter } from './pivot-labels';
+import { isPivotValueOperand, isPivotValueOperator, isPivotValueRange, selectedPivotValue, selectionThreshold, type PivotMeasureSort, type PivotValueFilter } from './pivot-values';
 
 export const aggregates = {
   sum: 'Sum',
@@ -16,7 +17,7 @@ export type PivotReportFilter = {
   field: number;
   selection?: { mode: 'one'; value: Scalar } | { mode: 'many'; hidden: Scalar[] };
 };
-type HiddenItems = { field: number; items: Scalar[] };
+type FieldItems = { field: number; items: Scalar[] };
 export type PivotSubtotal = { field: number; position: 'before' | 'after' };
 export type PivotLayout = {
   rowField: number | null;
@@ -34,11 +35,15 @@ export type PivotLayout = {
   rowTotals?: boolean;
   columnTotals?: boolean;
   hiddenRows?: Scalar[];
-  hiddenRowItems?: HiddenItems[];
+  hiddenRowItems?: FieldItems[];
   hiddenColumns?: Scalar[];
-  hiddenColumnItems?: HiddenItems[];
+  hiddenColumnItems?: FieldItems[];
+  hiddenSourceItems?: FieldItems[];
+  axisItemOrder?: FieldItems[];
   reportFilters?: PivotReportFilter[];
   labelFilters?: PivotLabelFilter[];
+  valueFilters?: PivotValueFilter[];
+  measureSorts?: PivotMeasureSort[];
 };
 export type PivotSpec = PivotLayout & {
   id: string;
@@ -121,16 +126,18 @@ export function isPivotLayout(value: Record<string, unknown>, width: number): bo
     ...(value.columnField === null ? [] : [value.columnField]), ...columnExtras];
   const occupied = new Set(axisFields);
   if (occupied.size !== axisFields.length && !(value.rowField === value.columnField && !rowExtras.length && !columnExtras.length)) return false;
-  const validHiddenItems = (entries: unknown, extras: unknown[]) => {
+  const validFieldItems = (entries: unknown, allowed: (field: unknown) => boolean) => {
     if (entries === undefined) return true;
     const itemFields = new Set<unknown>();
     return Array.isArray(entries) && entries.every(entry => {
-      if (!record(entry) || !extras.includes(entry.field) || itemFields.has(entry.field) || !Array.isArray(entry.items) || !filters(entry.items)) return false;
+      if (!record(entry) || !allowed(entry.field) || itemFields.has(entry.field) || !Array.isArray(entry.items) || !filters(entry.items)) return false;
       itemFields.add(entry.field);
       return true;
     });
   };
-  if (!validHiddenItems(value.hiddenRowItems, rowExtras) || !validHiddenItems(value.hiddenColumnItems, columnExtras)) return false;
+  if (!validFieldItems(value.hiddenRowItems, field => rowExtras.includes(field))
+    || !validFieldItems(value.hiddenColumnItems, field => columnExtras.includes(field))
+    || !validFieldItems(value.axisItemOrder, field => occupied.has(field))) return false;
   const validSubtotals = (entries: unknown, axis: unknown[]) => {
     if (entries === undefined) return true;
     const fields = new Set<unknown>();
@@ -159,12 +166,28 @@ export function isPivotLayout(value: Record<string, unknown>, width: number): bo
     return selected === undefined || record(selected) && (selected.mode === 'one' && scalar(selected.value)
       || selected.mode === 'many' && Array.isArray(selected.hidden) && selected.hidden.length > 0 && filters(selected.hidden));
   }))) return false;
+  if (!validFieldItems(value.hiddenSourceItems, index => field(index) && !occupied.has(index) && !fields.has(index))) return false;
   const aggregate = (name: unknown) => typeof name === 'string' && Object.hasOwn(aggregates, name);
   const caption = (name: unknown) => name === undefined || typeof name === 'string' && name.length <= 255;
   const measures = value.additionalMeasures;
+  const measure = (index: unknown) => typeof index === 'number' && Number.isInteger(index) && index >= 0
+    && index <= (Array.isArray(measures) ? measures.length : 0);
+  const byAxisField = (entries: unknown, valid: (entry: Record<string, unknown>) => boolean) => {
+    if (entries === undefined) return true;
+    const seen = new Set<unknown>();
+    return Array.isArray(entries) && entries.every(entry => {
+      if (!record(entry) || !occupied.has(entry.field) || seen.has(entry.field) || !measure(entry.measure) || !valid(entry)) return false;
+      seen.add(entry.field);
+      return true;
+    });
+  };
   return field(value.valueField) && aggregate(value.aggregate) && caption(value.valueName)
     && (measures === undefined || Array.isArray(measures) && measures.length < maxPivotMeasures && measures.every(measure =>
       record(measure) && field(measure.field) && aggregate(measure.aggregate) && caption(measure.name)))
+    && byAxisField(value.valueFilters, ({ operator, value, end, bottom }) => isPivotValueOperator(operator) && isPivotValueOperand(value)
+      && (isPivotValueRange(operator) ? isPivotValueOperand(end) : end === undefined)
+      && (operator === 'count' ? Number.isSafeInteger(value) && value > 0 && (bottom === undefined || typeof bottom === 'boolean') : bottom === undefined))
+    && byAxisField(value.measureSorts, ({ direction }) => direction === 'ascending' || direction === 'descending')
     && (value.rowMeasurePosition === undefined || Array.isArray(measures) && measures.length > 0
       && typeof value.rowMeasurePosition === 'number' && Number.isSafeInteger(value.rowMeasurePosition)
       && value.rowMeasurePosition >= 0 && value.rowMeasurePosition <= rowExtras.length + Number(value.rowField !== null))
@@ -215,16 +238,87 @@ function comparePaths(a: AxisGroup, b: AxisGroup) {
 }
 
 function mergeAccumulators(target: Accumulator[], values: Accumulator[]) {
-  values.forEach((value, index) => {
-    const into = target[index];
-    into.count += value.count;
-    into.numbers += value.numbers;
-    into.sum += value.sum;
-    into.min = Math.min(into.min, value.min);
-    into.max = Math.max(into.max, value.max);
+  values.forEach((value, index) => mergeAccumulator(target[index], value));
+}
+
+function mergeAccumulator(target: Accumulator, value: Accumulator) {
+  target.count += value.count;
+  target.numbers += value.numbers;
+  target.sum += value.sum;
+  target.min = Math.min(target.min, value.min);
+  target.max = Math.max(target.max, value.max);
+}
+
+function filterPivotValues(rows: readonly Scalar[][], rule: PivotValueFilter, axis: number[], measure: PivotMeasure) {
+  const parents = axis.slice(0, axis.indexOf(rule.field));
+  const parentKey = (row: Scalar[]) => parents.length ? JSON.stringify(parents.map(field => pivotCategory(row[field]))) : '';
+  const groups = new Map<string, Map<Scalar, Accumulator>>();
+  for (const row of rows) {
+    const parent = parentKey(row);
+    let siblings = groups.get(parent);
+    if (!siblings) groups.set(parent, siblings = new Map());
+    const item = pivotCategory(row[rule.field]);
+    let acc = siblings.get(item);
+    if (!acc) siblings.set(item, acc = empty());
+    accumulate(acc, row[measure.field] ?? null);
+  }
+  const allowed = new Map<string, Set<Scalar>>();
+  for (const [parent, siblings] of groups) {
+    const scores = [...siblings].flatMap(([item, acc]) => {
+      const score = result(acc, measure.aggregate);
+      return typeof score === 'number' && Number.isFinite(score) ? [{ item, score }] : [];
+    });
+    const threshold = rule.operator === 'count' ? selectionThreshold(scores.map(entry => entry.score), rule) : undefined;
+    const selected = rule.operator !== 'count' ? scores.filter(({ score }) => selectedPivotValue(score, rule))
+      : scores.filter(({ score }) => rule.bottom ? score <= threshold! : score >= threshold!);
+    allowed.set(parent, new Set(selected.map(({ item }) => item)));
+  }
+  return rows.filter(row => allowed.get(parentKey(row))?.has(pivotCategory(row[rule.field])));
+}
+
+function orderByMeasure(
+  groups: ReadonlyMap<string, AxisGroup>, fields: number[], ranks: Map<string, number>,
+  sorts: PivotMeasureSort[], measures: PivotMeasure[], indexes: number[],
+) {
+  for (const { field, measure, direction } of sorts) {
+    const depth = fields.indexOf(field) + 1;
+    if (!depth) continue;
+    const siblings = new Map<string, Map<string, Accumulator>>();
+    for (const group of groups.values()) {
+      const parent = JSON.stringify(group.values.slice(0, depth - 1));
+      const key = JSON.stringify(group.values.slice(0, depth));
+      let childRanks = siblings.get(parent);
+      if (!childRanks) siblings.set(parent, childRanks = new Map());
+      let score = childRanks.get(key);
+      if (!score) childRanks.set(key, score = empty());
+      mergeAccumulator(score, group.totals[indexes[measure]]);
+    }
+    for (const children of siblings.values()) {
+      const ranked = [...children].map(([key, score]) => ({ key, value: result(score, measures[measure].aggregate) as number | null }));
+      const comparison = direction === 'ascending' ? 1 : -1;
+      ranked.sort((a, b) => (a.value === null || b.value === null ? Number(a.value === null) - Number(b.value === null)
+        : comparison * (a.value - b.value)) || ranks.get(a.key)! - ranks.get(b.key)!);
+      ranked.forEach(({ key }, index) => ranks.set(key, index));
+    }
+  }
+}
+
+function restoreItemOrder(groups: ReadonlyMap<string, AxisGroup>, fields: number[], ranks: Map<string, number>, order: ReadonlyMap<number, Map<Scalar, number>>) {
+  const orders = fields.map(field => order.get(field));
+  const seen = new Set<string>();
+  for (const group of groups.values()) group.values.forEach((item, depth) => {
+    const index = orders[depth];
+    if (!index) return;
+    const prefix = JSON.stringify(group.values.slice(0, depth + 1));
+    if (seen.has(prefix)) return;
+    seen.add(prefix);
+    ranks.set(prefix, index.get(item) ?? index.size + ranks.get(prefix)!);
   });
 }
 
+function updateGroupOrder(groups: ReadonlyMap<string, AxisGroup>, ranks: ReadonlyMap<string, number>) {
+  for (const group of groups.values()) group.order = group.values.map((_, level) => ranks.get(JSON.stringify(group.values.slice(0, level + 1)))!);
+}
 function subtotalGroups<T extends AxisGroup>(
   groups: Map<string, T>, fields: number[], subtotals: PivotSubtotal[], add: (path: Scalar[], position: PivotSubtotal['position']) => T,
 ) {
@@ -248,7 +342,7 @@ function subtotalGroups<T extends AxisGroup>(
   return members;
 }
 
-export function hiddenPivotItems(primary: number | null, items?: Scalar[], extra: HiddenItems[] = []) {
+export function hiddenPivotItems(primary: number | null, items?: Scalar[], extra: FieldItems[] = []) {
   const hidden = new Map(extra.map(entry => [entry.field, new Set(entry.items)]));
   if (primary !== null && items) hidden.set(primary, new Set(items));
   return hidden;
@@ -300,21 +394,32 @@ export function summarizePivot(rows: readonly Scalar[][], layout: PivotLayout) {
   const grand = newAccumulators();
   const hiddenRows = hiddenPivotItems(layout.rowField, layout.hiddenRows, layout.hiddenRowItems);
   const hiddenColumns = hiddenPivotItems(layout.columnField, layout.hiddenColumns, layout.hiddenColumnItems);
+  const hidden = [...hiddenRows, ...hiddenColumns, ...hiddenPivotItems(null, undefined, layout.hiddenSourceItems)];
   const pages = (layout.reportFilters ?? []).map(filter => ({ field: filter.field, includes: selectedPivotItems(filter) }));
   const labels = (layout.labelFilters ?? []).map(filter => ({ field: filter.field, includes: selectedPivotLabel(filter) }));
+  const visible = (row: Scalar[]) => !row.every(value => value === null || value === '')
+    && !labels.some(rule => !rule.includes(row[rule.field]))
+    && !pages.some(page => !page.includes(pivotCategory(row[page.field])))
+    && !hidden.some(([field, items]) => items.has(pivotCategory(row[field])));
   const checkSize = (rows: number, columns: number) => {
     const width = rowFields.length + Number(valuesOnRows || labelOnlyMeasure) + (columns + Number(showRowTotal)) * valueColumns;
     const height = (rows + Number(columnTotals)) * valueRows + headerRows;
     if (width * height > 250_000) throw new Error('This layout creates more than 250,000 pivot cells. Choose fields with fewer distinct values.');
   };
-  for (let i = 1; i < rows.length; i++) {
-    const row = rows[i];
-    if (row.every(value => value === null || value === '') || labels.some(rule => !rule.includes(row[rule.field]))) continue;
+  const valueFilters = layout.valueFilters ?? [];
+  let input = rows;
+  if (valueFilters.length) {
+    input = rows.slice(1).filter(visible);
+    for (const rule of valueFilters) {
+      const axis = rowFields.includes(rule.field) ? rowFields : columnFields;
+      input = filterPivotValues(input, rule, axis, measures[rule.measure]);
+    }
+  }
+  for (let index = valueFilters.length ? 0 : 1; index < input.length; index++) {
+    const row = input[index];
+    if (!valueFilters.length && !visible(row)) continue;
     const rowPath = rowFields.map(field => pivotCategory(row[field]));
     const columnPath = columnFields.map(field => pivotCategory(row[field]));
-    if (rowFields.some((field, index) => hiddenRows.get(field)?.has(rowPath[index]))
-      || columnFields.some((field, index) => hiddenColumns.get(field)?.has(columnPath[index]))
-      || pages.some(page => !page.includes(pivotCategory(row[page.field])))) continue;
     const rowKey = JSON.stringify(rowPath);
     const columnKey = JSON.stringify(columnPath);
     let group = groups.get(rowKey);
@@ -342,6 +447,18 @@ export function summarizePivot(rows: readonly Scalar[][], layout: PivotLayout) {
     }
   }
 
+  const sorts = layout.measureSorts ?? [];
+  const rowSorts = sorts.filter(({ field }) => rowFields.includes(field));
+  const columnSorts = sorts.filter(({ field }) => columnFields.includes(field));
+  const itemOrder = new Map(layout.axisItemOrder?.map(({ field, items }) => [field, new Map(items.map((item, index) => [item, index]))]));
+  const rowSavedOrder = rowFields.some(field => itemOrder.has(field));
+  const columnSavedOrder = columnFields.some(field => itemOrder.has(field));
+  if (rowSavedOrder) restoreItemOrder(groups, rowFields, rowOrder, itemOrder);
+  if (columnSavedOrder) restoreItemOrder(columns, columnFields, columnOrder, itemOrder);
+  if (rowSorts.length) orderByMeasure(groups, rowFields, rowOrder, rowSorts, measures, measureIndexes);
+  if (columnSorts.length) orderByMeasure(columns, columnFields, columnOrder, columnSorts, measures, measureIndexes);
+  if (rowSavedOrder || rowSorts.length) updateGroupOrder(groups, rowOrder);
+  if (columnSavedOrder || columnSorts.length) updateGroupOrder(columns, columnOrder);
   const rowRollups = layout.rowSubtotals?.length ? subtotalGroups(groups, rowFields, layout.rowSubtotals, (path, position) => {
     checkSize(groups.size + 1, columns.size);
     return { ...axisGroup(path, rowOrder, newAccumulators(), position), cells: new Map() };
@@ -373,7 +490,7 @@ export function summarizePivot(rows: readonly Scalar[][], layout: PivotLayout) {
   }
 
   const orderedColumns = [...columns.entries()];
-  if (columnFields.length > 1) orderedColumns.sort((a, b) => comparePaths(a[1], b[1]));
+  if (columnFields.length > 1 || columnSavedOrder || columnSorts.length) orderedColumns.sort((a, b) => comparePaths(a[1], b[1]));
   if (!columnFields.length && !orderedColumns.length) orderedColumns.push(['[]', axisGroup([], columnOrder, [])]);
   const columnItems = orderedColumns.map(([, column]) => ({ path: column.values, subtotal: column.subtotal }));
   const measureNames = pivotMeasureNames(measures, header);
@@ -389,7 +506,7 @@ export function summarizePivot(rows: readonly Scalar[][], layout: PivotLayout) {
   const output: Scalar[][] = [[...rowHeadings, ...columnItems.flatMap(({ path, subtotal }) => heading(path, subtotal)),
     ...(showRowTotal ? heading(['Grand total']) : [])]];
   const ordered = [...groups.values()];
-  if (rowFields.length > 1) ordered.sort(comparePaths);
+  if (rowFields.length > 1 || rowSavedOrder || rowSorts.length) ordered.sort(comparePaths);
   const rowItems = rowMeasureItems(ordered, rowMeasurePosition, measures.length);
   for (const { group, measure } of rowItems) {
     const labels: Scalar[] = group.values.map(label);
