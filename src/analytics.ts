@@ -12,7 +12,7 @@ export const transforms = {
   lowercase: 'Lowercase text',
 } as const;
 export type Transform = keyof typeof transforms;
-export type QueryLoad = { sheetId: string; row: number; column: number };
+export type QueryLoad = { sheetId: string; row: number; column: number; tableId?: string };
 type QuerySource = {
   id: string;
   title: string;

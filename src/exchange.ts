@@ -6,6 +6,7 @@ import type { ChartSpec } from './charts';
 import type { PowerQuery } from './analytics';
 import { workbookTables } from './workbook-tables';
 import { loadExcelTables, writeExcelTables } from './xlsx-tables';
+import { loadExcelQueryOutputs } from './xlsx-query-load';
 import { loadChartSheetTabs, readExcelCharts } from './xlsx-charts/read';
 import { writeExcelCharts } from './xlsx-charts/write';
 import { loadExcelImages, writeExcelImages } from './xlsx-images';
@@ -204,7 +205,7 @@ export async function importXlsx(bytes: ArrayBuffer, name: string): Promise<Resu
     if (book.sheetOrder.every(id => book.sheets[id].hidden)) book.sheets[book.sheetOrder[0]].hidden = 0;
     const vba = await readVbaProject(source.zip, book);
     if (vba) warnings.push('Clearcell preserves the embedded VBA project for XLSM export. Open VBA to inspect its modules and run supported worksheet procedures. Workbook controls and signature verification are outside the current support.');
-    const { tables, omitted: omittedStructuredTables, omittedFilters: omittedTableFilters } = await loadExcelTables(source.zip, book);
+    const { tables, queryTables, omitted: omittedStructuredTables, omittedFilters: omittedTableFilters } = await loadExcelTables(source.zip, book);
     if (omittedStructuredTables) warnings.push(`${omittedStructuredTables} worksheet table(s) with unsupported layouts were omitted.`);
     if (omittedTableFilters) warnings.push(`${omittedTableFilters} table filter setting(s) with unsupported criteria were omitted.`);
     const { pivots, omitted: omittedPivots } = await readExcelPivots(source.zip, book, tables);
@@ -214,8 +215,10 @@ export async function importXlsx(bytes: ArrayBuffer, name: string): Promise<Resu
     const { charts, omitted: omittedCharts } = await readExcelCharts(source.zip, book, chartTabs);
     if (omittedCharts) warnings.push(`${omittedCharts} chart(s) with unsupported sources or layouts were omitted.`);
     const { queries, omitted: omittedQueries, hasUnsupportedMashup } = await readExcelQueries(source.zip, book);
+    const omittedQueryOutputs = await loadExcelQueryOutputs(source.zip, book, queries, queryTables);
     if (queries.length) warnings.push(`${queries.length} Excel Power Query definition(s) are available in Queries. Supported M expressions run against local workbook data.`);
     if (omittedQueries || hasUnsupportedMashup) warnings.push('Some Power Query definitions could not be read.');
+    if (omittedQueryOutputs) warnings.push(`${omittedQueryOutputs} Power Query worksheet destination(s) could not be mapped. Cached results remain in the workbook.`);
     return { ok: true, value: { ...documentFor(book), charts, warnings, ...(vba ? { vba } : {}),
       ...(pivots.length ? { pivots } : {}), ...(queries.length ? { queries } : {}) } };
   } catch (error) { return { ok: false, error: `Cannot open this XLSX workbook: ${error instanceof Error ? error.message : 'invalid file'}` }; }
@@ -303,7 +306,7 @@ export async function exportXlsx(workbook: IWorkbookData, vba?: VbaProject, pivo
   const withConditional = await writeExcelConditional(withScenarios, book);
   const withFilters = await writeExcelFilters(withConditional, book, filters);
   const withValidation = await writeExcelValidation(withFilters, book);
-  const withStructures = await writeExcelTables(withValidation, book, workbookTables(book));
+  const withStructures = await writeExcelTables(withValidation, book, queryPlan?.tables ?? workbookTables(book), queryPlan?.tableBindings);
   const withCharts = await writeExcelCharts(withStructures, book, charts, !vba);
   const withImages = await writeExcelImages(withCharts, book);
   const withProtection = await writeExcelProtection(withImages, book);

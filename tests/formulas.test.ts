@@ -6,7 +6,7 @@ import { FUniver } from '@univerjs/core/facade';
 import { UniverDocsPlugin } from '@univerjs/docs';
 import { UniverFormulaEnginePlugin } from '@univerjs/engine-formula';
 import { UniverRenderEnginePlugin } from '@univerjs/engine-render';
-import { UniverSheetsPlugin } from '@univerjs/sheets';
+import { SheetInterceptorService, UniverSheetsPlugin } from '@univerjs/sheets';
 import SheetsEn from '@univerjs/sheets/locale/en-US';
 import { UniverSheetsFormulaPlugin } from '@univerjs/sheets-formula';
 import { UniverSheetsNumfmtPlugin } from '@univerjs/sheets-numfmt';
@@ -25,6 +25,7 @@ import { watchDataTables } from '../src/what-if/live';
 import { tableMarker, tableInputMarker, workbookDataTables, type DataTable } from '../src/what-if/tables';
 import { applyWorksheetWrites } from '../src/worksheet-writes';
 import { queryOutputMetadata, refreshQueryOutput } from '../src/queries/load';
+import { ClearcellTablesPlugin, WorkbookTableService } from '../src/workbook-tables';
 
 vi.mock('../src/what-if/client', async () => {
   const { analyzeWorkbook } = await import('../src/what-if/analysis');
@@ -42,6 +43,7 @@ function startEngine() {
   univer.registerPlugin(UniverSheetsPlugin);
   univer.registerPlugin(UniverSheetsFormulaPlugin);
   univer.registerPlugin(UniverSheetsNumfmtPlugin);
+  univer.registerPlugin(ClearcellTablesPlugin);
   return FUniver.newAPI(univer);
 }
 
@@ -185,6 +187,39 @@ it('refreshes a linked query range in one undoable edit without overwriting adja
   workbook.undo();
   await expect.poll(() => sheet.getRange('A1:B3').getValues()).toEqual([['Item', 'Amount'], ['Pear', 45], [null, 'Keep']]);
   expect(sheet.getRange('A1').getCellData()?.custom).toEqual(queryOutputMetadata('produce', source));
+});
+
+it('resizes an imported query table with its worksheet values and restores both with one Undo', async () => {
+  const api = startEngine();
+  const workbook = api.createWorkbook(blankWorkbook());
+  const sheet = workbook.getActiveSheet();
+  const load = { sheetId: sheet.getSheetId(), row: 0, column: 0, tableId: 'table-loaded' };
+  const unitId = workbook.getId();
+  const injector = univer!.__getInjector();
+  const tables = injector.get(WorkbookTableService);
+  const oldRange = { startRow: 0, endRow: 1, startColumn: 0, endColumn: 1 };
+  tables.setTables(unitId, [{
+    id: load.tableId, sheetId: load.sheetId, name: 'LoadedSales', range: oldRange,
+    columns: [{ name: 'Item' }, { name: 'Amount' }], showHeader: true, showTotals: false,
+  }]);
+  applyWorksheetWrites(api, sheet, [
+    { row: 0, column: 0, kind: 'value', value: 'Item', custom: queryOutputMetadata('load', [['Item', 'Amount'], ['Pear', 45]]) },
+    { row: 0, column: 1, kind: 'value', value: 'Amount' },
+    { row: 1, column: 0, kind: 'value', value: 'Pear' },
+    { row: 1, column: 1, kind: 'value', value: 45 },
+    { row: 0, column: 3, kind: 'formula', formula: '=SUM(LoadedSales[Amount])' },
+  ]);
+  await expect.poll(() => sheet.getRange('D1').getValue()).toBe(45);
+  refreshQueryOutput(api, sheet, load, 'load', [
+    ['Item', 'Amount', 'Region'], ['Pear', 70, 'East'], ['Plum', 8, 'West'],
+  ], { tables, interceptors: injector.get(SheetInterceptorService) });
+  expect(tables.tables(unitId)[0].range).toMatchObject({ endRow: 2, endColumn: 2 });
+  expect(tables.tables(unitId)[0].columns.at(-1)).toEqual({ name: 'Region' });
+  await expect.poll(() => sheet.getRange('D1').getValue()).toBe(78);
+  workbook.undo();
+  await expect.poll(() => sheet.getRange('D1').getValue()).toBe(45);
+  expect(tables.tables(unitId)[0].range).toEqual(oldRange);
+  expect(sheet.getRange('B3:C3').getValues()).toEqual([[null, null]]);
 });
 
 

@@ -6,8 +6,11 @@ import { filterXml, readAutoFilter } from './xlsx-filters';
 import { addRelationship, addRootChildren, contentTypesPart, decodeXstring, isPartTag, officeRelationshipNamespace, parseRange, readPart, relationshipId, relationships, relationType, scanXml, spreadsheetNamespace, spreadsheetNamespaces, sqrefRange, target, worksheetParts, xmlDeclaration, xmlText, xstring } from './xlsx-package';
 
 const on = (value: string | undefined) => value === '1' || value === 'true';
+export type ExcelQueryTableSource = { path: string; table: WorkbookTable };
+
 export async function loadExcelTables(zip: JSZip, book: IWorkbookData) {
   const tables: WorkbookTable[] = [];
+  const queryTables: ExcelQueryTableSource[] = [];
   let omitted = 0;
   let omittedFilters = 0;
   const sheets = new Map(book.sheetOrder.map(id => [book.sheets[id].name ?? 'Sheet', id]));
@@ -26,7 +29,8 @@ export async function loadExcelTables(zip: JSZip, book: IWorkbookData) {
     });
     for (const relation of related.filter(item => attached.has(item.id))) {
       try {
-        const table = elements(await readPart(zip, target(path, relation)));
+        const tablePath = target(path, relation);
+        const table = elements(await readPart(zip, tablePath));
         if (!table || table.name !== 'table' || !spreadsheetNamespaces.has(table.namespace)) { omitted++; continue; }
         const { ref, name, displayName, headerRowCount, totalsRowCount, totalsRowShown } = table.attributes;
         const range = parseRange(ref);
@@ -51,13 +55,15 @@ export async function loadExcelTables(zip: JSZip, book: IWorkbookData) {
         const style = sub(table, 'tableStyleInfo')?.attributes;
         const { options: filter, omitted: filters } = readAutoFilter(sub(table, 'autoFilter'));
         omittedFilters += filters;
-        tables.push({
+        const spec: WorkbookTable = {
           id: crypto.randomUUID(), name: tableName, ...(alias && alias !== tableName ? { matchName: alias } : {}),
           sheetId, range, columns, showHeader: headerRowCount !== '0', showTotals: Number(totalsRowCount) > 0 || on(totalsRowShown),
           ...(style ? { style: { name: style.name, firstColumn: on(style.showFirstColumn), lastColumn: on(style.showLastColumn),
             rowStripes: on(style.showRowStripes), columnStripes: on(style.showColumnStripes) } } : {}),
           ...(filter ? { filter } : {}),
-        });
+        };
+        tables.push(spec);
+        if (table.attributes.tableType === 'queryTable') queryTables.push({ path: tablePath, table: spec });
         names.add(tableName.toUpperCase());
       } catch {
         omitted++;
@@ -65,22 +71,31 @@ export async function loadExcelTables(zip: JSZip, book: IWorkbookData) {
     }
   }
   if (tables.length) (book.resources ??= []).push({ name: tableResource, data: JSON.stringify(tables) });
-  return { tables, omitted, omittedFilters };
+  return { tables, queryTables, omitted, omittedFilters };
 }
 
 const attr = (name: string, value: string | undefined) => value === undefined ? '' : ` ${name}="${xstring(value)}"`;
 const bit = (value: boolean | undefined) => value ? 1 : 0;
 const formula = (name: string, source: string | undefined) => source === undefined ? '' : `<${name}>${xmlText(source.replace(/^=/, ''))}</${name}>`;
 
-function tableXml(table: WorkbookTable, id: number) {
+export type ExcelQueryTableBinding = { connectionId: number; name: string };
+
+function tableXml(table: WorkbookTable, id: number, query?: ExcelQueryTableBinding) {
   const { name, matchName, showHeader, showTotals, style, filter } = table;
   const columns = table.columns.map((column, index) => `<tableColumn id="${index + 1}" name="${xstring(column.name)}"
-    ${attr('totalsRowLabel', column.totalsLabel)}${attr('totalsRowFunction', column.totalsFunction)}>${formula('calculatedColumnFormula', column.calculatedFormula)}${formula('totalsRowFormula', column.totalsFormula)}</tableColumn>`).join('');
+    ${query ? ` queryTableFieldId="${index + 1}"` : ''}${attr('totalsRowLabel', column.totalsLabel)}${attr('totalsRowFunction', column.totalsFunction)}>${formula('calculatedColumnFormula', column.calculatedFormula)}${formula('totalsRowFormula', column.totalsFormula)}</tableColumn>`).join('');
   const look = style ? `<tableStyleInfo${attr('name', style.name)} showFirstColumn="${bit(style.firstColumn)}" showLastColumn="${bit(style.lastColumn)}"
     showRowStripes="${bit(style.rowStripes)}" showColumnStripes="${bit(style.columnStripes)}"/>` : '';
   return xmlDeclaration + `<table xmlns="${spreadsheetNamespace}" id="${id}" name="${xstring(matchName ?? name)}" displayName="${xstring(name)}"
-    ref="${sqrefRange(table.range)}" headerRowCount="${bit(showHeader)}" totalsRowCount="${bit(showTotals)}" totalsRowShown="${bit(showTotals)}">
+    ref="${sqrefRange(table.range)}"${query ? ' tableType="queryTable"' : ''} headerRowCount="${bit(showHeader)}" totalsRowCount="${bit(showTotals)}" totalsRowShown="${bit(showTotals)}">
     ${showHeader && filter ? filterXml(filter, true) : ''}<tableColumns count="${table.columns.length}">${columns}</tableColumns>${look}</table>`;
+}
+
+function queryTableXml(table: WorkbookTable, binding: ExcelQueryTableBinding) {
+  const fields = table.columns.map((column, index) =>
+    `<queryTableField id="${index + 1}" name="${xstring(column.name)}" tableColumnId="${index + 1}"/>`).join('');
+  return xmlDeclaration + `<queryTable xmlns="${spreadsheetNamespace}" name="${xstring(binding.name)}" connectionId="${binding.connectionId}" autoFormatId="16">
+    <queryTableRefresh nextId="${table.columns.length + 1}"><queryTableFields count="${table.columns.length}">${fields}</queryTableFields></queryTableRefresh></queryTable>`;
 }
 
 function attachTables(xml: string, ids: string[]) {
@@ -106,7 +121,7 @@ function attachTables(xml: string, ids: string[]) {
   return addRootChildren(xml, 'worksheet', root);
 }
 
-export async function writeExcelTables(bytes: ArrayBuffer, book: IWorkbookData, tables: WorkbookTable[]) {
+export async function writeExcelTables(bytes: ArrayBuffer, book: IWorkbookData, tables: WorkbookTable[], queries?: ReadonlyMap<string, ExcelQueryTableBinding>) {
   if (!tables.length) return bytes;
   const zip = await JSZip.loadAsync(bytes);
   const bySheet = new Map<string, WorkbookTable[]>();
@@ -126,9 +141,16 @@ export async function writeExcelTables(bytes: ArrayBuffer, book: IWorkbookData, 
     for (const table of tables) {
       while (zip.file(`xl/tables/table${++id}.xml`)) { /* Find a free table part. */ }
       const path = `xl/tables/table${id}.xml`;
-      zip.file(path, tableXml(table, id));
+      const query = queries?.get(table.id);
+      zip.file(path, tableXml(table, id, query));
       ids.push(await addRelationship(zip, sheet.path, 'table', `../tables/table${id}.xml`));
       overrides.push(`<Override PartName="/${path}" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.table+xml"/>`);
+      if (query) {
+        const filename = `queryTable${id}.xml`;
+        zip.file(`xl/queryTables/${filename}`, queryTableXml(table, query));
+        await addRelationship(zip, path, 'queryTable', `../queryTables/${filename}`);
+        overrides.push(`<Override PartName="/xl/queryTables/${filename}" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.queryTable+xml"/>`);
+      }
     }
     zip.file(sheet.path, attachTables(await readPart(zip, sheet.path), ids));
   }

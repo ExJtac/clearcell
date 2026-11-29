@@ -7,6 +7,7 @@ import { blankWorkbook, parseDocument } from '../src/model';
 import { evaluatePowerQuery } from '../src/power-query';
 import { workbookTables } from '../src/workbook-tables';
 import { definedNames } from '../src/xlsx-names';
+import { queryOutputMetadata } from '../src/queries/load';
 
 it('reads UTF-16 Excel DataMashup definitions and evaluates linked queries against workbook tables', async () => {
   const excel = new ExcelJS.Workbook();
@@ -105,4 +106,36 @@ it('exports a local workbook range and retained section members as Power Query c
     .toEqual([['Item', 'Amount'], ['Pear', 45]]);
   expect(await evaluatePowerQuery(imported[2].source, [[null]], false, sources, { active: 'Public view', members }))
     .toEqual([['Test'], [7]]);
+});
+
+it('round-trips a Power Query worksheet load through Excel connection and table parts', async () => {
+  const workbook = blankWorkbook('Loaded query');
+  const [sheetId] = workbook.sheetOrder;
+  const sheet = workbook.sheets[sheetId];
+  const source: Scalar[][] = [['Item', 'Amount'], ['Apple', 10], ['Pear', 45]];
+  source.forEach((row, r) => row.forEach((v, c) => { (sheet.cellData![r] ??= {})[c] = { v }; }));
+  const result: Scalar[][] = [source[0], source[2]];
+  result.forEach((row, r) => row.forEach((v, c) => { sheet.cellData![r][c + 3] = { v }; }));
+  sheet.cellData![0][3].custom = queryOutputMetadata('filtered', result);
+  const query: PowerQuery = {
+    id: 'filtered', title: 'Filtered; "Sales"', sheetId, language: 'm', hasHeader: true,
+    range: { startRow: 0, endRow: 2, startColumn: 0, endColumn: 1 },
+    source: 'Table.SelectRows(Source, each [Amount] > 20)',
+    load: { sheetId, row: 0, column: 3 },
+  };
+  const bytes = await exportXlsx(workbook, undefined, [], [], [query]);
+  const zip = await JSZip.loadAsync(bytes);
+  expect(await zip.file('xl/connections.xml')!.async('string')).toContain('saveData="1"');
+  expect(await zip.file('xl/tables/table1.xml')!.async('string')).toContain('ref="D1:E2" tableType="queryTable"');
+  expect(await zip.file('xl/tables/_rels/table1.xml.rels')!.async('string')).toContain('Target="../queryTables/queryTable1.xml"');
+  expect(await zip.file('xl/queryTables/queryTable1.xml')!.async('string')).toContain('name="ExternalData_1" connectionId="1"');
+  const imported = await importXlsx(bytes, 'query-result.xlsx');
+  if (!imported.ok) throw new Error(imported.error);
+  const [table] = workbookTables(imported.value.workbook);
+  const reopened = imported.value.queries?.[0];
+  expect(reopened).toMatchObject({ title: query.title, load: { sheetId: table.sheetId, row: 0, column: 3, tableId: table.id } });
+  expect(imported.value.workbook.sheets[table.sheetId].cellData?.[0]?.[3]?.custom)
+    .toEqual(queryOutputMetadata(reopened!.id, result));
+  expect(imported.value.workbook.sheets[table.sheetId].cellData?.[1]?.[4]?.v).toBe(45);
+  expect(parseDocument(JSON.stringify(imported.value)).ok).toBe(true);
 });

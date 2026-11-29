@@ -170,7 +170,10 @@ export function parseDocument(text: string): Result<Document> {
         const destination = query.load;
         if (!record(destination) || typeof destination.sheetId !== 'string' || !Object.hasOwn(b.sheets, destination.sheetId)
           || !Number.isSafeInteger(destination.row) || Number(destination.row) < 0
-          || !Number.isSafeInteger(destination.column) || Number(destination.column) < 0) throw new Error('Query worksheet destination is invalid.');
+          || !Number.isSafeInteger(destination.column) || Number(destination.column) < 0
+          || destination.tableId !== undefined && (typeof destination.tableId !== 'string' || !destination.tableId)) {
+          throw new Error('Query worksheet destination is invalid.');
+        }
         const target = b.sheets[destination.sheetId];
         if (!record(target) || Number(destination.row) >= Number(target.rowCount) || Number(destination.column) >= Number(target.columnCount)) {
           throw new Error('Query worksheet destination is outside its worksheet.');

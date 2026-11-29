@@ -1,10 +1,14 @@
+import type { ICellData, IRange } from '@univerjs/core';
 import type { FUniver } from '@univerjs/core/facade';
+import { SetRangeValuesCommand, type ISetRangeValuesMutationParams, type SheetInterceptorService } from '@univerjs/sheets';
 import type { FWorksheet } from '@univerjs/sheets/facade';
 import { maxQueryCells, type QueryLoad, type Scalar } from '../analytics';
+import { ChangeWorkbookTables, type WorkbookTableService } from '../workbook-tables';
 import { applyWorksheetWrites, type WorksheetWrite } from '../worksheet-writes';
 
 type OutputSize = { height: number; width: number };
 type Marker = OutputSize & { queryId: string };
+export type QueryTableServices = { tables: WorkbookTableService; interceptors: SheetInterceptorService };
 
 function validSize(height: number, width: number): boolean {
   return Number.isSafeInteger(height) && Number.isSafeInteger(width)
@@ -24,6 +28,13 @@ export function queryOutputMetadata(queryId: string, values: readonly Scalar[][]
   return { clearcellQueryOutput: marker };
 }
 
+export function importedQueryOutputMetadata(queryId: string, range: IRange) {
+  const height = range.endRow - range.startRow + 1;
+  const width = range.endColumn - range.startColumn + 1;
+  if (!validSize(height, width)) return undefined;
+  return { clearcellQueryOutput: { queryId, height, width } };
+}
+
 function outputMarker(raw: unknown, queryId: string): Marker | undefined {
   if (!raw || typeof raw !== 'object') return undefined;
   const { queryId: owner, height, width } = raw as Partial<Marker>;
@@ -31,7 +42,16 @@ function outputMarker(raw: unknown, queryId: string): Marker | undefined {
   return { queryId, height, width };
 }
 
-export function refreshQueryOutput(api: FUniver, sheet: FWorksheet, load: QueryLoad, queryId: string, values: Scalar[][]) {
+export function queryOutputRange(anchor: ICellData | null | undefined, load: QueryLoad, queryId: string) {
+  const marker = outputMarker(anchor?.custom?.clearcellQueryOutput, queryId);
+  if (!marker || !marker.height) return undefined;
+  return {
+    startRow: load.row, endRow: load.row + marker.height - 1,
+    startColumn: load.column, endColumn: load.column + marker.width - 1,
+  };
+}
+
+export function refreshQueryOutput(api: FUniver, sheet: FWorksheet, load: QueryLoad, queryId: string, values: Scalar[][], services?: QueryTableServices) {
   const rawSheet = sheet.getSheet();
   const { row: startRow, column: startColumn } = load;
   const anchor = rawSheet.getCellRaw(startRow, startColumn);
@@ -71,5 +91,53 @@ export function refreshQueryOutput(api: FUniver, sheet: FWorksheet, load: QueryL
       });
     }
   }
-  if (!applyWorksheetWrites(api, sheet, writes)) throw new Error('The editor rejected the query output changes.');
+  const unitId = sheet.getWorkbook().getUnitId();
+  let tableChange;
+  if (load.tableId) {
+    if (!services) throw new Error('The worksheet table editor is unavailable.');
+    const tables = services.tables.tables(unitId);
+    const table = tables.find(table => table.id === load.tableId);
+    if (!table || table.sheetId !== load.sheetId || table.range.startRow !== startRow || table.range.startColumn !== startColumn
+      || table.range.endRow !== startRow + previous.height - 1 || table.range.endColumn !== startColumn + previous.width - 1) {
+      throw new Error('The linked Excel table moved or was removed. Load the query to a new worksheet.');
+    }
+    const names = Array.from({ length: next.width }, (_, column) => values[0]?.[column]);
+    if (!next.height || !names.every(name => typeof name === 'string' && name.trim() && name.length <= 255)
+      || new Set(names.map(name => String(name).toLowerCase())).size !== names.length) {
+      throw new Error('An Excel query table requires unique, nonempty text column names of at most 255 characters.');
+    }
+    const range = { startRow, startColumn, endRow: startRow + next.height - 1, endColumn: startColumn + next.width - 1 };
+    if (tables.some(other => other !== table && other.sheetId === load.sheetId
+      && other.range.startRow <= range.endRow && other.range.endRow >= range.startRow
+      && other.range.startColumn <= range.endColumn && other.range.endColumn >= range.startColumn)) {
+      throw new Error('The refreshed result would overlap another worksheet table.');
+    }
+    const columns = names.map(name => table.columns.find(column => column.name === name) ?? { name: String(name) });
+    const filter = table.filter ? {
+      ...table.filter, ref: range, cachedFilteredOut: undefined,
+      filterColumns: table.filter.filterColumns?.flatMap(rule => {
+        const colId = names.indexOf(table.columns[rule.colId]?.name);
+        return colId < 0 ? [] : [{ ...rule, colId }];
+      }),
+    } : undefined;
+    const updated = tables.map(item => item === table ? { ...table, range, columns, filter } : item);
+    tableChange = services.interceptors.interceptCommand({
+      getMutations(command) {
+        const params = command.params as ISetRangeValuesMutationParams | undefined;
+        if (command.id !== SetRangeValuesCommand.id || params?.unitId !== unitId || params.subUnitId !== load.sheetId
+          || outputMarker(params.cellValue?.[startRow]?.[startColumn]?.custom?.clearcellQueryOutput, queryId) === undefined) {
+          return { undos: [], redos: [] };
+        }
+        return {
+          undos: [{ id: ChangeWorkbookTables.id, params: { unitId, tables } }],
+          redos: [{ id: ChangeWorkbookTables.id, params: { unitId, tables: updated } }],
+        };
+      },
+    });
+  }
+  try {
+    if (!applyWorksheetWrites(api, sheet, writes)) throw new Error('The editor rejected the query output changes.');
+  } finally {
+    tableChange?.dispose();
+  }
 }

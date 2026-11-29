@@ -1084,7 +1084,10 @@ function showQueries(activeId?: string) {
         addOutput('Query', rows, isM || active.hasHeader);
         toast('Query results copied to a new worksheet.');
       } else if (load && outputSheet) {
-        refreshQueryOutput(univerAPI, outputSheet, load, active.id, rows);
+        const injector = univer.__getInjector();
+        refreshQueryOutput(univerAPI, outputSheet, load, active.id, rows, {
+          tables: injector.get(WorkbookTableService), interceptors: injector.get(SheetInterceptorService),
+        });
         markDirty();
         toast('Query output refreshed.');
       } else {

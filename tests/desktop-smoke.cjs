@@ -639,6 +639,43 @@ async function testPowerQuery(window) {
     const run = await wait(() => document.querySelector('#query-run'), 'The reopened query was missing.');
     run.click();
     await wait(() => document.querySelector('#toast').textContent === 'Query results copied to a new worksheet.', 'The exported Power Query did not run.');
+    const previousSource = document.querySelector('#m-query-source');
+    document.querySelector('#query-edit').click();
+    const source = await wait(() => {
+      const field = document.querySelector('#m-query-source');
+      return field !== previousSource && field;
+    }, 'The reopened M editor did not open.');
+    source.value = '#table({"Item","Total"},{{"Pear",70},{"Plum",80}})';
+    const previousLoad = document.querySelector('#query-load');
+    document.querySelector('#query-save').click();
+    const refresh = await wait(() => {
+      const button = document.querySelector('#query-load');
+      return button !== previousLoad && button?.textContent === 'Refresh output worksheet' && button;
+    }, 'The Excel worksheet linkage did not reopen.');
+    refresh.click();
+    await wait(() => document.querySelector('#toast').textContent === 'Query output refreshed.', 'The reopened worksheet query did not refresh.');
+    await wait(() => document.querySelector('#save-state').textContent === 'Saved on this device', 'The refreshed Excel query was not saved.');
+    const database = await new Promise((resolve, reject) => {
+      const request = indexedDB.open('clearcell');
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(request.error);
+    });
+    try {
+      const workbooks = await new Promise((resolve, reject) => {
+        const request = database.transaction('workbooks').objectStore('workbooks').getAll();
+        request.onsuccess = () => resolve(request.result);
+        request.onerror = () => reject(request.error);
+      });
+      const reopened = workbooks.find(book => book.workbook.name === 'query-smoke');
+      const load = reopened?.queries?.[0]?.load;
+      const tableJson = reopened?.workbook.resources?.find(resource => resource.name === 'SHEET_CLEARCELL_TABLES_PLUGIN')?.data;
+      const table = tableJson && JSON.parse(tableJson).find(item => item.id === load?.tableId);
+      if (table?.range.endRow !== 2 || reopened.workbook.sheets[load.sheetId].cellData[2]?.[1]?.v !== 80) {
+        throw new Error('Refreshing an Excel query did not resize the linked table and save the new row.');
+      }
+    } finally {
+      database.close();
+    }
   })()`, true);
 }
 
