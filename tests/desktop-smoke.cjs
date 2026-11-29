@@ -8,7 +8,7 @@ app.setPath('userData', profile);
 const timeout = setTimeout(() => {
   console.error('The desktop renderer did not complete startup.');
   app.exit(1);
-}, 30_000);
+}, 45_000);
 
 app.once('browser-window-created', (_event, window) => {
   window.webContents.once('did-finish-load', async () => {
@@ -77,7 +77,57 @@ app.once('browser-window-created', (_event, window) => {
         return preview;
       })()`, true);
       if (goal !== 'Input 29000 gives 144800.') throw new Error(`Unexpected Goal Seek result: ${goal}`);
-      console.log(`Desktop startup, canvas, IndexedDB, recalculation, and Goal Seek worker passed on ${process.platform}.`);
+      const live = await window.webContents.executeJavaScript(`(async () => {
+        const database = await new Promise((resolve, reject) => {
+          const request = indexedDB.open('clearcell');
+          request.onsuccess = () => resolve(request.result);
+          request.onerror = () => reject(request.error);
+        });
+        const read = () => new Promise((resolve, reject) => {
+          const request = database.transaction('workbooks').objectStore('workbooks').getAll();
+          request.onsuccess = () => resolve(request.result);
+          request.onerror = () => reject(request.error);
+        });
+        try {
+          const [fixture] = await read();
+          const sheetId = fixture.workbook.sheetOrder[0];
+          const input = { sheetId, row: 0, column: 0 };
+          const request = {
+            kind: 'data-table', sheetId, columnInput: input,
+            range: { startRow: 1, endRow: 2, startColumn: 0, endColumn: 1 },
+          };
+          fixture.workbook.name = 'Desktop live table check';
+          fixture.workbook.sheets[sheetId].cellData = {
+            0: {
+              0: { v: 3, t: 2, custom: { clearcellDataTableInputs: { example: input } } },
+              1: { v: 6, t: 2 },
+              2: { f: '=B3+1' },
+            },
+            1: { 1: { f: '=A1*B1' } },
+            2: {
+              0: { v: 10, t: 2 },
+              1: { v: 50, t: 2, custom: { clearcellDataTable: { id: 'example', row: 2, column: 1, request } } },
+            },
+          };
+          const transfer = new DataTransfer();
+          transfer.items.add(new File([JSON.stringify(fixture)], 'live-smoke.clearcell'));
+          const fileInput = document.querySelector('#file');
+          fileInput.files = transfer.files;
+          fileInput.dispatchEvent(new Event('change'));
+          for (let attempt = 0; attempt < 200; attempt++) {
+            const workbooks = await read();
+            const snapshot = workbooks.find(item => item.workbook.name === fixture.workbook.name)?.workbook;
+            const values = snapshot?.sheets[sheetId]?.cellData;
+            if (values?.[2][1]?.v === 60 && values?.[0][2]?.v === 61 && values?.[0][0]?.v === 3) return true;
+            await new Promise(resolve => setTimeout(resolve, 50));
+          }
+          throw new Error(document.querySelector('#toast')?.textContent || 'The persisted data table did not refresh.');
+        } finally {
+          database.close();
+        }
+      })()`, true);
+      if (!live) throw new Error('The data table did not refresh.');
+      console.log(`Desktop startup, IndexedDB, calculations, Goal Seek, and live data tables passed on ${process.platform}.`);
       clearTimeout(timeout);
       app.exit(0);
     } catch (error) {

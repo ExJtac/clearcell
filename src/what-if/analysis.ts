@@ -12,11 +12,12 @@ import '@univerjs/sheets/facade';
 import '@univerjs/sheets-formula/facade';
 import '@univerjs/sheets-numfmt/facade';
 import type { Scalar } from '../analytics';
+import { maxDataTableCells, tableBody } from './tables';
 import { goalSeek, type GoalSeekResult } from './seek';
 
 export type AnalysisCell = { sheetId: string; row: number; column: number };
 type GoalSeekRequest = { kind: 'goal-seek'; formula: AnalysisCell; changing: AnalysisCell; target: number };
-type DataTableRequest = { kind: 'data-table'; sheetId: string; range: IRange; rowInput?: AnalysisCell; columnInput?: AnalysisCell };
+export type DataTableRequest = { kind: 'data-table'; sheetId: string; range: IRange; rowInput?: AnalysisCell; columnInput?: AnalysisCell };
 export type AnalysisRequest = GoalSeekRequest | DataTableRequest;
 export type DataTableResult = { kind: 'data-table'; range: IRange; values: Scalar[][] };
 export type AnalysisResult = GoalSeekResult | DataTableResult;
@@ -105,8 +106,8 @@ export async function analyzeWorkbook(snapshot: IWorkbookData, request: Analysis
     const rowCount = lastRow - range.startRow;
     const columnCount = lastColumn - range.startColumn;
     const at = (row: number, column: number) => ({ sheetId, row, column });
-    if ((!rowInput && !columnInput) || rowCount < 1 || columnCount < 1 || rowCount * columnCount > 500) {
-      throw new Error('Select a what-if table with input headers and up to 500 result cells.');
+    if ((!rowInput && !columnInput) || rowCount < 1 || columnCount < 1 || rowCount * columnCount > maxDataTableCells) {
+      throw new Error(`Select a what-if table with input headers and up to ${maxDataTableCells} result cells.`);
     }
     for (const position of [rowInput, columnInput]) {
       if (!position) continue;
@@ -152,7 +153,7 @@ export async function analyzeWorkbook(snapshot: IWorkbookData, request: Analysis
         targets.forEach((target, r) => { result[r][c] = valueOf(target); });
       }
     }
-    return { kind: 'data-table', range: { startRow: range.startRow + 1, endRow: lastRow, startColumn: range.startColumn + 1, endColumn: lastColumn }, values: result };
+    return { kind: 'data-table', range: tableBody(range), values: result };
   } finally {
     engine.dispose();
   }

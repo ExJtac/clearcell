@@ -5,9 +5,10 @@ import { cellText } from '../model';
 import { pivotCategory, selectedPivotItems, summarizePivot, type PivotSpec } from '../pivot';
 import { addRootChildren, contentTypesPart, officeRelationshipNamespace, readPart, scanXml, workbookPart, xmlText } from '../xlsx-package';
 import {
-  addRelationship, cellCount, isPartTag, maxColumns, maxPivotCells, maxRows, reference, relationType, spreadsheetNamespace, target,
+  addRelationship, cellCount, isPartTag, maxColumns, maxRows, reference, relationType, spreadsheetNamespace, target,
   workbookStructure, xmlDeclaration,
-} from './package';
+} from '../xlsx-package';
+import { maxPivotCells } from './package';
 
 type Worksheet = IWorkbookData['sheets'][string];
 

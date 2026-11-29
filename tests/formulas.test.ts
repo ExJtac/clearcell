@@ -1,6 +1,6 @@
 import ExcelJS from 'exceljs';
 import JSZip from 'jszip';
-import { afterEach, expect, it } from 'vitest';
+import { afterEach, expect, it, vi } from 'vitest';
 import { LocaleType, Univer } from '@univerjs/core';
 import { FUniver } from '@univerjs/core/facade';
 import { UniverDocsPlugin } from '@univerjs/docs';
@@ -18,6 +18,14 @@ import { blankWorkbook } from '../src/model';
 import { exportSnapshot } from '../src/export-snapshot';
 import { runWorksheetMacro } from '../src/vba/apply';
 import { importXlsx, exportXlsx } from '../src/exchange';
+import { watchDataTables } from '../src/what-if/live';
+import { tableMarker, tableInputMarker, workbookDataTables, type DataTable } from '../src/what-if/tables';
+import { applyWorksheetWrites } from '../src/worksheet-writes';
+
+vi.mock('../src/what-if/client', async () => {
+  const { analyzeWorkbook } = await import('../src/what-if/analysis');
+  return { runAnalysis: analyzeWorkbook };
+});
 
 let univer: Univer | undefined;
 afterEach(() => { univer?.dispose(); univer = undefined; });
@@ -137,4 +145,47 @@ End Sub`;
   expect(() => runWorksheetMacro(api, sheet, macro, 'AddTotal')).toThrow();
   expect(sheet.getRange('A1:A2').getValues()).toEqual([[10], [20]]);
 
+});
+
+
+it('refreshes edited data tables and dependent formulas, and undoes edits without losing table ownership', async () => {
+  const api = startEngine();
+  const initial = blankWorkbook();
+  const [sheetId] = initial.sheetOrder;
+  const book = api.createWorkbook(initial);
+  const sheet = book.getActiveSheet();
+  sheet.getRange('A1:C1').setValues([[3, 5, '=B3+1']]);
+  sheet.getRange('B2:B2').setValue('=A1*B1');
+  sheet.getRange('A3:B3').setValues([[10, 99]]);
+  const first = { sheetId, row: 0, column: 0 };
+  const table: DataTable = {
+    id: 'example', request: { kind: 'data-table', sheetId, columnInput: first,
+      range: { startRow: 1, endRow: 2, startColumn: 0, endColumn: 1 } },
+  };
+  const report = vi.fn();
+  const watcher = watchDataTables(api, book, report);
+  try {
+    expect(applyWorksheetWrites(api, sheet, [
+      { row: 2, column: 1, kind: 'value', value: 50, custom: tableMarker(table, undefined, 2, 1) },
+      { row: 0, column: 0, kind: 'custom', custom: tableInputMarker(table, undefined, first) },
+    ])).toBe(true);
+    expect(workbookDataTables(book.save())).toEqual([table]);
+    sheet.getRange('A1:B1').setValues([[4, 6]]);
+    await watcher.settle();
+    expect(sheet.getRange('A1:B1').getValues()).toEqual([[4, 6]]);
+    expect(sheet.getRange('B3').getValue()).toBe(60);
+    await expect.poll(() => sheet.getRange('C1').getValue()).toBe(61);
+
+    book.undo();
+    await watcher.settle();
+    expect(sheet.getRange('A1:B1').getValues()).toEqual([[3, 5]]);
+    expect(sheet.getRange('B3').getValue()).toBe(50);
+    book.undo();
+    await watcher.settle();
+    expect(workbookDataTables(book.save())).toEqual([]);
+    expect(sheet.getRange('B3').getValue()).toBe(99);
+    expect(report).not.toHaveBeenCalled();
+  } finally {
+    watcher.dispose();
+  }
 });

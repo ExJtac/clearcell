@@ -5,12 +5,14 @@ import { readVbaProject, writeVbaProject, type VbaProject } from './xlsx-vba';
 import { readExcelPivots } from './xlsx-pivot/read';
 import { prepareExcelPivots, writeExcelPivots } from './xlsx-pivot/write';
 import type { PivotSpec } from './pivot';
+import { dataTablePlaceholder, extractDataTables, loadDataTables, writeDataTables } from './xlsx-data-tables';
+import { tableBody, workbookDataTables } from './what-if/tables';
 import { extractDefinedNames, loadDefinedNames, writeDefinedNames } from './xlsx-names';
 import { blankWorkbook, cellText, documentFor, uid, type Document, type Result } from './model';
 
 const borders = ['none', 'thin', 'hair', 'dotted', 'dashed', 'dashDot', 'dashDotDot', 'double', 'medium', 'mediumDashed', 'mediumDashDot', 'mediumDashDotDot', 'slantDashDot', 'thick'] as const;
-const importNotice = 'Excel compatibility is partial: cells, formulas, basic styles, merges, dimensions, hidden sheets, frozen panes, and defined names are imported. Charts, macro controls, queries, external links, validation, conditional formats, and other workbook metadata are not imported. The original file is retained separately on this device.';
-export const exportNotice = 'XLSX exports include cells, formulas, basic styles, merges, dimensions, frozen panes, and defined names. Supported worksheet PivotTables export with their caches. Clearcell charts, data queries, the data model, validation rules, conditional formats, images, and other plugin data require the .clearcell format. Excel will recalculate formulas when opened.';
+const importNotice = 'Excel compatibility is partial: cells, formulas, basic styles, merges, dimensions, hidden sheets, frozen panes, defined names, and supported what-if data tables are imported. Charts, macro controls, queries, external links, validation, conditional formats, and other workbook metadata are not imported. The original file is retained separately on this device.';
+export const exportNotice = 'XLSX exports include cells, formulas, basic styles, merges, dimensions, frozen panes, and defined names. Supported worksheet PivotTables and live what-if data tables export with their saved results. Clearcell charts, data queries, the data model, validation rules, conditional formats, images, and other plugin data require the .clearcell format. Excel will recalculate formulas when opened.';
 
 function color(value: Partial<ExcelJS.Color> | undefined): string | undefined {
   return value?.argb ? `#${value.argb.slice(-6)}` : undefined;
@@ -77,7 +79,8 @@ export async function importXlsx(bytes: ArrayBuffer, name: string): Promise<Resu
   try {
     const excel = new ExcelJS.Workbook();
     const source = await extractDefinedNames(bytes);
-    await excel.xlsx.load(source.bytes);
+    const dataTables = await extractDataTables(source.bytes, source.zip);
+    await excel.xlsx.load(dataTables.bytes);
     if (!excel.worksheets.length) return { ok: false, error: 'This workbook has no worksheets.' };
     const book = blankWorkbook(name.replace(/\.xls[xm]$/i, ''));
     book.sheetOrder = []; book.sheets = {};
@@ -124,6 +127,8 @@ export async function importXlsx(bytes: ArrayBuffer, name: string): Promise<Resu
       const view = ws.views?.find(v => v.state === 'frozen');
       if (view?.state === 'frozen') sheet.freeze = { startRow: view.ySplit || -1, startColumn: view.xSplit || -1, xSplit: view.xSplit ?? 0, ySplit: view.ySplit ?? 0 };
     });
+    const omittedTables = loadDataTables(book, dataTables.tables);
+    if (omittedTables) warnings.push(`${omittedTables} what-if data table(s) have unsupported inputs or layouts. Their saved results remain in the worksheet cells.`);
     const omittedNames = loadDefinedNames(book, source.names);
     if (omittedNames) warnings.push(`${omittedNames} defined name(s) with invalid or duplicate definitions were omitted.`);
     if (book.sheetOrder.every(id => book.sheets[id].hidden)) book.sheets[book.sheetOrder[0]].hidden = 0;
@@ -153,6 +158,13 @@ function exportStyle(style: IStyleData, target: ExcelJS.Cell) {
 export async function exportXlsx(workbook: IWorkbookData, vba?: VbaProject, pivots: PivotSpec[] = []): Promise<ArrayBuffer> {
   const { book, plans } = prepareExcelPivots(workbook, pivots);
   const excel = new ExcelJS.Workbook();
+  const anchors = new Map<string, Set<string>>();
+  for (const { request } of workbookDataTables(book)) {
+    const anchor = tableBody(request.range);
+    const keys = anchors.get(request.sheetId) ?? new Set<string>();
+    anchors.set(request.sheetId, keys);
+    keys.add(`${anchor.startRow}:${anchor.startColumn}`);
+  }
   excel.creator = 'Clearcell'; excel.calcProperties.fullCalcOnLoad = true; excel.properties.date1904 = book.dateSystem === DateSystem.Date1904;
   for (const id of book.sheetOrder) {
     const source = book.sheets[id];
@@ -161,7 +173,9 @@ export async function exportXlsx(workbook: IWorkbookData, vba?: VbaProject, pivo
       if (!data) continue;
       const target = ws.getCell(Number(r) + 1, Number(c) + 1);
       const value = data.p?.body?.dataStream ? cellText(data) : data.v ?? null;
-      target.value = data.f ? { formula: data.f.replace(/^=/, ''), result: value ?? undefined } : value;
+      const formula = anchors.get(id)?.has(`${r}:${c}`) ? dataTablePlaceholder : data.f?.replace(/^=/, '');
+      const result = value !== null && data.t === CellValueType.BOOLEAN ? Boolean(value) : value;
+      target.value = formula ? { formula, result: result ?? undefined } : result;
       const resolve = (s: IStyleData | string | null | undefined | void) => typeof s === 'string' ? book.styles[s] ?? {} : s ?? {};
       const style = { ...resolve(book.defaultStyle), ...resolve(source.defaultStyle), ...resolve(source.columnData?.[Number(c)]?.s), ...resolve(source.rowData?.[Number(r)]?.s), ...resolve(data.s) };
       exportStyle(style, target);
@@ -172,7 +186,8 @@ export async function exportXlsx(workbook: IWorkbookData, vba?: VbaProject, pivo
     if (source.freeze?.xSplit || source.freeze?.ySplit) ws.views = [{ state: 'frozen', xSplit: source.freeze.xSplit, ySplit: source.freeze.ySplit }];
   }
   const withNames = await writeDefinedNames(await excel.xlsx.writeBuffer() as unknown as ArrayBuffer, book);
-  const bytes = await writeExcelPivots(withNames, plans);
+  const withPivots = await writeExcelPivots(withNames, plans);
+  const bytes = await writeDataTables(withPivots, book);
   return vba ? writeVbaProject(bytes, book, vba) : bytes;
 }
 

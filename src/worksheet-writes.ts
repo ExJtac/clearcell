@@ -4,9 +4,11 @@ import { SetRangeValuesCommand, type ISetRangeValuesCommandParams } from '@unive
 import type { FWorksheet } from '@univerjs/sheets/facade';
 import type { Scalar } from './analytics';
 
-export type WorksheetWrite = { row: number; column: number } & ({ kind: 'value'; value: Scalar } | { kind: 'formula'; formula: string });
+export type WorksheetWrite = { row: number; column: number } & ({ kind: 'value'; value: Scalar; custom?: ICellData['custom'] } | { kind: 'formula'; formula: string });
 
-export function applyWorksheetWrites(api: FUniver, sheet: FWorksheet, writes: WorksheetWrite[]): boolean {
+export type WorksheetEdit = WorksheetWrite | { row: number; column: number; kind: 'custom'; custom: ICellData['custom'] };
+
+export function applyWorksheetWrites(api: FUniver, sheet: FWorksheet, writes: WorksheetEdit[]): boolean {
   if (!writes.length) return true;
 
   const value: Record<number, Record<number, ICellData>> = {};
@@ -18,8 +20,13 @@ export function applyWorksheetWrites(api: FUniver, sheet: FWorksheet, writes: Wo
     range.endRow = Math.max(range.endRow, row);
     range.startColumn = Math.min(range.startColumn, column);
     range.endColumn = Math.max(range.endColumn, column);
+    if (write.kind === 'custom') {
+      (value[row] ??= {})[column] = { custom: write.custom };
+      continue;
+    }
     const cell = write.kind === 'formula' ? { f: write.formula, v: null, t: null }
       : {
+        ...(write.custom === undefined ? {} : { custom: write.custom }),
         f: null,
         v: write.value,
         t: typeof write.value === 'number' ? CellValueType.NUMBER

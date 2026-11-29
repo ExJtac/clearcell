@@ -1,13 +1,14 @@
-import type { IWorkbookData } from '@univerjs/core';
 import type { FUniver } from '@univerjs/core/facade';
 import type { FWorkbook, FWorksheet } from '@univerjs/sheets/facade';
-import { applyWorksheetWrites, type WorksheetWrite } from '../worksheet-writes';
-import type { AnalysisCell, AnalysisRequest, AnalysisResult } from './analysis';
-import type { WorkerRequest, WorkerResponse } from './worker';
+import { applyWorksheetWrites, type WorksheetEdit } from '../worksheet-writes';
+import type { AnalysisCell, AnalysisRequest } from './analysis';
+import { runAnalysis } from './client';
+import { bodyCells, dataTablesOn, overlapsTable, tableInputMarker, tableInputs, tableMarker, withoutTableMarker } from './tables';
 
 type Controls = {
   api: FUniver;
   workbook: () => FWorkbook;
+  refresh: () => Promise<void>;
   revision: () => number;
   $: <T extends HTMLElement = HTMLElement>(selector: string) => T;
   action: (selector: string, handler: () => void | Promise<void>) => void;
@@ -18,34 +19,6 @@ type Controls = {
   escape: (value: unknown) => string;
 };
 
-async function runAnalysis(workbook: IWorkbookData, request: AnalysisRequest, signal: AbortSignal): Promise<AnalysisResult> {
-  const { default: AnalysisWorker } = await import('./worker?worker&inline');
-  signal.throwIfAborted();
-  return new Promise((resolve, reject) => {
-    const worker = new AnalysisWorker();
-    const timeout = setTimeout(() => complete(() => reject(new Error('The workbook calculation exceeded 60 seconds.'))), 60_000);
-    function complete(handler: () => void) {
-      clearTimeout(timeout);
-      signal.removeEventListener('abort', abort);
-      worker.terminate();
-      handler();
-    }
-    function abort() { complete(() => reject(signal.reason)); }
-
-    signal.addEventListener('abort', abort, { once: true });
-    worker.onmessage = (event: MessageEvent<WorkerResponse>) => complete(() => {
-      const response = event.data;
-      if (response.ok) resolve(response.result);
-      else reject(new Error(response.error));
-    });
-    worker.onerror = event => complete(() => reject(new Error(event.message || 'The calculation worker failed to start.')));
-    worker.onmessageerror = () => complete(() => reject(new Error('The workbook calculation returned invalid data.')));
-    const message: WorkerRequest = { workbook, request };
-    try { worker.postMessage(message); }
-    catch (reason) { complete(() => reject(reason)); }
-  });
-}
-
 function position(sheet: FWorksheet, value: string): AnalysisCell {
   const address = value.trim();
   if (!/^\$?[a-z]{1,3}\$?[1-9]\d{0,6}$/i.test(address)) throw new Error('Enter a single cell address such as A1.');
@@ -55,12 +28,40 @@ function position(sheet: FWorksheet, value: string): AnalysisCell {
 }
 
 export function showWhatIf(ui: Controls) {
+  const activeBook = ui.workbook();
+  const activeSheet = activeBook.getActiveSheet();
+  const tables = dataTablesOn(activeSheet.getSheet().getSnapshot());
   ui.panel('What-if analysis', `
     <button id="what-if-seek" class="primary full">Goal Seek</button>
     <p>Find the input that brings a formula to a specified result.</p>
     <button id="what-if-table" class="quiet full">Data table from selection</button>
     <p>Compare formula results across a list or grid of trial values.</p>
+    ${tables.length ? '<h3>Live data tables</h3><button id="what-if-refresh" class="quiet full">Refresh data tables</button>' : ''}
+    ${tables.map(({ request }, index) => `<div class="pivot-actions">
+      <button id="what-if-select-${index}" class="quiet">${ui.escape(activeSheet.getRange(request.range).getA1Notation())}</button>
+      <button id="what-if-remove-${index}" class="quiet">Remove table</button>
+    </div>`).join('')}
   `);
+  if (tables.length) ui.action('#what-if-refresh', async () => {
+    await ui.refresh();
+    ui.toast('Data tables recalculated.');
+  });
+  tables.forEach((table, index) => {
+    ui.action(`#what-if-select-${index}`, () => {
+      activeBook.setActiveSheet(activeSheet);
+      activeSheet.getRange(table.request.range).activate();
+    });
+    ui.action(`#what-if-remove-${index}`, () => {
+      const data = activeSheet.getSheet().getSnapshot();
+      if (!dataTablesOn(data).some(item => item.id === table.id)) throw new Error('The table has changed. Reopen What-if analysis.');
+      const writes: WorksheetEdit[] = [...bodyCells(table.request.range), ...tableInputs(table.request)].map(({ row, column }) => ({
+        kind: 'custom', row, column, custom: withoutTableMarker(table, data.cellData?.[row]?.[column]),
+      }));
+      if (!applyWorksheetWrites(ui.api, activeSheet, writes)) throw new Error('The worksheet rejected the edit.');
+      showWhatIf(ui);
+      ui.toast('Data table removed. The calculated values remain in the worksheet.');
+    });
+  });
   const text = (id: string) => ui.$<HTMLInputElement>(id).value;
   ui.action('#what-if-seek', () => {
     const book = ui.workbook();
@@ -97,6 +98,9 @@ export function showWhatIf(ui: Controls) {
       const row = text('#what-if-row-input').trim();
       const column = text('#what-if-column-input').trim();
       if (!row && !column) throw new Error('Enter a row input cell, a column input cell, or both.');
+      if (dataTablesOn(sheet.getSheet().getSnapshot()).some(table => overlapsTable(range, table))) {
+        throw new Error('Select a range outside the existing data tables.');
+      }
       return {
         kind: 'data-table', sheetId: sheet.getSheetId(), range,
         rowInput: row ? position(sheet, row) : undefined, columnInput: column ? position(sheet, column) : undefined,
@@ -122,7 +126,7 @@ function openAnalysis(ui: Controls, book: FWorkbook, sheet: FWorksheet, title: s
   const status = ui.$('#what-if-status');
   const preview = ui.$('#what-if-preview');
   let pending: AbortController | undefined;
-  let ready: { revision: number; writes: WorksheetWrite[]; message: string } | undefined;
+  let ready: { revision: number; writes: WorksheetEdit[]; message: string } | undefined;
   const active = () => ui.workbook().getId() === book.getId() && ui.workbook().getActiveSheet().getSheetId() === sheet.getSheetId();
   const invalidate = () => { ready = undefined; apply.hidden = true; preview.replaceChildren(); };
   ui.dialog.querySelectorAll('input').forEach(input => input.addEventListener('input', () => {
@@ -158,17 +162,25 @@ function openAnalysis(ui: Controls, book: FWorkbook, sheet: FWorksheet, title: s
         const { row, column } = request.changing;
         ready = { revision, writes: [{ kind: 'value', row, column, value: best.input }], message: 'Goal Seek result applied.' };
         apply.textContent = 'Apply input';
-      } else if (result.kind === 'data-table') {
+      } else if (result.kind === 'data-table' && request.kind === 'data-table') {
         status.textContent = 'Review the results before replacing the cells in the table body.';
         const cropped = result.values.length > 12 || result.values[0].length > 10;
         preview.innerHTML = `<div class="pivot-scroll"><table aria-label="Data table preview"><tbody>${result.values.slice(0, 12).map(row =>
           `<tr>${row.slice(0, 10).map(value => `<td>${ui.escape(value ?? '')}</td>`).join('')}</tr>`
         ).join('')}</tbody></table></div>${cropped ? '<p>Preview shows up to 12 rows and 10 columns.</p>' : ''}`;
-        const writes: WorksheetWrite[] = result.values.flatMap((row, r) => row.map((value, c) => ({
-          kind: 'value', row: result.range.startRow + r, column: result.range.startColumn + c, value,
-        })));
-        ready = { revision, writes, message: 'Data table results written to the worksheet.' };
-        apply.textContent = 'Write results';
+        const table = { id: crypto.randomUUID(), request };
+        const data = sheet.getSheet().getSnapshot();
+        const writes: WorksheetEdit[] = result.values.flatMap((values, r) => values.map((value, c) => {
+          const row = result.range.startRow + r;
+          const column = result.range.startColumn + c;
+          return { kind: 'value', row, column, value, custom: tableMarker(table, data.cellData?.[row]?.[column], row, column) };
+        }));
+        for (const input of tableInputs(request)) {
+          const { row, column } = input;
+          writes.push({ kind: 'custom', row, column, custom: tableInputMarker(table, data.cellData?.[row]?.[column], input) });
+        }
+        ready = { revision, writes, message: 'Live data table created.' };
+        apply.textContent = 'Create live table';
       }
       apply.hidden = !ready;
     } catch (reason) {
@@ -192,6 +204,7 @@ function openAnalysis(ui: Controls, book: FWorkbook, sheet: FWorksheet, title: s
     }
     ui.toast(ready.message);
     ui.dialog.close();
+    showWhatIf(ui);
   });
 }
 

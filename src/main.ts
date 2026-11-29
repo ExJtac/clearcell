@@ -31,6 +31,7 @@ import { blankWorkbook, demoWorkbook, documentFor, parseDocument, uid, type Docu
 import { getSource, listDocuments, loadLast, saveDocument, saveSource } from './storage';
 import { exportCsv, exportNotice, exportXlsx, importCsv, importXlsx } from './exchange';
 import { exportSnapshot } from './export-snapshot';
+import { watchDataTables } from './what-if/live';
 import { isTransform, parseAutomation, runQuery, transforms, type PowerQuery, type QuerySpec, type Scalar, type StepQuery } from './analytics';
 import { bindPivotFilters } from './pivot-filters-ui';
 import { aggregates, buildPivot, type Aggregate, type PivotSpec } from './pivot';
@@ -67,6 +68,7 @@ let timer: ReturnType<typeof setTimeout> | undefined;
 let saveQueue: Promise<void> = Promise.resolve();
 let version = 0;
 let subscription: { dispose(): void } | undefined;
+let liveTables: ReturnType<typeof watchDataTables> | undefined;
 let chartInstances: Chart[] = [];
 let loading = false;
 let toastTimer: ReturnType<typeof setTimeout>;
@@ -121,12 +123,14 @@ async function openDocument(document: Document) {
   try { book = univerAPI.createWorkbook(document.workbook); }
   catch (reason) { loading = false; throw reason; }
   subscription?.dispose();
+  liveTables?.dispose();
   if (old) univerAPI.disposeUnit(old.getId());
   current = document; version++; dirty = false;
   nameInput.value = document.workbook.name;
   $('#notice').hidden = !document.warnings.length;
   $('#notice').textContent = document.warnings.length ? 'Imported with compatibility limits. Open Guide to review them; your original file is retained.' : '';
   subscription = book.onCommandExecuted(command => { if (command.type === CommandType.MUTATION) markDirty(); });
+  liveTables = watchDataTables(univerAPI, book, error);
   loading = false; closePanel(); markDirty(); await flush();
 }
 function download(data: BlobPart, filename: string, mime = 'application/octet-stream') {
@@ -235,7 +239,8 @@ action('#download', () => {
     <p class="fineprint">${exportNotice}</p>
     <p id="save-excel-error" class="compatibility-note" role="alert" hidden></p>
   `);
-  action('#save-native', () => {
+  action('#save-native', async () => {
+    await liveTables?.settle();
     download(JSON.stringify(snapshot()), filename('clearcell'), 'application/json');
     dialog.close();
     toast('Workbook download started.');
@@ -251,6 +256,7 @@ action('#download', () => {
         const name = filename(format);
         const pivots = $<HTMLInputElement>('#save-pivots')?.checked
           ? current.pivots?.filter(pivot => workbook().getSheetBySheetId(pivot.sheetId)) : undefined;
+        await liveTables?.settle();
         const bytes = await exportXlsx(exportSnapshot(workbook()), format === 'xlsm' ? vba : undefined, pivots);
         const mime = format === 'xlsm' ? 'application/vnd.ms-excel.sheet.macroEnabled.12'
           : 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
@@ -858,7 +864,7 @@ action('#what-if', async () => {
   const unit = workbook().getId();
   const { showWhatIf } = await import('./what-if/ui');
   if (workbook().getId() !== unit) return;
-  showWhatIf({ api: univerAPI, workbook, revision: () => version, $, action, panel: openPanel, modal, dialog, toast, escape });
+  showWhatIf({ api: univerAPI, workbook, refresh: async () => { await liveTables?.refresh(); }, revision: () => version, $, action, panel: openPanel, modal, dialog, toast, escape });
 });
 
 action('#help', () => {

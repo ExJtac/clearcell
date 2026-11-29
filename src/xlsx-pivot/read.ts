@@ -4,7 +4,8 @@ import type { Scalar } from '../analytics';
 import { uid } from '../model';
 import { isPivotLayout, pivotCategory, type Aggregate, type PivotReportFilter, type PivotSpec } from '../pivot';
 import { readPart, scanXml, workbookPart, type XmlTag } from '../xlsx-package';
-import { cellCount, isPartTag, maxPivotCells, parseRange, relationshipId, relationships, relationType, target, workbookStructure } from './package';
+import { cellCount, isPartTag, parseRange, relationshipId, relationships, relationType, target, workbookStructure } from '../xlsx-package';
+import { maxPivotCells } from './package';
 
 type Source = { sheetId: string; range: IRange; fields: Scalar[][] };
 type PivotItem = { cacheIndex: number; hidden: boolean };
