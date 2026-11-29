@@ -147,10 +147,11 @@ function serializedNames(book: IWorkbookData): string {
   }).join('');
 }
 
-export async function writeWorkbookNamesAndPrintOptions(bytes: ArrayBuffer, book: IWorkbookData): Promise<ArrayBuffer> {
+export async function writeWorkbookNamesAndPrintOptions(bytes: ArrayBuffer, book: IWorkbookData, queryNames: ExcelName[] = []): Promise<ArrayBuffer> {
   const pageNames = printNames(book).map(({ name, localSheetId, definition }) =>
     `<definedName name="${name}" localSheetId="${localSheetId}">${xmlText(definition)}</definedName>`).join('');
-  const names = serializedNames(book) + pageNames;
+  const sources = queryNames.map(({ name, definition }) => `<definedName name="${xmlText(name)}">${xmlText(definition)}</definedName>`).join('');
+  const names = serializedNames(book) + sources + pageNames;
   const gridlineSheets = new Set(book.sheetOrder.flatMap(id => {
     const sheet = book.sheets[id];
     return printSettings(sheet).gridlines ? [sheet.name ?? 'Sheet'] : [];

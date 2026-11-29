@@ -35,6 +35,7 @@ import { getSource, listDocuments, loadLast, saveDocument, saveSource } from './
 import { exportCsv, exportNotice, exportXlsx, importCsv, importXlsx } from './exchange';
 import { isCompoundFile } from './compound-file';
 import { runExcelEncryption } from './excel-encryption-client';
+import type { WorkbookQuerySource } from './power-query';
 import { exportSnapshot } from './export-snapshot';
 import { watchDataTables } from './what-if/live';
 import { isTransform, parseAutomation, runQuery, transforms, type PowerQuery, type QuerySpec, type Scalar, type StepQuery } from './analytics';
@@ -399,6 +400,8 @@ action('#download', () => {
   const vba = current.vba;
   const protectedSession = Boolean(encryptedSource);
   const hasPivots = Boolean(current.pivots?.some(pivot => workbook().getSheetBySheetId(pivot.sheetId)));
+  const queries = current.queries?.filter((query): query is PowerQuery => query.language === 'm' &&
+    (Boolean(query.excelMember) || Boolean(workbook().getSheetBySheetId(query.sheetId)))) ?? [];
   const signal = modal('Download workbook', `
     ${protectedSession ? '<p>Save the changes from this session in a password-encrypted Excel workbook.</p>'
       : '<p>A Clearcell workbook retains the editor snapshot, charts, pivot definitions, data queries, the data model, saved VBA source, scenarios, and any imported VBA project.</p>'}
@@ -414,6 +417,7 @@ action('#download', () => {
       ${protectedSession ? '' : '<button id="save-csv"><strong>CSV data</strong><span>.csv · active sheet values only</span></button>'}
     </div>
     ${hasPivots ? '<label class="checkbox-label"><input id="save-pivots" type="checkbox" checked> Include editable PivotTables in Excel exports</label>' : ''}
+    ${queries.length ? '<label class="checkbox-label"><input id="save-m-queries" type="checkbox" checked> Include Power Query definitions in Excel exports</label>' : ''}
     <p class="fineprint">${exportNotice}</p>
     <p id="save-excel-error" class="compatibility-note" role="alert" hidden></p>
   `);
@@ -452,11 +456,12 @@ action('#download', () => {
         const name = filename(format);
         const pivots = $<HTMLInputElement>('#save-pivots')?.checked
           ? current.pivots?.filter(pivot => workbook().getSheetBySheetId(pivot.sheetId)) : undefined;
+        const savedQueries = $<HTMLInputElement>('#save-m-queries')?.checked ? queries : [];
         await liveTables?.settle();
         const book = exportSnapshot(workbook());
         const revision = version;
         const charts = current.charts.filter(chart => [...chartSheets(chart)].every(id => Object.hasOwn(book.sheets, id)));
-        let bytes = await exportXlsx(book, format === 'xlsm' ? vba : undefined, pivots, charts);
+        let bytes = await exportXlsx(book, format === 'xlsm' ? vba : undefined, pivots, charts, savedQueries);
         if (password !== undefined) {
           bytes = await runExcelEncryption({ kind: 'encrypt', bytes, password }, signal);
         }
@@ -1084,9 +1089,9 @@ function saveQuery(updated: QuerySpec) {
   showQueries(updated.id);
 }
 
-function namedQuerySources(): ReadonlyMap<string, () => Scalar[][]> {
+function namedQuerySources(): ReadonlyMap<string, WorkbookQuerySource> {
   const book = workbook();
-  const sources = new Map<string, () => Scalar[][]>();
+  const sources = new Map<string, WorkbookQuerySource>();
   for (const name of book.getDefinedNames()) {
     if (!name.isWorkbookScope() && name.getLocalSheetId()) continue;
     const reference = name.getFormulaOrRefString();
@@ -1096,21 +1101,21 @@ function namedQuerySources(): ReadonlyMap<string, () => Scalar[][]> {
     const sheet = book.getSheetByName(parsed.sheetName);
     if (!sheet) continue;
     const id = sheet.getSheetId();
-    sources.set(name.getName(), () => rangeValues(id, parsed.range));
+    sources.set(name.getName(), { load: () => typedRangeValues(id, parsed.range), hasHeader: false });
   }
   const workbookTables = univer.__getInjector().get(WorkbookTableService).tables(book.getId());
   for (const table of workbookTables) {
     const data = { ...table.range, startRow: table.range.startRow + (table.showHeader ? 1 : 0),
       endRow: table.range.endRow - (table.showTotals ? 1 : 0) };
-    sources.set(table.name, () => [table.columns.map(column => column.name),
-      ...(data.startRow <= data.endRow ? typedRangeValues(table.sheetId, data) : [])]);
+    sources.set(table.name, { hasHeader: true, load: () => [table.columns.map(column => column.name),
+      ...(data.startRow <= data.endRow ? typedRangeValues(table.sheetId, data) : [])] });
   }
   return sources;
 }
 
 function editMQuery(query: PowerQuery) {
   modal('Power Query editor', `
-    <p><code>Source</code> reads the selected range. <code>Excel.CurrentWorkbook()</code> reads workbook tables and workbook-scoped named ranges with headers.</p>
+    <p><code>Source</code> reads the selected range. <code>Excel.CurrentWorkbook()</code> reads workbook tables and named ranges. Use <code>Table.PromoteHeaders</code> to use a named range’s first row as column names.</p>
     <label>Name<input id="query-title" value="${escape(query.title)}" maxlength="100"></label>
     <label class="checkbox-label"><input type="checkbox" id="query-header"> First row of Source is a header</label>
     <label>M code<textarea id="m-query-source" rows="12" maxlength="65536" spellcheck="false">${escape(query.source)}</textarea></label>

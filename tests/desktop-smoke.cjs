@@ -544,7 +544,8 @@ async function testNote(window) {
 }
 
 async function testPowerQuery(window) {
-  const result = await window.webContents.executeJavaScript(`(async () => {
+  const view = window.webContents;
+  const result = await view.executeJavaScript(`(async () => {
     const wait = async test => {
       for (let attempt = 0; attempt < 160; attempt++) {
         const value = test();
@@ -567,6 +568,44 @@ async function testPowerQuery(window) {
       .some(tab => tab.getAttribute('aria-selected') === 'true' && tab.textContent.startsWith('Query')));
   })()`, true);
   if (!result) throw new Error('Power Query did not open the generated worksheet.');
+
+  const exportPath = path.join(profile, 'query-smoke.xlsx');
+  const downloaded = waitForWorkbookDownload(view, exportPath);
+  await view.executeJavaScript(`(async () => {
+    document.querySelector('#download').click();
+    for (let attempt = 0; attempt < 120; attempt++) {
+      const include = document.querySelector('#save-m-queries');
+      if (include?.checked) {
+        document.querySelector('#save-xlsx').click();
+        return;
+      }
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
+    throw new Error('The Power Query export option was unavailable.');
+  })()`, true);
+  await downloaded;
+  const file = readFileSync(exportPath).toString('base64');
+  await view.executeJavaScript(`(async () => {
+    const wait = async (predicate, failure) => {
+      for (let attempt = 0; attempt < 160; attempt++) {
+        const value = predicate();
+        if (value) return value;
+        await new Promise(resolve => setTimeout(resolve, 50));
+      }
+      throw new Error(failure);
+    };
+    const input = document.querySelector('#file');
+    const raw = Uint8Array.from(atob(${JSON.stringify(file)}), value => value.charCodeAt(0));
+    const transfer = new DataTransfer();
+    transfer.items.add(new File([raw], 'query-smoke.xlsx'));
+    input.files = transfer.files;
+    input.dispatchEvent(new Event('change'));
+    await wait(() => document.querySelector('#toast').textContent.startsWith('Opened query-smoke.xlsx'), 'The Power Query export did not reopen.');
+    document.querySelector('#transform').click();
+    const run = await wait(() => document.querySelector('#query-run'), 'The reopened query was missing.');
+    run.click();
+    await wait(() => document.querySelector('#toast').textContent === 'Query results copied to a new worksheet.', 'The exported Power Query did not run.');
+  })()`, true);
 }
 
 async function testPivotAxes(window) {
@@ -651,15 +690,19 @@ async function testPivotAxes(window) {
   }
 }
 
+function waitForWorkbookDownload(view, destination) {
+  return new Promise((resolve, reject) => {
+    view.session.once('will-download', (_event, item) => {
+      item.setSavePath(destination);
+      item.once('done', (_event, state) => state === 'completed' ? resolve() : reject(new Error(`The workbook download ${state}.`)));
+    });
+  });
+}
+
 async function testEncryptedWorkbook(window) {
   const view = window.webContents;
   const destination = path.join(profile, 'encrypted-smoke.xlsx');
-  const downloaded = new Promise((resolve, reject) => {
-    view.session.once('will-download', (_event, item) => {
-      item.setSavePath(destination);
-      item.once('done', (_event, state) => state === 'completed' ? resolve() : reject(new Error(`The encrypted download ${state}.`)));
-    });
-  });
+  const downloaded = waitForWorkbookDownload(view, destination);
   const password = 'Synthetic workbook encryption test';
   await view.executeJavaScript(`(async () => {
     document.querySelector('#download').click();

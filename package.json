@@ -3,6 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "description": "A local-first spreadsheet workspace for the browser and desktop",
+  "homepage": "https://clearcell-workspace.james463760.chatgpt.site",
   "type": "module",
   "main": "desktop/main.cjs",
   "scripts": {
@@ -43,7 +44,8 @@
         "AppImage",
         "deb"
       ],
-      "category": "Office"
+      "category": "Office",
+      "maintainer": "Clearcell contributors"
     }
   },
   "devDependencies": {

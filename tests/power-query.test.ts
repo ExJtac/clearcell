@@ -14,10 +14,10 @@ it('runs Power Query M against a worksheet selection using quoted steps, types, 
 
 it('reads named workbook data on demand through the Excel.CurrentWorkbook lookup syntax', async () => {
   const sources = new Map([
-    ['Sales', () => [['Amount'], [5], [15]]],
-    ['Other', () => { throw new Error('Unrelated worksheets must not be read.'); }],
+    ['Sales', { hasHeader: false, load: () => [['Amount'], [5], [15]] }],
+    ['Other', { hasHeader: false, load: () => { throw new Error('Unrelated worksheets must not be read.'); } }],
   ]);
-  const m = 'Table.SelectRows(Excel.CurrentWorkbook(){[Name="Sales"]}[Content], each [Amount] > 10)';
+  const m = 'Table.SelectRows(Table.PromoteHeaders(Excel.CurrentWorkbook(){[Name="Sales"]}[Content]), each [Amount] > 10)';
   await expect(evaluatePowerQuery(m, [], true, sources)).resolves.toEqual([['Amount'], [15]]);
 });
 

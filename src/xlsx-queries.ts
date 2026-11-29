@@ -3,7 +3,7 @@ import JSZip from 'jszip';
 import type { PowerQuery } from './analytics';
 import { scanXml } from './xlsx-package';
 
-const mashupNamespace = 'http://schemas.microsoft.com/DataMashup';
+export const mashupNamespace = 'http://schemas.microsoft.com/DataMashup';
 
 function decodeText(bytes: Uint8Array) {
   const first = bytes[0];
@@ -59,7 +59,7 @@ export async function readExcelQueries(zip: JSZip, book: IWorkbookData) {
         queries.push({
           id: crypto.randomUUID(), title: member.name, sheetId, language: 'm', hasHeader: false, source: member.source,
           range: { startRow: 0, endRow: 0, startColumn: 0, endColumn: 0 },
-          excelMember: { group, name: member.name },
+          excelMember: { group, name: member.name, shared: member.shared },
         });
       }
     } catch {

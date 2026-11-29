@@ -1,10 +1,12 @@
 import ExcelJS from 'exceljs';
 import JSZip from 'jszip';
 import { expect, it } from 'vitest';
-import { importXlsx } from '../src/exchange';
-import { parseDocument } from '../src/model';
+import type { PowerQuery, Scalar } from '../src/analytics';
+import { exportXlsx, importXlsx } from '../src/exchange';
+import { blankWorkbook, parseDocument } from '../src/model';
 import { evaluatePowerQuery } from '../src/power-query';
 import { workbookTables } from '../src/workbook-tables';
+import { definedNames } from '../src/xlsx-names';
 
 it('reads UTF-16 Excel DataMashup definitions and evaluates linked queries against workbook tables', async () => {
   const excel = new ExcelJS.Workbook();
@@ -40,7 +42,7 @@ shared Filtered = Table.SelectRows(#"Workbook rows", each [Amount] > 20);`);
   const data = workbook.sheets[table.sheetId].cellData!;
   const rows = [table.columns.map(column => column.name), [data[1][0]!.v!, data[1][1]!.v!], [data[2][0]!.v!, data[2][1]!.v!]];
   const members = new Map(m.map(query => [query.excelMember!.name, query.source]));
-  const result = await evaluatePowerQuery(m[1].source, [[null]], false, new Map([[table.name, () => rows]]), { active: 'Filtered', members });
+  const result = await evaluatePowerQuery(m[1].source, [[null]], false, new Map([[table.name, { hasHeader: true, load: () => rows }]]), { active: 'Filtered', members });
   expect(result).toEqual([['Item', 'Amount'], ['Pear', 45]]);
 });
 
@@ -55,4 +57,52 @@ it('keeps worksheet data when an embedded query package is invalid', async () =>
   expect(imported.value.warnings).toContain('Some Power Query definitions could not be read.');
   const { workbook } = imported.value;
   expect(workbook.sheets[workbook.sheetOrder[0]].cellData?.[0]?.[0]?.v).toBe(88);
+});
+
+it('exports a local workbook range and retained section members as Power Query connections', async () => {
+  const workbook = blankWorkbook('Sales export');
+  const [sheetId] = workbook.sheetOrder;
+  const sheet = workbook.sheets[sheetId];
+  sheet.name = "Trader's data";
+  const rows: Scalar[][] = [['Item', 'Amount'], ['Apple', 10], ['Pear', 45]];
+  rows.forEach((row, r) => row.forEach((v, c) => { (sheet.cellData![r] ??= {})[c] = { v }; }));
+  const base = { language: 'm' as const, sheetId, hasHeader: true, range: { startRow: 0, endRow: 2, startColumn: 0, endColumn: 1 } };
+  const queries: PowerQuery[] = [
+    { ...base, id: 'sales', title: 'Filtered Sales', source: 'Table.SelectRows(Source, each [Amount] > 20)' },
+    { ...base, id: 'helper', title: 'Helper', source: '#table({"Test"}, {{7}})', excelMember: { name: 'Helper', group: 'imported', shared: false } },
+    { ...base, id: 'shown', title: 'Public view', source: 'Helper', excelMember: { name: 'Public view', group: 'imported', shared: true } },
+  ];
+  const bytes = await exportXlsx(workbook, undefined, [], [], queries);
+  const archive = await JSZip.loadAsync(bytes);
+  const rels = await archive.file('xl/_rels/workbook.xml.rels')!.async('string');
+  expect(rels).toContain('/customXml" Target="../customXml/item1.xml"');
+  expect(rels).toContain('/connections" Target="connections.xml"');
+  const links = await archive.file('xl/connections.xml')!.async('string');
+  expect(links).toContain('name="Query - Filtered Sales"');
+  expect(links).toContain('name="Query - Public view"');
+  expect(links).not.toContain('name="Query - Helper"');
+  expect(links).toContain('command="SELECT * FROM [Filtered Sales]"');
+  const xml = await archive.file('customXml/item1.xml')!.async('string');
+  const binary = Buffer.from(/<DataMashup[^>]*>([^<]+)<\/DataMashup>/.exec(xml)![1], 'base64');
+  expect(binary.readUInt32LE(0)).toBe(0);
+  const archiveEnd = 8 + binary.readUInt32LE(4);
+  const permissionsEnd = archiveEnd + 4 + binary.readUInt32LE(archiveEnd);
+  const metadataEnd = permissionsEnd + 4 + binary.readUInt32LE(permissionsEnd);
+  expect(binary.subarray(archiveEnd + 4, permissionsEnd).toString()).toContain('<FirewallEnabled>true</FirewallEnabled>');
+  expect(binary.subarray(metadataEnd)).toEqual(Buffer.from([1, 0, 0, 0, 0]));
+
+  const reopened = await importXlsx(bytes, 'query-export.xlsx');
+  if (!reopened.ok) throw new Error(reopened.error);
+  const [name] = definedNames(reopened.value.workbook);
+  expect(name).toMatchObject({ name: 'ClearcellQuerySource_1', formulaOrRefString: "'Trader''s data'!$A$1:$B$3" });
+  const imported = reopened.value.queries?.filter(query => query.language === 'm') ?? [];
+  expect(imported.map(query => [query.title, query.excelMember?.shared])).toEqual([
+    ['Filtered Sales', true], ['Helper', false], ['Public view', true],
+  ]);
+  const members = new Map(imported.map(query => [query.title, query.source]));
+  const sources = new Map([[name.name, { hasHeader: false, load: () => rows }]]);
+  expect(await evaluatePowerQuery(imported[0].source, [[null]], false, sources, { active: 'Filtered Sales', members }))
+    .toEqual([['Item', 'Amount'], ['Pear', 45]]);
+  expect(await evaluatePowerQuery(imported[2].source, [[null]], false, sources, { active: 'Public view', members }))
+    .toEqual([['Test'], [7]]);
 });

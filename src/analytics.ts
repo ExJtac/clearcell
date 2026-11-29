@@ -19,7 +19,7 @@ type QuerySource = {
   hasHeader: boolean;
 };
 export type StepQuery = QuerySource & { language?: undefined; steps: Transform[] };
-export type PowerQuery = QuerySource & { language: 'm'; source: string; excelMember?: { group: string; name: string } };
+export type PowerQuery = QuerySource & { language: 'm'; source: string; excelMember?: { group: string; name: string; shared?: boolean } };
 export type QuerySpec = StepQuery | PowerQuery;
 
 export function isTransform(value: unknown): value is Transform {

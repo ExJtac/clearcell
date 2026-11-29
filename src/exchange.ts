@@ -3,6 +3,7 @@ import Papa from 'papaparse';
 import { CellValueType, DateSystem, type ICellData, type IStyleData, type IWorkbookData, type ISheetDataValidationRule } from '@univerjs/core';
 import { readVbaProject, writeVbaProject, type VbaProject } from './xlsx-vba';
 import type { ChartSpec } from './charts';
+import type { PowerQuery } from './analytics';
 import { workbookTables } from './workbook-tables';
 import { loadExcelTables, writeExcelTables } from './xlsx-tables';
 import { loadChartSheetTabs, readExcelCharts } from './xlsx-charts/read';
@@ -28,7 +29,7 @@ import { blankWorkbook, cellText, documentFor, uid, type Document, type Result }
 
 const borders = ['none', 'thin', 'hair', 'dotted', 'dashed', 'dashDot', 'dashDotDot', 'double', 'medium', 'mediumDashed', 'mediumDashDot', 'mediumDashDotDot', 'slantDashDot', 'thick'] as const;
 const importNotice = 'Excel compatibility is partial: cells, formulas, basic styles, merges, dimensions, hidden sheets, frozen panes, defined names, supported what-if data tables, scenarios, data validation rules, supported conditional formats, worksheet filters, structured tables, page setup, workbook and worksheet protection, hyperlinks, cell notes, embedded worksheet images, and supported charts are imported. Macro controls, unsupported query or connection data, external workbook links, and other metadata have compatibility limits. The original file is retained separately on this device.';
-export const exportNotice = 'XLSX exports include cells, formulas, basic styles, merges, dimensions, frozen panes, and defined names. Supported worksheet PivotTables and live what-if data tables export with their saved results. Scenarios, standard Excel validation rules, supported conditional formats, worksheet value and comparison filters, structured tables, page setup, workbook and worksheet protection, hyperlinks, cell notes, embedded PNG, JPEG, and GIF worksheet images, and supported charts are included. Clearcell data queries, the data model, multi-select and checkbox rules, filter-by-color settings, other image types and groups, and other plugin data require the .clearcell format. Excel will recalculate formulas when opened.';
+export const exportNotice = 'XLSX exports include cells, formulas, basic styles, merges, dimensions, frozen panes, and defined names. Supported worksheet PivotTables and live what-if data tables export with their saved results. Scenarios, standard Excel validation rules, supported conditional formats, worksheet value and comparison filters, structured tables, page setup, workbook and worksheet protection, hyperlinks, cell notes, embedded PNG, JPEG, and GIF worksheet images, and supported charts are included. Power Query (M) definitions can be included as connections. Clearcell step queries, the data model, multi-select and checkbox rules, filter-by-color settings, other image types and groups, and other plugin data require the .clearcell format. Excel will recalculate formulas when opened.';
 
 function color(value: Partial<ExcelJS.Color> | undefined): string | undefined {
   return value?.argb ? `#${value.argb.slice(-6)}` : undefined;
@@ -235,9 +236,11 @@ function exportStyle(style: IStyleData, target: ExcelJS.Cell) {
   }
 }
 
-export async function exportXlsx(workbook: IWorkbookData, vba?: VbaProject, pivots: PivotSpec[] = [], charts: ChartSpec[] = []): Promise<ArrayBuffer> {
+export async function exportXlsx(workbook: IWorkbookData, vba?: VbaProject, pivots: PivotSpec[] = [], charts: ChartSpec[] = [], queries: PowerQuery[] = []): Promise<ArrayBuffer> {
   const { book: pivotBook, plans } = prepareExcelPivots(workbook, pivots);
   const book = prepareExcelValidation(pivotBook);
+  const queryTools = queries.length ? await import('./xlsx-query-export') : undefined;
+  const queryPlan = await queryTools?.prepareExcelQueries(book, queries);
   const excel = new ExcelJS.Workbook();
   const filters = workbookFilters(book);
   const anchors = new Map<string, Set<string>>();
@@ -293,7 +296,7 @@ export async function exportXlsx(workbook: IWorkbookData, vba?: VbaProject, pivo
   }
   const generated = await excel.xlsx.writeBuffer() as ArrayBuffer | Uint8Array;
   const initial = generated instanceof ArrayBuffer ? generated : new Uint8Array(generated).buffer;
-  const withNames = await writeWorkbookNamesAndPrintOptions(initial, book);
+  const withNames = await writeWorkbookNamesAndPrintOptions(initial, book, queryPlan?.names);
   const withPivots = await writeExcelPivots(withNames, plans);
   const withTables = await writeDataTables(withPivots, book);
   const withScenarios = await writeExcelScenarios(withTables, book);
@@ -306,7 +309,8 @@ export async function exportXlsx(workbook: IWorkbookData, vba?: VbaProject, pivo
   const withProtection = await writeExcelProtection(withImages, book);
   const withLinks = await writeExcelLinks(withProtection, book);
   const bytes = await writeExcelNoteAuthors(withLinks, book);
-  return vba ? writeVbaProject(bytes, book, vba) : bytes;
+  const withMacros = vba ? await writeVbaProject(bytes, book, vba) : bytes;
+  return queryTools && queryPlan ? queryTools.writeExcelQueries(withMacros, queryPlan) : withMacros;
 }
 
 export function importCsv(text: string, name: string): Result<Document> {

@@ -338,7 +338,8 @@ function evaluator() {
   return { evaluate, tick };
 }
 
-type WorkbookSources = ReadonlyMap<string, () => Scalar[][]>;
+export type WorkbookQuerySource = { load: () => Scalar[][]; hasHeader: boolean };
+type WorkbookSources = ReadonlyMap<string, WorkbookQuerySource>;
 type QuerySection = { active: string; members: ReadonlyMap<string, string> };
 
 export async function readPowerQuerySection(source: string) {
@@ -349,7 +350,7 @@ export async function readPowerQuerySection(source: string) {
   return parsed.ast.sectionMembers.elements.map(member => {
     const expression = member.namePairedExpression;
     const { positionStart, positionEnd } = expression.value.tokenRange;
-    return { name: identifier(expression.key.literal), source: source.slice(positionStart.codeUnit, positionEnd.codeUnit) };
+    return { name: identifier(expression.key.literal), source: source.slice(positionStart.codeUnit, positionEnd.codeUnit), shared: Boolean(member.sharedConstant) };
   });
 }
 
@@ -375,17 +376,33 @@ export async function evaluatePowerQuery(source: string, rows: Scalar[][], hasHe
   };
   bind('#table', 2, ([headers, data]) => makeTable(list(headers).map(text), list(data).map(list)));
   bind('Excel.CurrentWorkbook', 0, () => {
-    const sources = Array.from(workbookSources, ([name, load]) => {
+    const sources = Array.from(workbookSources, ([name, source]) => {
       const content: MTable = {
         kind: 'table',
         get columns() { return materialize().columns; },
         get rows() { return materialize().rows; },
       };
       let cached: MTable | undefined;
-      function materialize() { return cached ??= fromGrid(load(), true); }
+      function materialize() { return cached ??= fromGrid(source.load(), source.hasHeader); }
       return [name, content];
     });
     return makeTable(['Name', 'Content'], sources);
+  });
+  bind('Table.PromoteHeaders', [1, 2], ([input, options]) => {
+    const source = table(input);
+    if (!source.rows.length) return source;
+    if (options !== undefined && !(options instanceof Map)) throw new Error('Expected a record of header promotion options.');
+    const promoteAll = options?.get('PromoteAllScalars')?.() === true;
+    const used = new Set<string>();
+    const columns = source.rows[0].map((value, index) => {
+      const eligible = typeof value === 'string' || typeof value === 'number' || promoteAll && typeof value === 'boolean';
+      const base = eligible && value !== '' ? String(value) : source.columns[index];
+      let candidate = base;
+      for (let suffix = 1; used.has(candidate); suffix++) candidate = `${base}.${suffix}`;
+      used.add(candidate);
+      return candidate;
+    });
+    return makeTable(columns, source.rows.slice(1));
   });
   bind('Table.SelectRows', 2, ([input, predicate]) => {
     const source = table(input);
