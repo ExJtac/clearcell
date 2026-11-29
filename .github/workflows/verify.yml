@@ -53,18 +53,66 @@ jobs:
           sudo chmod 4755 "$electron_dir/chrome-sandbox"
           xvfb-run --auto-servernum npm run test:desktop
       - name: Start the assembled Windows or macOS app
-        if: runner.os != 'Linux' && !(inputs.installers && runner.os == 'macOS' && runner.arch == 'ARM64')
+        if: runner.os != 'Linux' && (!inputs.installers || (runner.os == 'macOS' && runner.arch == 'X64'))
         run: npm run test:package
-      - name: Start the universal macOS app
+      - name: Install and start the Windows app
+        if: inputs.installers && runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $installers = @(Get-ChildItem (Join-Path $env:CLEARCELL_TEMP_DIR 'release/Clearcell Setup *.exe'))
+          if ($installers.Count -ne 1) { throw 'Expected one Clearcell setup executable.' }
+          $destination = Join-Path $env:RUNNER_TEMP 'clearcell-installed'
+          $setup = Start-Process -FilePath $installers[0].FullName -ArgumentList "/S /D=$destination" -Wait -PassThru
+          if ($setup.ExitCode -ne 0) { throw "Clearcell setup exited with $($setup.ExitCode)." }
+          $env:CLEARCELL_PACKAGED_EXECUTABLE = Join-Path $destination 'Clearcell.exe'
+          if (!(Test-Path -LiteralPath $env:CLEARCELL_PACKAGED_EXECUTABLE -PathType Leaf)) { throw 'The installer did not create Clearcell.exe.' }
+          npm run test:package
+      - name: Start the app from the universal macOS disk image
         if: inputs.installers && runner.os == 'macOS' && runner.arch == 'ARM64'
-        run: npm run test:package -- universal
+        run: |
+          shopt -s nullglob
+          images=("$CLEARCELL_TEMP_DIR"/release/*-universal.dmg)
+          test "${#images[@]}" -eq 1
+          mount_point="$RUNNER_TEMP/clearcell-dmg"
+          mkdir "$mount_point"
+          hdiutil attach -readonly -nobrowse -mountpoint "$mount_point" "${images[0]}"
+          trap 'hdiutil detach "$mount_point"' EXIT
+          executable="$mount_point/Clearcell.app/Contents/MacOS/Clearcell"
+          lipo "$executable" -verify_arch arm64 x86_64
+          CLEARCELL_PACKAGED_EXECUTABLE="$executable" npm run test:package -- universal
       - name: Start the assembled Linux app
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && !inputs.installers
         run: |
           helper="$CLEARCELL_TEMP_DIR/release/linux-unpacked/chrome-sandbox"
           sudo chown root:root "$helper"
           sudo chmod 4755 "$helper"
           xvfb-run --auto-servernum npm run test:package
+      - name: Start the app extracted from the Linux AppImage
+        if: runner.os == 'Linux' && inputs.installers
+        run: |
+          shopt -s nullglob
+          images=("$CLEARCELL_TEMP_DIR"/release/*.AppImage)
+          test "${#images[@]}" -eq 1
+          destination="$RUNNER_TEMP/clearcell-appimage"
+          mkdir "$destination"
+          chmod u+x "${images[0]}"
+          (cd "$destination" && "${images[0]}" --appimage-extract > extraction.log)
+          app="$destination/squashfs-root"
+          sudo chown root:root "$app/chrome-sandbox"
+          sudo chmod 4755 "$app/chrome-sandbox"
+          CLEARCELL_PACKAGED_EXECUTABLE="$app/AppRun" xvfb-run --auto-servernum npm run test:package
+      - name: Start the app extracted from the Debian package
+        if: runner.os == 'Linux' && inputs.installers
+        run: |
+          shopt -s nullglob
+          packages=("$CLEARCELL_TEMP_DIR"/release/*.deb)
+          test "${#packages[@]}" -eq 1
+          destination="$RUNNER_TEMP/clearcell-deb"
+          dpkg-deb --extract "${packages[0]}" "$destination"
+          app="$destination/opt/Clearcell"
+          sudo chown root:root "$app/chrome-sandbox"
+          sudo chmod 4755 "$app/chrome-sandbox"
+          CLEARCELL_PACKAGED_EXECUTABLE="$app/clearcell" xvfb-run --auto-servernum npm run test:package
       - name: Install browser engines
         if: runner.os == 'Linux'
         run: npm run install:browsers -- --with-deps

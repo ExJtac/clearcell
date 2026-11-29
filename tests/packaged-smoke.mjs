@@ -14,7 +14,7 @@ const executables = {
   linux: `linux${suffix}-unpacked/clearcell`,
   win32: `win${suffix}-unpacked/Clearcell.exe`,
 };
-const executable = path.join(release, executables[process.platform]);
+const executable = process.env.CLEARCELL_PACKAGED_EXECUTABLE ?? path.join(release, executables[process.platform]);
 const profile = await mkdtemp(path.join(path.dirname(release), 'packaged-test-'));
 const application = spawn(executable, [`--user-data-dir=${profile}`, '--remote-debugging-port=0'], { stdio: 'inherit' });
 let startupError;
