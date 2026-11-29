@@ -1,6 +1,7 @@
 import JSZip from 'jszip';
 import { CellValueType, DateSystem, numfmt, type ICellData, type IRange, type IWorkbookData } from '@univerjs/core';
 import type { Scalar } from '../analytics';
+import { pivotFormulaText } from '../pivot-calculations';
 import { cellText } from '../model';
 import { hiddenPivotItems, insertAxisItem, pivotCategory, pivotColumnFields, pivotRowFields, pivotSubtotalCaption, pivotSubtotalFunctions, selectedPivotItems, summarizePivot, type PivotSpec } from '../pivot';
 import { isPivotDateSerial, pivotDateFieldFormats, pivotTimestampFormat } from '../pivot-dates';
@@ -386,8 +387,10 @@ function cacheXml(plan: PivotPlan, recordsId: string, formats: number[]) {
     const format = formats[index] || (dateFormat === pivotTimestampFormat ? 22 : dateFormat ? 14 : 0);
     return `<cacheField name="${xstring(header)}" numFmtId="${format}"><sharedItems ${fields}${dates}>${entries.join('')}</sharedItems></cacheField>`;
   }).join('');
+  const calculations = (plan.pivot.calculatedFields ?? []).map(({ name, formula }) =>
+    `<cacheField name="${xstring(name)}" numFmtId="0" databaseField="0" formula="${xstring(pivotFormulaText(formula))}"/>`);
   const source = `<cacheSource type="worksheet"><worksheetSource ref="${reference(plan.pivot.range)}" sheet="${xstring(plan.sourceName)}"/></cacheSource>`;
-  const definition = xmlDeclaration + `<pivotCacheDefinition ${xmlNamespace} r:id="${recordsId}" createdVersion="6" refreshedVersion="6" minRefreshableVersion="3" recordCount="${plan.records.length}">${source}<cacheFields count="${plan.headers.length}">${names}</cacheFields></pivotCacheDefinition>`;
+  const definition = xmlDeclaration + `<pivotCacheDefinition ${xmlNamespace} r:id="${recordsId}" createdVersion="6" refreshedVersion="6" minRefreshableVersion="3" recordCount="${plan.records.length}">${source}<cacheFields count="${plan.headers.length + calculations.length}">${names}${calculations.join('')}</cacheFields></pivotCacheDefinition>`;
   return { definition, records: xmlDeclaration + `<pivotCacheRecords ${xmlNamespace} count="${plan.records.length}">${records}</pivotCacheRecords>`, items };
 }
 
@@ -415,7 +418,8 @@ function definitionXml(plan: PivotPlan, cacheId: number, items: Map<Scalar, numb
   const measureFields = new Set(summary.measures.map(measure => measure.field));
   const namedBaseFields = new Set(summary.measures.flatMap(({ baseField, baseItem }) =>
     baseField !== undefined && typeof baseItem === 'object' ? [baseField] : []));
-  const axes = plan.headers.map((_heading, index) => {
+  const fieldCount = plan.headers.length + (pivot.calculatedFields?.length ?? 0);
+  const axes = Array.from({ length: fieldCount }, (_, index) => {
     const measure = measureFields.has(index) ? ' dataField="1"' : '';
     const format = formats[index] ? ` numFmtId="${formats[index]}"` : '';
     const page = pages.get(index);
@@ -502,7 +506,7 @@ function definitionXml(plan: PivotPlan, cacheId: number, items: Map<Scalar, numb
   const errorDisplay = pivot.errorCaption === undefined ? '' : ` showError="1" errorCaption="${xstring(pivot.errorCaption)}"`;
   return xmlDeclaration + `<pivotTableDefinition ${xmlNamespace} name="${xstring(plan.name)}" cacheId="${cacheId}" dataCaption="Values"${valuePosition} createdVersion="6" updatedVersion="6" minRefreshableVersion="3" useAutoFormatting="1" compact="0" compactData="0" rowGrandTotals="${xmlBool(pivot.columnTotals ?? pivot.totals)}" colGrandTotals="${xmlBool(pivot.rowTotals ?? pivot.totals)}"${multipleFilters}${errorDisplay}>`
     + `<location ref="${reference(plan.destination)}" firstHeaderRow="1" firstDataRow="${summary.headerRows}" firstDataCol="${summary.rowHeadings.length}"${pageCounts}/>`
-    + `<pivotFields count="${plan.headers.length}">${axes}</pivotFields>${row}${column}${filterPart}`
+    + `<pivotFields count="${fieldCount}">${axes}</pivotFields>${row}${column}${filterPart}`
     + `<dataFields count="${summary.measures.length}">${measures}</dataFields>`
     + '<pivotTableStyleInfo name="PivotStyleMedium2" showRowHeaders="1" showColHeaders="1" showRowStripes="0" showColStripes="0" showLastColumn="1"/>'
     + advancedFilters + '</pivotTableDefinition>';

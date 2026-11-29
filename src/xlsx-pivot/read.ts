@@ -1,5 +1,6 @@
 import type { WorkbookTable } from '../workbook-tables';
 import { DateSystem, type IRange, type IWorkbookData } from '@univerjs/core';
+import { compilePivotCalculations, type PivotCalculatedField } from '../pivot-calculations';
 import type { PivotDateFilter } from '../pivot-dates';
 import type JSZip from 'jszip';
 import type { Scalar } from '../analytics';
@@ -7,13 +8,13 @@ import type { PivotLabelFilter } from '../pivot-labels';
 import { hasPivotDisplayBaseField, isExtendedPivotValueDisplay, isPivotComparisonDisplay, isPivotValueDisplay, pivotDisplayNumberFormat, pivotPercentFormat, type PivotMeasureSort, type PivotValueFilter } from '../pivot-values';
 import { uid } from '../model';
 import { aggregates, isPivotLayout, maxPivotMeasures, pivotCategory, pivotSubtotalFunctions, type Aggregate, type PivotMeasure, type PivotReportFilter, type PivotSpec, type PivotSubtotal } from '../pivot';
-import { readPart, scanXml, workbookPart, type XmlTag } from '../xlsx-package';
+import { decodeXstring, readPart, scanXml, workbookPart, type XmlTag } from '../xlsx-package';
 import { cellCount, isPartTag, parseRange, relationshipId, relationships, relationType, target, workbookStructure } from '../xlsx-package';
 import { maxPivotCells, pivotDataFieldExtension, pivotRelativeBaseItems } from './package';
 import { readPivotFilters } from './advanced-filters';
 import { excelPivotSubtotals } from './subtotals';
 
-type Source = { sheetId: string; range: IRange; fields: Scalar[][] };
+type Source = { sheetId: string; range: IRange; fields: Scalar[][]; calculatedFields?: PivotCalculatedField[] };
 type PivotItem = { cacheIndex: number; hidden: boolean; customCaption: boolean };
 type PivotField = { items: PivotItem[]; multiple: boolean; outline?: boolean; subtotalTop: boolean; defaultSubtotal?: boolean; subtotals: Aggregate[] };
 type PageField = { field: number; selected?: number };
@@ -224,6 +225,8 @@ async function cacheSource(
   let fieldSection = '';
   let unsupported = false;
   const fields: Scalar[][] = [];
+  const sourceNames: string[] = [];
+  const calculatedFields: PivotCalculatedField[] = [];
   scanXml(await readPart(zip, path), entry => {
     if (!isPartTag(entry)) return;
     const { tag, depth } = entry;
@@ -237,7 +240,13 @@ async function cacheSource(
       worksheet = { name: attr('name'), ref: attr('ref'), sheet: attr('sheet') };
     }
     if (depth === 2 && section === 'cacheFields' && tag.local === 'cacheField') {
-      if (attr('formula') || disabled(attr('databaseField'))) unsupported = true;
+      const name = decodeXstring(attr('name') ?? '');
+      const formula = attr('formula');
+      if (formula !== undefined && disabled(attr('databaseField'))) calculatedFields.push({ name, formula: decodeXstring(formula) });
+      else {
+        if (formula !== undefined || disabled(attr('databaseField')) || calculatedFields.length) unsupported = true;
+        sourceNames.push(name);
+      }
       fields.push([]);
     }
     if (depth === 3 && section === 'cacheFields') {
@@ -251,8 +260,10 @@ async function cacheSource(
   const directRange = parseRange(worksheet.ref);
   const source = directSheet && directRange ? { sheetId: directSheet, range: directRange }
     : worksheet.name ? await tableSource(worksheet.name) : undefined;
-  supported(source && source.range.endColumn - source.range.startColumn + 1 === fields.length && cellCount(source.range) <= maxPivotCells);
-  return { ...source, fields };
+  supported(source && source.range.endColumn - source.range.startColumn + 1 === sourceNames.length
+    && calculatedFields.length <= maxPivotMeasures && cellCount(source.range) <= maxPivotCells);
+  compilePivotCalculations(calculatedFields, sourceNames);
+  return { ...source, fields, calculatedFields: calculatedFields.length ? calculatedFields : undefined };
 }
 
 function cacheValue(source: Source, field: number, index: number): Scalar {
@@ -363,6 +374,7 @@ export async function readExcelPivots(zip: JSZip, book: IWorkbookData, tables: W
         valueBaseItem: measures[0].baseItem,
         valuePercentFormat: measures[0].percentFormat,
         additionalMeasures: measures.length > 1 ? measures.slice(1) : undefined,
+        calculatedFields: source.calculatedFields,
         errorCaption: layout.errorCaption,
         rowMeasurePosition, columnMeasurePosition,
         rowSubtotals: axisSubtotals(layout, layout.rows, layout.rowItems),
@@ -388,7 +400,7 @@ export async function readExcelPivots(zip: JSZip, book: IWorkbookData, tables: W
         return [{ field, items: [...new Set(items.map(item => cacheValue(source, field, item.cacheIndex)))] }];
       });
       if (axisItemOrder.length) pivot.axisItemOrder = axisItemOrder;
-      supported(isPivotLayout(pivot, source.fields.length));
+      supported(isPivotLayout(pivot, source.range.endColumn - source.range.startColumn + 1));
       if (pivot.rowField !== null) pivot.hiddenRows = hiddenValues(layout, source, pivot.rowField);
       pivot.hiddenRowItems = pivot.additionalRowFields?.flatMap(field => {
         const items = hiddenValues(layout, source, field);

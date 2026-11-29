@@ -235,6 +235,23 @@ async function testPivotFilter(page) {
   await page.locator('[data-date-field="2"] select').selectOption('');
   await page.locator('#pivot-save').click();
   await preview.getByRole('columnheader', { name: 'Revenue / 2024-02-29 18:00:00', exact: true }).waitFor();
+
+  await page.locator('#pivot-edit').click();
+  await page.locator('#pivot-calculations summary').click();
+  await page.locator('#pivot-add-calculation').click();
+  const calculation = page.locator('#pivot-formulas section').first();
+  await calculation.getByLabel('Name', { exact: true }).fill('Squared sales');
+  await calculation.getByLabel('Formula', { exact: true }).fill('=Unknown');
+  await page.locator('#pivot-value-label').fill('');
+  await page.locator('#pivot-values').selectOption({ label: 'Squared sales' });
+  assert.equal(await page.locator('#pivot-aggregate').isDisabled(), true);
+  await page.locator('#pivot-save').click();
+  await page.getByText('Unknown field "Unknown". Check the formula for "Squared sales".', { exact: true }).waitFor();
+  await calculation.getByLabel('Formula', { exact: true }).fill('=Amount^2');
+  await page.locator('#pivot-save').click();
+  await preview.getByRole('columnheader', { name: 'Sum of Squared sales / 2024-02-29 00:00:00', exact: true }).waitFor();
+  const east = preview.getByRole('row').filter({ has: page.getByRole('cell', { name: 'East', exact: true }) });
+  assert.equal(await east.getByRole('cell').nth(1).textContent(), '100');
 }
 
 async function openSpreadsheet(browser, url) {

@@ -920,6 +920,42 @@ it('retains the source date format for unfiltered row and column categories', as
   expect(mixed.displayed.has(0)).toBe(false);
 });
 
+it('evaluates calculated PivotTable fields against group sums and exchanges their native formulas', async () => {
+  const { book, pivot, grid } = fixture();
+  pivot.columnField = null;
+  pivot.aggregate = 'sum';
+  pivot.valueField = 3;
+  pivot.calculatedFields = [
+    { name: 'Squared net', formula: '=Net^2' },
+    { name: 'Adjusted net', formula: "='Squared net'+Net*5%" },
+  ];
+  pivot.additionalMeasures = [{ field: 4, aggregate: 'sum' }];
+  const output = buildPivot(grid, pivot);
+  expect(output.slice(1)).toEqual([
+    ['Hardware', 3600, 3603], ['Services', 14400, 14406], ['Grand total', 32400, 32409],
+  ]);
+  const filtered = buildPivot(grid, { ...pivot, valueFilters: [{ field: 0, measure: 0, operator: 'valueGreaterThan', value: 4000 }] });
+  expect(filtered.slice(1)).toEqual([['Services', 14400, 14406], ['Grand total', 14400, 14406]]);
+  const sorted = buildPivot(grid, { ...pivot, measureSorts: [{ field: 0, measure: 1, direction: 'descending' }] });
+  expect(sorted.map(row => row[0]).slice(1)).toEqual(['Services', 'Hardware', 'Grand total']);
+  const circular = { ...pivot, calculatedFields: [{ name: 'Squared net', formula: "'Adjusted net'" }, pivot.calculatedFields[1]] };
+  expect(() => buildPivot(grid, circular)).toThrow('circular reference');
+
+  const bytes = await exportXlsx(book, undefined, [pivot]);
+  const zip = await JSZip.loadAsync(bytes);
+  const definition = await zip.file('xl/pivotCache/pivotCacheDefinition1.xml')!.async('string');
+  expect(definition).toContain('name="Squared net" numFmtId="0" databaseField="0" formula="Net^2"');
+  expect(definition).toContain('formula="&apos;Squared net&apos;+Net*5%"');
+  const records = await zip.file('xl/pivotCache/pivotCacheRecords1.xml')!.async('string');
+  expect(records.match(/<r>(.*?)<\/r>/)?.[1].match(/<[a-z]+ /g)).toHaveLength(3);
+  const reopened = await importXlsx(bytes, 'calculated-fields.xlsx');
+  if (!reopened.ok) throw new Error(reopened.error);
+  expect(reopened.value.pivots![0].calculatedFields).toEqual([
+    { name: 'Squared net', formula: 'Net^2' }, { name: 'Adjusted net', formula: "'Squared net'+Net*5%" },
+  ]);
+  expect(buildPivot(grid, reopened.value.pivots![0])).toEqual(output);
+});
+
 it('moves a growing pivot to a new export sheet without overwriting adjacent workbook data', async () => {
   const { book, pivot } = fixture();
   const result = await importXlsx(await exportXlsx(book, undefined, [pivot]), 'existing.xlsx');
