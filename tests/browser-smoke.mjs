@@ -248,7 +248,7 @@ async function testPivotFilter(page) {
   assert.equal(await page.locator('#pivot-aggregate').isDisabled(), true);
   await page.locator('#pivot-save').click();
   await page.getByText('Unknown field "Unknown". Check the formula for "Squared sales".', { exact: true }).waitFor();
-  await calculation.getByLabel('Formula', { exact: true }).fill('=Amount^2');
+  await calculation.getByLabel('Formula', { exact: true }).fill('=IF(Amount>13,ROUND(Amount^2,0),MROUND(Amount^2,5))');
   await page.locator('#pivot-save').click();
   await preview.getByRole('columnheader', { name: 'Sum of Squared sales / 2024-02-29 00:00:00', exact: true }).waitFor();
   const east = preview.getByRole('row').filter({ has: page.getByRole('cell', { name: 'East', exact: true }) });

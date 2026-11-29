@@ -1056,6 +1056,57 @@ it('evaluates calculated PivotTable fields against group sums and exchanges thei
   expect(buildPivot(grid, reopened.value.pivots![0])).toEqual(output);
 });
 
+it('uses Excel scalar functions, comparisons, and typed errors in native calculated PivotTable fields', async () => {
+  const { book, pivot, grid } = fixture();
+  pivot.columnField = null;
+  pivot.aggregate = 'sum';
+  pivot.valueField = 3;
+  const fields = [
+    { name: 'Conditional bonus', formula: '=IF(AND(Net>=100,Net<>180),ROUND(Net*3.5%,2),IFERROR(1/(Net-Net),7))' },
+    { name: 'Projection', formula: '=MROUND(Net*1.025,5)' },
+    { name: 'Guarded error', formula: '=IFERROR(#NAME?/2,IFNA(#N/A,TRUE()))' },
+    { name: 'Signed round', formula: '=ROUND(-1.5,0)' },
+  ];
+  pivot.calculatedFields = fields;
+  pivot.additionalMeasures = [4, 5, 6].map(field => ({ field, aggregate: 'sum' }));
+  const output = buildPivot(grid, pivot);
+  expect(output.slice(1)).toEqual([
+    ['Hardware', 7, 60, 1, -2], ['Services', 4.2, 125, 1, -2], ['Grand total', 7, 185, 1, -2],
+  ]);
+  for (const [formula, failure] of [['=ROUND(Net)', 'Incorrect number of arguments for ROUND'],
+    ['=SUMIF(Net,1)', 'Unsupported PivotTable function'], ['=IF(Net>,1,0)', 'Expected a function argument']]) {
+    expect(() => buildPivot(grid, { ...pivot, calculatedFields: [{ name: 'Conditional bonus', formula }, ...fields.slice(1)] }))
+      .toThrow(failure);
+  }
+  const bytes = await exportXlsx(book, undefined, [pivot]);
+  const zip = await JSZip.loadAsync(bytes);
+  const definitions = await zip.file('xl/pivotCache/pivotCacheDefinition1.xml')!.async('string');
+  expect(definitions).toContain('formula="IF(AND(Net&gt;=100,Net&lt;&gt;180),ROUND(Net*3.5%,2),IFERROR(1/(Net-Net),7))"');
+  expect(definitions).toContain('formula="IFERROR(#NAME?/2,_xlfn.IFNA(#N/A,TRUE()))"');
+  const imported = await importXlsx(bytes, 'pivot-functions.xlsx');
+  if (!imported.ok) throw new Error(imported.error);
+  const copy = imported.value.pivots![0];
+  expect(copy.calculatedFields).toEqual(fields.map(field => ({ ...field, formula: field.formula.slice(1) })));
+  expect(buildPivot(grid, copy)).toEqual(output);
+});
+
+it('evaluates every supported PivotTable scalar function and retains unhandled errors', () => {
+  const { pivot, grid } = fixture();
+  const report = { ...pivot, columnField: null, aggregate: 'sum' as const, valueField: 3 };
+  const cases: [string, number | string][] = [
+    ['IF(1<2,12,1/0)', 12], ['IFERROR(1/0,3)', 3], ['IFNA(#N/A,9)', 9], ['IFNA(#DIV/0!,9)', '#DIV/0!'],
+    ['AND(2,0)', 0], ['OR(0,2)', 1], ['NOT(2)', 0], ['TRUE()', 1], ['FALSE()', 0],
+    ['ABS(-3)', 3], ['INT(-1.2)', -2], ['MOD(-3,2)', 1], ['MROUND(12,5)', 10], ['POWER(3,2)', 9],
+    ['ROUND(-2.5,0)', -3], ['ROUNDDOWN(-2.9,0)', -2], ['ROUNDUP(-2.1,0)', -3], ['SIGN(-6)', -1],
+    ['SQRT(25)', 5], ['SQRT(-1)', '#NUM!'], ['TRUNC(-1.9)', -1], ['SUM(2,3)', 5], ['PRODUCT(2,3)', 6],
+    ['AVERAGE(2,3)', 2.5], ['MIN(2,3)', 2], ['MAX(2,3)', 3],
+  ];
+  for (const [formula, expected] of cases) {
+    const rows = buildPivot(grid, { ...report, calculatedFields: [{ name: 'Result', formula }] });
+    expect(rows.at(-1)?.[1], formula).toBe(expected);
+  }
+});
+
 it('preserves true source errors beside matching text and applies Excel count rules to PivotTable totals', async () => {
   const book = blankWorkbook('Pivot source errors');
   const [sheetId] = book.sheetOrder;

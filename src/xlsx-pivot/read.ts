@@ -1,6 +1,7 @@
 import type { WorkbookTable } from '../workbook-tables';
 import { DateSystem, type IRange, type IWorkbookData } from '@univerjs/core';
 import { compilePivotCalculations, type PivotCalculatedField } from '../pivot-calculations';
+import { decodeExcelFormula } from '../formulas/excel-syntax';
 import { isPivotDateGroup, isPivotDateGroupUnit, pivotDateGroupName, pivotDateGroupUnits, type PivotDateGroup } from '../pivot-date-groups';
 import type { PivotDateFilter } from '../pivot-dates';
 import type JSZip from 'jszip';
@@ -263,7 +264,7 @@ async function cacheSource(
         if (formula === undefined) derived.add(index);
         else {
           valueFields.set(index, sourceNames.length + calculatedFields.length);
-          calculatedFields.push({ name, formula: decodeXstring(formula) });
+          calculatedFields.push({ name, formula: decodeExcelFormula(decodeXstring(formula)) });
         }
       } else {
         if (formula !== undefined || calculatedFields.length || derived.size) unsupported = true;

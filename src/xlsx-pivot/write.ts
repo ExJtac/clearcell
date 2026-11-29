@@ -1,6 +1,7 @@
 import JSZip from 'jszip';
 import { CellValueType, DateSystem, numfmt, type ICellData, type IRange, type IWorkbookData } from '@univerjs/core';
 import type { Scalar } from '../analytics';
+import { encodeExcelFormula } from '../formulas/excel-syntax';
 import { pivotFormulaText } from '../pivot-calculations';
 import { pivotDateGroupUnits } from '../pivot-date-groups';
 import { cellText } from '../model';
@@ -435,7 +436,7 @@ function cacheXml(plan: PivotPlan, recordsId: string, formats: number[]) {
     return `<cacheField name="${xstring(header)}" numFmtId="${format}"><sharedItems ${fields}${dates}>${entries.join('')}</sharedItems>${group}</cacheField>`;
   }).join('');
   const calculations = (plan.pivot.calculatedFields ?? []).map(({ name, formula }) =>
-    `<cacheField name="${xstring(name)}" numFmtId="0" databaseField="0" formula="${xstring(pivotFormulaText(formula))}"/>`);
+    `<cacheField name="${xstring(name)}" numFmtId="0" databaseField="0" formula="${xstring(encodeExcelFormula(pivotFormulaText(formula)))}"/>`);
   const groupFields = groups.map(({ name, field, unit, range, interval }, index) => {
     const { start, end, items: entries } = plan.summary.dateGroupPlans[index];
     let first = cacheDate(start, plan.dateSystem), last = cacheDate(end, plan.dateSystem);
