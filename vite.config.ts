@@ -1,10 +1,16 @@
 import { defineConfig } from 'vite';
 import { existsSync, readFileSync, readdirSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
 
 export default defineConfig({
   base: './',
-  build: { chunkSizeWarningLimit: 10000 },
+  cacheDir: process.env.CLEARCELL_CACHE_DIR ?? path.join(tmpdir(), 'clearcell-vite-cache'),
+  build: {
+    outDir: process.env.CLEARCELL_BUILD_DIR ?? path.join(tmpdir(), 'clearcell-vite-build'),
+    emptyOutDir: process.env.CLEARCELL_BUILD_DIR !== undefined,
+    chunkSizeWarningLimit: 10000,
+  },
   server: { port: 5190, strictPort: true },
   plugins: [{
     name: 'bundled-dependency-notices',

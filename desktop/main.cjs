@@ -3,6 +3,8 @@ const path = require('node:path');
 
 let window;
 function createWindow() {
+  const renderer = app.isPackaged ? path.join(process.resourcesPath, 'renderer') : process.env.CLEARCELL_BUILD_DIR;
+  if (!renderer) throw new Error('Start the unpackaged desktop app with npm run desktop.');
   window = new BrowserWindow({
     width: 1440, height: 940, minWidth: 800, minHeight: 600,
     title: 'Clearcell', backgroundColor: '#f7faf8',
@@ -18,7 +20,7 @@ function createWindow() {
   window.webContents.session.on('will-download', (_event, item) => {
     item.setSaveDialogOptions({ title: 'Save workbook', defaultPath: path.join(app.getPath('documents'), item.getFilename()) });
   });
-  void window.loadFile(path.join(__dirname, '../dist/index.html'));
+  void window.loadFile(path.join(renderer, 'index.html'));
   window.on('closed', () => { window = undefined; });
 }
 app.whenReady().then(() => {

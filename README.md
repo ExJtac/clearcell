@@ -20,6 +20,8 @@ npm run desktop
 
 `npm run package:desktop` creates an unpacked application for the current host. `npm run dist:desktop` creates platform installers (macOS DMG/ZIP, Windows NSIS, Linux AppImage/DEB). Build installers on their corresponding operating systems. Release signing/notarization requires the publisher's certificates and configuration; unsigned development builds are not signed releases.
 
+Builds, developer caches, and desktop packages go in a per-checkout folder under the system temporary directory. Build and package commands print their output paths. Set `CLEARCELL_TEMP_DIR` to use a specific folder outside the checkout.
+
 ## Use
 
 - Edit cells directly or use the formula bar. Formulas begin with `=`. Use the editor ribbon and context menus for formatting, rows/columns, worksheets, sorting, filtering, validation, conditional formatting, images, and hyperlinks.
