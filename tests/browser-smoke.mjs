@@ -169,6 +169,13 @@ async function testWebQuery(page, endpoint) {
   await page.locator('#query-load').click();
   await waitForCell(page, 1, 0, 'Lilac & Fern', undefined, true);
   await waitForCell(page, 1, 1, 31, undefined, true);
+  await page.locator('#query-edit').click();
+  await page.locator('#m-query-source').fill(`try Table.FromRecords(Json.Document(Web.Contents("${endpoint}/missing"))[items])
+    catch (problem) => #table({"Product","Quantity"}, {{problem[Reason], 42}})`);
+  await page.locator('#query-save').click();
+  await page.getByRole('button', { name: 'Refresh output worksheet' }).click();
+  await waitForCell(page, 1, 0, 'DataSource.Error', undefined, true);
+  await waitForCell(page, 1, 1, 42, undefined, true);
 }
 
 async function testBrowser(browser, url, endpoint, source, arraySource, projectBytes) {

@@ -4,6 +4,30 @@ import ExcelJS from 'exceljs';
 import JSZip from 'jszip';
 import { evaluatePowerQuery } from '../src/power-query';
 
+it('handles M try, otherwise, catch, and lazy binding errors', async () => {
+  const source = `let
+    Fault = error Error.Record("Inventory.Error", "Bad quantity", "Café"),
+    Unused = error "This binding is lazy",
+    Success = try 21,
+    Result = try Fault,
+    Again = try Fault catch (problem) => problem[Detail],
+    Missing = try Number.From("n/a") otherwise 0,
+    Fallback = try Fault catch () => 3,
+    Lazy = try [Count=error "Deferred"],
+    Late = try Record.Field(Lazy[Value], "Count")
+  in #table({"Failed", "Reason", "Message", "Detail", "Success", "Value", "Fallback", "Catch", "Deferred"}, {{
+    Result[HasError], Result[Error][Reason], Result[Error][Message], Again,
+    Success[HasError], Success[Value], Missing, Fallback, Late[Error][Message]
+  }})`;
+  await expect(evaluatePowerQuery(source, [], false)).resolves.toEqual([
+    ['Failed', 'Reason', 'Message', 'Detail', 'Success', 'Value', 'Fallback', 'Catch', 'Deferred'],
+    [true, 'Inventory.Error', 'Bad quantity', 'Café', false, 21, 0, 3, 'Deferred'],
+  ]);
+  await expect(evaluatePowerQuery('try error "first" otherwise error "replacement"', [], false)).rejects.toThrow('replacement');
+  await expect(evaluatePowerQuery('Table.AddColumn(#table({"Raw"}, {{"37"}, {"n/a"}}), "Result", each try Number.From([Raw]) otherwise null)', [], false))
+    .resolves.toEqual([['Raw', 'Result'], ['37', 37], ['n/a', null]]);
+});
+
 it('reads web data and response metadata with per-run request reuse', async () => {
   const requests: string[][] = [];
   const server = createServer((request, response) => {
@@ -34,12 +58,31 @@ it('reads web data and response metadata with per-run request reuse', async () =
     await expect(evaluatePowerQuery(`#table({"Count", "Status"}, {{Json.Document(${response})[count], Value.Metadata(${response})[#"Response.Status"]}})`, [], false))
       .resolves.toEqual([['Count', 'Status'], [0, 404]]);
     await expect(evaluatePowerQuery(`Web.Contents("${base}/missing")`, [], false)).rejects.toThrow('HTTP 404');
+    const failing = `Web.Contents("${base}/missing")`;
+    const priorRequests = requests.length;
+    await expect(evaluatePowerQuery(`#table({"Kind", "Value"}, {{
+      try ${failing} catch (problem) => problem[Reason],
+      try Json.Document(${failing})[count] otherwise Json.Document(${get})[count]
+    }})`, [], false)).resolves.toEqual([['Kind', 'Value'], ['DataSource.Error', 24]]);
+    expect(requests.slice(priorRequests)).toEqual([['GET', '/missing', '', ''], ['GET', '/api/orders', 'A&B', 'cases']]);
+
+    const controller = new AbortController();
+    const canceled = evaluatePowerQuery(`try Web.Contents("${base}/slow") otherwise #table({"Result"}, {{42}})`,
+      [], false, new Map(), undefined, new Map(), controller.signal);
+    controller.abort(new Error('Query view closed'));
+    await expect(canceled).rejects.toThrow('Query view closed');
     await expect(evaluatePowerQuery('Web.Contents("file:///inventory")', [], false)).rejects.toThrow('HTTP or HTTPS');
     await expect(evaluatePowerQuery(`Web.Contents("${base}/slow", [Timeout=#duration(0,0,0,0.025)])`, [], false)).rejects.toThrow('timed out');
   } finally {
     server.closeAllConnections();
     await new Promise<void>(resolve => server.close(() => resolve()));
   }
+});
+
+it('uses the fallback of an attached workbook query when the workbook cannot be read', async () => {
+  const files = new Map([['damaged.xls', new Uint8Array()]]);
+  const source = 'try Excel.Workbook(File.Contents("damaged.xls")) catch (e) => #table({"Reason"}, {{e[Reason]}})';
+  await expect(evaluatePowerQuery(source, [], false, new Map(), undefined, files)).resolves.toEqual([['Reason'], ['DataSource.Error']]);
 });
 
 it('reads an attached file by its exact M path with typed CSV conversion', async () => {

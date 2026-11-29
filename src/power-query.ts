@@ -63,6 +63,44 @@ function parsedJson(value: unknown, tick: (count?: number) => void): Value {
   return new Map(Object.entries(value as Record<string, unknown>).map(([name, item]) => [name, () => parsedJson(item, tick)]));
 }
 
+function valueRecord(entries: readonly (readonly [string, Value])[]): MRecord {
+  return new Map(entries.map(([name, value]) => [name, () => value]));
+}
+
+function errorRecord(reason: string, message: string | null, detail: Value = null, parameters: Value[] | null = null, code: string | null = null): MRecord {
+  return valueRecord([
+    ['Reason', reason], ['Message', message], ['Detail', detail], ['Message.Format', parameters === null ? null : message],
+    ['Message.Parameters', parameters], ['ErrorCode', code],
+  ]);
+}
+
+class QueryError extends Error {
+  constructor(readonly data: MRecord) {
+    const message = data.get('Message')?.();
+    super(typeof message === 'string' && message ? message : 'The query raised an error.');
+  }
+}
+
+class QueryBudgetError extends Error {}
+
+function lazyEntry(name: string, evaluate: () => Value): () => Value {
+  let outcome: { kind: 'ready'; value: Value } | { kind: 'failed'; reason: Error } | { kind: 'running' } | undefined;
+  return () => {
+    if (outcome?.kind === 'ready') return outcome.value;
+    if (outcome?.kind === 'failed') throw outcome.reason;
+    if (outcome?.kind === 'running') throw new Error(`Circular query reference "${name}".`);
+    outcome = { kind: 'running' };
+    try {
+      const value = evaluate();
+      outcome = { kind: 'ready', value };
+      return value;
+    } catch (reason) {
+      outcome = reason instanceof Error ? { kind: 'failed', reason } : undefined;
+      throw reason;
+    }
+  };
+}
+
 function tableType(value: Value | undefined): MTableType | undefined {
   return value && typeof value === 'object' && 'kind' in value && value.kind === 'tableType' ? value : undefined;
 }
@@ -297,7 +335,7 @@ function evaluator() {
   let remaining = maxEvaluations;
   const tick = (cost = 1) => {
     remaining -= cost;
-    if (remaining < 0) throw new Error('This query exceeded its evaluation budget. Use a smaller source or simpler steps.');
+    if (remaining < 0) throw new QueryBudgetError('This query exceeded its evaluation budget. Use a smaller source or simpler steps.');
   };
 
   function evaluate(node: Ast.TNode, environment: Environment): Value {
@@ -325,28 +363,46 @@ function evaluator() {
           const name = identifier(binding.key.literal);
           if (names.has(name)) throw new Error(`Duplicate query binding "${name}".`);
           names.add(name);
-          let state: 'pending' | 'running' | 'ready' = 'pending';
-          let value: Value;
-          local.set(name, () => {
-            if (state === 'ready') return value;
-            if (state === 'running') throw new Error(`Circular query binding "${name}".`);
-            state = 'running';
+          local.set(name, lazyEntry(name, () => {
             const bindingScope = new Map(local);
             const outer = environment.get(name);
             if (outer) bindingScope.set(name, outer);
             else bindingScope.delete(name);
-            value = evaluate(binding.value, bindingScope);
-            state = 'ready';
-            return value;
-          });
+            return evaluate(binding.value, bindingScope);
+          }));
         }
         return evaluate(node.expression, local);
       }
       case Ast.NodeKind.ParenthesizedExpression: return evaluate(node.content, environment);
       case Ast.NodeKind.ListExpression: return argsOf(node.content).map(child => evaluate(child, environment));
-      case Ast.NodeKind.RecordExpression: return new Map(argsOf(node.content).map(({ key, value }) => [
-        identifier(key.literal), () => evaluate(value, environment),
-      ]));
+      case Ast.NodeKind.RecordExpression:
+        return new Map(argsOf(node.content).map(({ key, value }) => {
+          const name = identifier(key.literal);
+          return [name, lazyEntry(name, () => evaluate(value, environment))];
+        }));
+      case Ast.NodeKind.ErrorRaisingExpression: {
+        const value = evaluate(node.paired, environment);
+        throw new QueryError(typeof value === 'string' ? errorRecord('Expression.Error', value) : record(value));
+      }
+      case Ast.NodeKind.ErrorHandlingExpression: {
+        let value: Value;
+        try {
+          value = evaluate(node.protectedExpression, environment);
+        } catch (reason) {
+          if (!(reason instanceof Error) || reason instanceof QueryBudgetError) throw reason;
+          const details = reason instanceof QueryError ? reason.data : errorRecord('Expression.Error', reason.message);
+          const handler = node.handler;
+          if (!handler) return valueRecord([['HasError', true], ['Error', details]]);
+          if (handler.kind === Ast.NodeKind.OtherwiseExpression) return evaluate(handler.paired, environment);
+          const fn = handler.paired;
+          const parameters = argsOf(fn.parameters.content);
+          if (parameters.length > 1) throw new Error('M catch accepts at most one error parameter.');
+          const scope = new Map(environment);
+          if (parameters.length) scope.set(identifier(parameters[0].name.literal), () => details);
+          return evaluate(fn.expression, scope);
+        }
+        return node.handler ? value : valueRecord([['HasError', false], ['Value', value]]);
+      }
       case Ast.NodeKind.IfExpression:
         return evaluate(logical(evaluate(node.condition, environment)) ? node.trueExpression : node.falseExpression, environment);
       case Ast.NodeKind.EachExpression:
@@ -431,6 +487,22 @@ class QuerySourceRequest {
   constructor(readonly details: QueryRequest) {}
 }
 
+type QuerySourceResult<T> = { value: T } | { error: QueryError };
+
+async function readQuerySource<T>(read: () => Promise<T>, signal?: AbortSignal): Promise<QuerySourceResult<T>> {
+  try { return { value: await read() }; }
+  catch (reason) {
+    signal?.throwIfAborted();
+    if (!(reason instanceof Error)) throw reason;
+    return { error: new QueryError(errorRecord('DataSource.Error', reason.message)) };
+  }
+}
+
+function sourceValue<T>(result: QuerySourceResult<T>): T {
+  if ('error' in result) throw result.error;
+  return result.value;
+}
+
 class HeaderRecord extends Map<string, () => Value> {
   override get(field: string) { return super.get(field.toLowerCase()); }
   override has(field: string) { return super.has(field.toLowerCase()); }
@@ -456,19 +528,24 @@ export async function evaluatePowerQuery(
   if (parsed.resultKind !== ResultKind.Ok) throw new Error(parsed.error.message);
   const members = section ? await Promise.all([...section.members].map(async ([name, expression]) =>
     [name, name === section.active ? parsed : await TaskUtils.tryLexParse(DefaultSettings, expression)] as const)) : [];
-  const workbooks = new WeakMap<Uint8Array, { read: WorkbookReader; items: Map<boolean, QueryWorkbookItem[]> }>();
-  const web = new Map<string, QueryWebResponse>();
+  const workbooks = new WeakMap<Uint8Array, {
+    reader: QuerySourceResult<WorkbookReader>;
+    items: Map<boolean, QuerySourceResult<QueryWorkbookItem[]>>;
+  }>();
+  const web = new Map<string, QuerySourceResult<QueryWebResponse>>();
   const sources: QuerySources = {
     workbook(source, infer) {
-      const items = workbooks.get(source.bytes)?.items.get(infer);
+      const workbook = workbooks.get(source.bytes);
+      if (workbook && 'error' in workbook.reader) throw workbook.reader.error;
+      const items = workbook?.items.get(infer);
       if (!items) throw new QuerySourceRequest({ kind: 'workbook', source, infer });
-      return items;
+      return sourceValue(items);
     },
     web(request) {
       const key = webRequestKey(request);
       const response = web.get(key);
       if (!response) throw new QuerySourceRequest({ kind: 'web', request, key });
-      return response;
+      return sourceValue(response);
     },
   };
   const engine = evaluator();
@@ -482,17 +559,23 @@ export async function evaluatePowerQuery(
       if (!(reason instanceof QuerySourceRequest)) throw reason;
       const details = reason.details;
       if (details.kind === 'web') {
-        web.set(details.key, await readQueryWeb(details.request, signal));
+        web.set(details.key, await readQuerySource(() => readQueryWeb(details.request, signal), signal));
         continue;
       }
       const { bytes, path } = details.source;
       let workbook = workbooks.get(bytes);
       if (!workbook) {
-        const { openQueryWorkbook } = await import('./queries/excel-file');
-        workbook = { read: await openQueryWorkbook(bytes, path), items: new Map() };
+        const reader = await readQuerySource(async () => {
+          const { openQueryWorkbook } = await import('./queries/excel-file');
+          return openQueryWorkbook(bytes, path);
+        }, signal);
+        workbook = { reader, items: new Map() };
         workbooks.set(bytes, workbook);
       }
-      workbook.items.set(details.infer, await workbook.read(details.infer));
+      if ('value' in workbook.reader) {
+        const read = workbook.reader.value;
+        workbook.items.set(details.infer, await readQuerySource(() => read(details.infer), signal));
+      }
     }
   }
 }
@@ -524,6 +607,8 @@ function evaluateParsedQuery(
       return fn(args);
     });
   };
+  bind('Error.Record', [1, 5], ([reason, message, detail, parameters, code]) =>
+    errorRecord(text(reason), message == null ? null : text(message), detail, parameters == null ? null : list(parameters), code == null ? null : text(code)));
   bind('#table', 2, ([headers, data]) => {
     const schema = tableType(headers)?.columns;
     const rows = list(data).map(list);
@@ -983,19 +1068,10 @@ function evaluateParsedQuery(
   bind('Number.From', 1, ([value]) => toNumber(value));
 
   for (const [name, member] of members) {
-    let evaluating = false;
-    let result: Value | undefined;
-    env.set(name, () => {
-      if (result !== undefined) return result;
-      if (evaluating) throw new Error(`Circular Excel query reference "${name}".`);
+    env.set(name, lazyEntry(name, () => {
       if (member.resultKind !== ResultKind.Ok) throw new Error(member.error.message);
-      evaluating = true;
-      try {
-        return result = evaluate(member.ast, env);
-      } finally {
-        evaluating = false;
-      }
-    });
+      return evaluate(member.ast, env);
+    }));
   }
   const execute = active !== undefined ? env.get(active) : undefined;
   const output = table(execute ? execute() : evaluate(ast, env));
