@@ -14,12 +14,22 @@ export const pivotValueOperators = {
 export type PivotValueOperator = keyof typeof pivotValueOperators;
 export type PivotValueFilter = { field: number; measure: number; operator: PivotValueOperator; value: number; end?: number; bottom?: boolean };
 export type PivotMeasureSort = { field: number; measure: number; direction: 'ascending' | 'descending' };
-export const pivotValueDisplays = { percentOfTotal: '% of Grand total', percentOfRow: '% of Row total', percentOfCol: '% of Column total' } as const;
+export const pivotValueDisplays = {
+  percentOfTotal: '% of Grand total',
+  percentOfRow: '% of Row total',
+  percentOfCol: '% of Column total',
+  index: 'Index',
+} as const;
 export type PivotValueDisplay = keyof typeof pivotValueDisplays;
 export const isPivotValueDisplay = (display: unknown): display is PivotValueDisplay =>
   typeof display === 'string' && Object.hasOwn(pivotValueDisplays, display);
 export const pivotPercentFormat = '0.00%';
 export type PivotPercentFormat = '0%' | typeof pivotPercentFormat;
+export const pivotIndexFormat = '#,##0.00';
+export function pivotDisplayNumberFormat(display?: PivotValueDisplay) {
+  if (!display) return undefined;
+  return display === 'index' ? pivotIndexFormat : pivotPercentFormat;
+}
 export const isPivotResultError = (value: unknown): value is '#DIV/0!' | '#NUM!' => value === '#DIV/0!' || value === '#NUM!';
 export const isPivotValueOperator = (operator: unknown): operator is PivotValueOperator =>
   typeof operator === 'string' && Object.hasOwn(pivotValueOperators, operator);

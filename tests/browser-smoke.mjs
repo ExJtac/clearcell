@@ -110,8 +110,13 @@ async function testPivotFilter(page) {
   await page.locator('#pivot-display').selectOption('percentOfTotal');
   await page.locator('#pivot-save').click();
   await preview.getByRole('row', { name: 'Grand total 100.00%' }).waitFor();
+  await page.locator('#pivot-edit').click();
+  await page.locator('#pivot-display').selectOption('index');
+  await page.locator('#pivot-save').click();
+  await preview.getByRole('row', { name: 'Grand total 1.00' }).waitFor();
 
   await page.locator('#pivot-edit').click();
+  assert.equal(await page.locator('#pivot-display').inputValue(), 'index');
   await page.locator('#pivot-rows').selectOption('2');
   await page.locator('#pivot-display').selectOption('');
   await page.locator('#pivot-date-filters summary').click();
@@ -470,7 +475,7 @@ try {
     const browser = await browsers[name].launch();
     try {
       await testBrowser(browser, url, endpoint, source, arraySource, projectBytes);
-      console.log(`${name} ${browser.version()} passed formulas, spill references, autosave, workbook-switch downloads, PivotTable filters and percentages, Power Query file and web refresh, worksheet dates, and reshaping, XLSM import, embedded VBA, XLSM export, and encrypted Excel exchange.`);
+      console.log(`${name} ${browser.version()} passed formulas, spill references, autosave, workbook-switch downloads, PivotTable filters and value displays, Power Query file and web refresh, worksheet dates, and reshaping, XLSM import, embedded VBA, XLSM export, and encrypted Excel exchange.`);
     } finally {
       await browser.close();
     }

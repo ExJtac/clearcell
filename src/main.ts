@@ -44,7 +44,7 @@ import { queryNumberFormatKey, queryOutputMetadata, refreshQueryOutput, type Que
 import { bindPivotDateFilters, bindPivotFilters, bindPivotLabelFilters, bindPivotValueFilters } from './pivot-filters-ui';
 import { isPivotDateSerial } from './pivot-dates';
 import { aggregates, buildPivot, maxPivotMeasures, pivotMeasureNames, pivotSubtotalFunctions, summarizePivot, type Aggregate, type PivotMeasure, type PivotSpec, type PivotSubtotal } from './pivot';
-import { isPivotValueDisplay, pivotValueDisplays } from './pivot-values';
+import { isPivotValueDisplay, pivotDisplayNumberFormat, pivotValueDisplays } from './pivot-values';
 import { maxQueryFileBytes } from './queries/files';
 import { isProcedureName, parseVba } from './vba/parser';
 import type { EmbeddedModule } from './vba/project';
@@ -895,12 +895,15 @@ function editPivot(pivot: PivotSpec) {
   const valueField = field('#pivot-values');
   const primaryAggregate = field('#pivot-aggregate');
   const primaryDisplay = field('#pivot-display');
+  const displayChoice = (select: HTMLSelectElement) => isPivotValueDisplay(select.value) ? select.value : undefined;
+  const primaryPercentFormat = () => pivotDisplayNumberFormat(displayChoice(primaryDisplay)) === pivotDisplayNumberFormat(pivot.valueDisplay)
+    ? pivot.valuePercentFormat : undefined;
   const valueLabel = $<HTMLInputElement>('#pivot-value-label');
   const measures: PivotMeasure[] = (pivot.additionalMeasures ?? []).map(measure => ({ ...measure }));
   const primaryMeasure = (): PivotMeasure => ({
     field: Number(valueField.value), aggregate: primaryAggregate.value as Aggregate, name: valueLabel.value.trim() || undefined,
-    display: isPivotValueDisplay(primaryDisplay.value) ? primaryDisplay.value : undefined,
-    percentFormat: primaryDisplay.value || !pivot.valueDisplay ? pivot.valuePercentFormat : undefined,
+    display: displayChoice(primaryDisplay),
+    percentFormat: primaryPercentFormat(),
   });
   const valuePosition = field('#pivot-value-position');
   let rowMeasurePosition = pivot.rowMeasurePosition;
@@ -1062,8 +1065,9 @@ function editPivot(pivot: PivotSpec) {
       source.addEventListener('change', () => { measure.field = Number(source.value); valueFilters.render(); });
       aggregate.addEventListener('change', () => { measure.aggregate = aggregate.value as Aggregate; valueFilters.render(); });
       display.addEventListener('change', () => {
-        if (!display.value && measure.display) measure.percentFormat = undefined;
-        measure.display = isPivotValueDisplay(display.value) ? display.value : undefined;
+        const choice = displayChoice(display);
+        if (pivotDisplayNumberFormat(choice) !== pivotDisplayNumberFormat(measure.display)) measure.percentFormat = undefined;
+        measure.display = choice;
       });
       label.addEventListener('input', () => { measure.name = label.value.trim() || undefined; valueFilters.render(); });
       section.querySelector('button')!.addEventListener('click', () => {

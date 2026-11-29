@@ -2,7 +2,7 @@ import { DateSystem, numfmt, type IRange } from '@univerjs/core';
 import type { Scalar } from './analytics';
 import { isPivotDateSerial, pivotCalendarFormat, pivotTimestampFormat, selectedPivotDate, validPivotDateCondition, type PivotDateFilter } from './pivot-dates';
 import { isPivotLabelOperator, isPivotLabelRange, selectedPivotLabel, type PivotLabelFilter } from './pivot-labels';
-import { isPivotRank, isPivotRankLimit, isPivotValueDisplay, isPivotValueOperand, isPivotValueOperator, isPivotValueRange, pivotPercentFormat, selectedPivotValue, selectionThreshold, type PivotMeasureSort, type PivotPercentFormat, type PivotValueDisplay, type PivotValueFilter } from './pivot-values';
+import { isPivotRank, isPivotRankLimit, isPivotValueDisplay, isPivotValueOperand, isPivotValueOperator, isPivotValueRange, pivotDisplayNumberFormat, pivotPercentFormat, selectedPivotValue, selectionThreshold, type PivotMeasureSort, type PivotPercentFormat, type PivotValueDisplay, type PivotValueFilter } from './pivot-values';
 
 export const aggregates = {
   sum: 'Sum',
@@ -489,6 +489,17 @@ export function summarizePivot(rows: readonly Scalar[][], layout: PivotLayout, d
       const effective = subtotalAggregate ?? aggregate;
       const value = result(cell?.[offset], effective);
       if (!display || typeof value !== 'number') return value;
+      if (display === 'index') {
+        const rowTotal = result(row[offset], effective);
+        const columnTotal = result(column?.[offset], effective);
+        const grandTotal = result(grand[offset], effective);
+        if (typeof rowTotal !== 'number' || typeof columnTotal !== 'number' || typeof grandTotal !== 'number') {
+          return [rowTotal, columnTotal, grandTotal].find(total => typeof total === 'string') ?? '#DIV/0!';
+        }
+        if (rowTotal === 0 || columnTotal === 0) return '#DIV/0!';
+        const weight = (value * grandTotal) / (rowTotal * columnTotal);
+        return Number.isFinite(weight) ? weight : '#NUM!';
+      }
       const from = display === 'percentOfTotal' ? grand : display === 'percentOfRow' ? row : column;
       const denominator = result(from?.[offset], effective);
       return typeof denominator === 'number' && denominator !== 0 ? value / denominator : '#DIV/0!';
@@ -662,7 +673,7 @@ export function summarizePivot(rows: readonly Scalar[][], layout: PivotLayout, d
       return dateFormats.get(rowFields[level]);
     }
     const measure = measureAt(row, column);
-    return measure?.percentFormat ?? (measure?.display ? pivotPercentFormat : undefined);
+    return measure?.percentFormat ?? pivotDisplayNumberFormat(measure?.display);
   };
   return {
     output, rowHeadings, rowItems: rowItems.map(({ group, measure }) => ({

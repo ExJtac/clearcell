@@ -114,7 +114,7 @@ function pivotLayout(xml: string): LayoutPart {
     if (depth === 2 && lastSection === 'dataFields' && tag.local === 'dataField') {
       const aggregate = attr('subtotal') ?? 'sum';
       const display = attr('showDataAs');
-      const percentFormat = index('numFmtId') === 9 ? '0%' : !isPivotValueDisplay(display) && index('numFmtId') === 10 ? '0.00%' : undefined;
+      const percentFormat = index('numFmtId') === 9 ? '0%' : (!isPivotValueDisplay(display) || display === 'index') && index('numFmtId') === 10 ? '0.00%' : undefined;
       if (!Object.hasOwn(aggregates, aggregate) || display && display !== 'normal' && !isPivotValueDisplay(display)) {
         result.supported = false;
       }

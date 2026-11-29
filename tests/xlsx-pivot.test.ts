@@ -29,7 +29,7 @@ function fixture() {
   const second: PivotSpec = {
     ...pivot, id: 'count', title: 'Count by group', columnField: null, hiddenRows: undefined, aggregate: 'count',
   };
-  return { book, pivot, second };
+  return { book, pivot, second, grid };
 }
 
 it('writes more than one editable PivotTable with source references, cache records, and actual worksheet values', async () => {
@@ -614,6 +614,40 @@ it('exports editable Excel Show Values As settings and numeric percentage cells'
   expect(normal.getWorksheet(pivot.title)!.getCell('B4').value).toBe(15);
   expect(normal.getWorksheet(pivot.title)!.getCell('B4').numFmt).toBeUndefined();
   expect(normal.getWorksheet(pivot.title)!.getCell('C4').numFmt).toBe('0.00%');
+});
+
+it('calculates PivotTable Index and round-trips its numeric values and native display setting', async () => {
+  const { book, pivot, grid } = fixture();
+  pivot.aggregate = 'sum';
+  pivot.valueDisplay = 'index';
+  pivot.rowTotals = true;
+  pivot.additionalMeasures = [{ field: 2, aggregate: 'sum', display: 'percentOfTotal' }];
+  const { output, numberFormat } = summarizePivot(grid, pivot);
+  expect(output.slice(1)).toEqual([
+    ['Hardware', 9 / 13, 1 / 6, 1.8, 1 / 6, 1, 1 / 3],
+    ['Services', 15 / 13, 5 / 9, 0.6, 1 / 9, 1, 2 / 3],
+    ['Grand total', 1, 13 / 18, 1, 5 / 18, 1, 1],
+  ]);
+  expect([numberFormat(1, 1), numberFormat(1, 2)]).toEqual(['#,##0.00', '0.00%']);
+  const bytes = await exportXlsx(book, undefined, [pivot]);
+  const xml = await (await JSZip.loadAsync(bytes)).file('xl/pivotTables/pivotTable1.xml')!.async('string');
+  expect(xml).toContain('showDataAs="index" numFmtId="4"');
+  const excel = new ExcelJS.Workbook();
+  await excel.xlsx.load(bytes);
+  const sheet = excel.getWorksheet(pivot.title)!;
+  expect(sheet.getCell('B4').value).toBeCloseTo(9 / 13);
+  expect(sheet.getCell('B4').numFmt).toBe('#,##0.00');
+  expect(sheet.getCell('C4').numFmt).toBe('0.00%');
+  const copy = await importXlsx(bytes, 'index-display.xlsx');
+  if (!copy.ok) throw new Error(copy.error);
+  const imported = copy.value.pivots![0];
+  expect(imported).toMatchObject({ valueDisplay: 'index', additionalMeasures: pivot.additionalMeasures });
+  expect(buildPivot(grid, imported)).toEqual(output);
+
+  const zeroTotal = summarizePivot([['Group', 'Period', 'Net'], ['Hardware', 'Q1', 10], ['Hardware', 'Q2', -10],
+    ['Services', 'Q1', 5]], { ...pivot, additionalMeasures: undefined });
+  expect(zeroTotal.output[1]).toEqual(['Hardware', '#DIV/0!', '#DIV/0!', '#DIV/0!']);
+  expect(zeroTotal.output[2][2]).toBeNull();
 });
 
 it('writes zero-denominator percentages as native Excel errors', async () => {

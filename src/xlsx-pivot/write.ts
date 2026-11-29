@@ -7,7 +7,7 @@ import { isPivotDateSerial, pivotTimestampFormat } from '../pivot-dates';
 import { writePivotFilters } from './advanced-filters';
 import { excelPivotSubtotals } from './subtotals';
 import { excelTextCellType } from '../formulas/xlsx-errors';
-import { isPivotResultError } from '../pivot-values';
+import { isPivotResultError, pivotDisplayNumberFormat, pivotIndexFormat } from '../pivot-values';
 import { addRootChildren, contentTypesPart, officeRelationshipNamespace, readPart, scanXml, workbookPart, xmlText, xstring } from '../xlsx-package';
 import {
   addRelationship, cellCount, isPartTag, maxColumns, maxRows, reference, relationType, spreadsheetNamespace, target,
@@ -454,11 +454,14 @@ function definitionXml(plan: PivotPlan, cacheId: number, items: Map<Scalar, numb
     return `<pageField fld="${page.field}" hier="-1"${selected}/>`;
   }).join('')}</pageFields>` : '';
   const pageCounts = pages.size ? ` rowPageCount="${pages.size}" colPageCount="1"` : '';
-  const measures = summary.measures.map(({ field, aggregate, display, percentFormat }, index) =>
-    `<dataField name="${xstring(summary.measureNames[index])}" fld="${field}" subtotal="${aggregate}"`
-    + (display ? ` showDataAs="${display}"` : '')
-    + (display || percentFormat ? ` numFmtId="${percentFormat === '0%' ? 9 : 10}"` : '')
-    + ' baseField="0" baseItem="0"/>').join('');
+  const measures = summary.measures.map(({ field, aggregate, display, percentFormat }, index) => {
+    const format = percentFormat ?? pivotDisplayNumberFormat(display);
+    const numFmtId = format === pivotIndexFormat ? 4 : format === '0%' ? 9 : 10;
+    return `<dataField name="${xstring(summary.measureNames[index])}" fld="${field}" subtotal="${aggregate}"`
+      + (display ? ` showDataAs="${display}"` : '')
+      + (format ? ` numFmtId="${numFmtId}"` : '')
+      + ' baseField="0" baseItem="0"/>';
+  }).join('');
   const advancedFilters = writePivotFilters(pivot);
   const manualFilters = new Set([...hiddenRows.keys(), ...hiddenColumns.keys()]);
   const multipleFilters = [...(pivot.labelFilters ?? []), ...(pivot.dateFilters ?? [])]
