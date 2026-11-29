@@ -187,6 +187,9 @@ app.once('browser-window-created', (_event, window) => {
         document.querySelector('.solver-left').value = 'B1';
         document.querySelector('.solver-right').value = '8';
         document.querySelector('#solver-calculate').click();
+        await wait(() => document.querySelector('#solver-status').textContent === 'Solving…', () => 'Solver did not start.');
+        // The shared dialog may still receive the previous view's queued close event.
+        document.querySelector('#dialog').dispatchEvent(new Event('close'));
         await wait(() => document.querySelector('#solver-apply'), () => document.querySelector('#solver-status')?.textContent || 'Solver did not calculate.');
         const report = document.querySelector('#solver-status').textContent;
         document.querySelector('#solver-apply').click();
@@ -206,9 +209,9 @@ app.once('browser-window-created', (_event, window) => {
       await testNote(window);
       stage = 'Power Query';
       await testPowerQuery(window);
-      stage = 'nested PivotTable rows';
-      await testPivotRows(window);
-      console.log(`Desktop startup, IndexedDB, Goal Seek, live data tables, scenario summaries, Solver, validation, charts, embedded images, conditional formatting, structured tables, worksheet PDF rendering, workbook protection, legacy Excel import, cell notes, Power Query, and nested PivotTable rows passed on ${process.platform}.`);
+      stage = 'nested PivotTable rows and columns';
+      await testPivotAxes(window);
+      console.log(`Desktop startup, IndexedDB, Goal Seek, live data tables, scenario summaries, Solver, validation, charts, embedded images, conditional formatting, structured tables, worksheet PDF rendering, workbook protection, legacy Excel import, cell notes, Power Query, and nested PivotTable rows and columns passed on ${process.platform}.`);
       clearTimeout(timeout);
       app.exit(0);
     } catch (error) {
@@ -558,18 +561,18 @@ async function testPowerQuery(window) {
     const run = await wait(() => document.querySelector('#query-run'));
     run.click();
     await wait(() => document.querySelector('#toast').textContent === 'Query results copied to a new worksheet.');
-    return [...document.querySelectorAll('[aria-label="Sheet tabs"] [role="tab"]')]
-      .some(tab => tab.getAttribute('aria-selected') === 'true' && tab.textContent.startsWith('Query'));
+    return await wait(() => [...document.querySelectorAll('[aria-label="Sheet tabs"] [role="tab"]')]
+      .some(tab => tab.getAttribute('aria-selected') === 'true' && tab.textContent.startsWith('Query')));
   })()`, true);
   if (!result) throw new Error('Power Query did not open the generated worksheet.');
 }
 
-async function testPivotRows(window) {
+async function testPivotAxes(window) {
   const view = window.webContents;
   await view.executeJavaScript(`(async () => {
     const input = document.querySelector('#file');
     const transfer = new DataTransfer();
-    const data = ['Region,City,Amount', 'East,Metro,10', 'East,River,12', 'West,Coast,14'].join(String.fromCharCode(10));
+    const data = ['Region,City,Department,Quarter,Amount', 'East,Metro,Retail,Q1,10', 'East,River,Retail,Q2,12', 'West,Coast,Trade,Q1,14'].join(String.fromCharCode(10));
     transfer.items.add(new File([data], 'pivot-levels-smoke.csv'));
     input.files = transfer.files;
     input.dispatchEvent(new Event('change'));
@@ -588,7 +591,7 @@ async function testPivotRows(window) {
       field.focus();
       field.select();
     })()`, true);
-    await view.debugger.sendCommand('Input.insertText', { text: 'A1:C4' });
+    await view.debugger.sendCommand('Input.insertText', { text: 'A1:E4' });
     await view.debugger.sendCommand('Input.dispatchKeyEvent', { type: 'rawKeyDown', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 });
     await view.debugger.sendCommand('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 });
   } finally {
@@ -609,7 +612,14 @@ async function testPivotRows(window) {
     const field = await wait(() => document.querySelector('[data-pivot-row="0"]'));
     field.value = '1';
     field.dispatchEvent(new Event('change'));
-    document.querySelector('#pivot-values').value = '2';
+    const columns = document.querySelector('#pivot-columns');
+    columns.value = '2';
+    columns.dispatchEvent(new Event('change'));
+    document.querySelector('#pivot-add-column').click();
+    const additional = await wait(() => document.querySelector('[data-pivot-column="0"]'));
+    additional.value = '3';
+    additional.dispatchEvent(new Event('change'));
+    document.querySelector('#pivot-values').value = '4';
     document.querySelector('#pivot-aggregate').value = 'count';
     document.querySelector('#pivot-save').click();
     const table = await wait(() => document.querySelector('#pivot-preview table'));
@@ -617,7 +627,7 @@ async function testPivotRows(window) {
     const last = [...table.rows[table.rows.length - 1].cells].map(cell => cell.textContent).join(',');
     return { header, last };
   })()`, true);
-  if (values.header !== 'Region,City,Count nonempty of Amount' || values.last !== 'Grand total,,3') {
+  if (values.header !== 'Region,City,Retail / Q1,Retail / Q2,Trade / Q1,Grand total' || values.last !== 'Grand total,,1,1,1,3') {
     throw new Error(`Unexpected hierarchical PivotTable preview: ${JSON.stringify(values)}`);
   }
 }

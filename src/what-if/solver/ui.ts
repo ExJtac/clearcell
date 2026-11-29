@@ -15,7 +15,7 @@ export type SolverControls = {
   revision: () => number;
   $: <T extends HTMLElement = HTMLElement>(selector: string) => T;
   action: (selector: string, handler: () => void | Promise<void>) => void;
-  modal: (title: string, body: string) => void;
+  modal: (title: string, body: string) => AbortSignal;
   dialog: HTMLDialogElement;
   toast: (message: string) => void;
   escape: (value: unknown) => string;
@@ -41,7 +41,7 @@ export function showSolver(ui: SolverControls) {
   const choose = (options: Record<string, string>, selected: string) => Object.entries(options)
     .map(([value, label]) => `<option value="${ui.escape(value)}"${selected === value ? ' selected' : ''}>${label}</option>`).join('');
 
-  ui.modal('Solver', `
+  const modalSignal = ui.modal('Solver', `
     <p>${ui.escape(sheet.getSheetName())}</p>
     <div class="solver-fields">
       <label>Objective cell<input id="solver-objective" value="${ui.escape(model.objective)}" placeholder="F10" spellcheck="false"></label>
@@ -107,7 +107,6 @@ export function showSolver(ui: SolverControls) {
   model.constraints.forEach(addConstraint);
   ui.action('#solver-add-row', () => { addConstraint(); invalidate(); list.lastElementChild?.querySelector('input')?.focus(); });
   ui.$('#solver-direction').addEventListener('change', event => { target.hidden = (event.target as HTMLSelectElement).value !== 'target'; });
-  ui.dialog.addEventListener('close', () => pending?.abort(), { once: true });
   ui.dialog.querySelector('#dialog-content')?.addEventListener('input', event => {
     if (!preview.contains(event.target as Node)) invalidate();
   });
@@ -143,6 +142,7 @@ export function showSolver(ui: SolverControls) {
   ui.action('#solver-calculate', async () => {
     if (pending) return;
     const controller = new AbortController();
+    const signal = AbortSignal.any([controller.signal, modalSignal]);
     pending = controller;
     preview.replaceChildren();
     calculate.disabled = true;
@@ -152,7 +152,7 @@ export function showSolver(ui: SolverControls) {
       if (!active()) throw new Error('Reopen Solver on the active worksheet.');
       const setup = settings();
       const revision = ui.revision();
-      const result = await runAnalysis(book.save(), { kind: 'solver', sheetId, setup }, controller.signal);
+      const result = await runAnalysis(book.save(), { kind: 'solver', sheetId, setup }, signal);
       if (result.kind !== 'solver' || !active() || revision !== ui.revision()) {
         throw new Error('The workbook changed during calculation. Solve again.');
       }
@@ -218,7 +218,7 @@ export function showSolver(ui: SolverControls) {
         ui.toast('Solver solution saved as a scenario.');
       });
     } catch (reason) {
-      status.textContent = controller.signal.aborted ? 'Calculation canceled.' : reason instanceof Error ? reason.message : String(reason);
+      status.textContent = signal.aborted ? 'Calculation canceled.' : reason instanceof Error ? reason.message : String(reason);
     } finally {
       pending = undefined;
       calculate.disabled = false;

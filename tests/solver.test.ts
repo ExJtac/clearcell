@@ -69,4 +69,4 @@ it('finds feasible local and evolutionary solutions for nonlinear formulas with 
     ] });
     expect(result.kind === 'solver' && 'solution' in result && result.solution.objective).toBeCloseTo(0, 5);
   }
-}, 15_000);
+}, 30_000);

@@ -71,6 +71,13 @@ const nameInput = $<HTMLInputElement>('#document-name');
 const panel = $('#panel');
 const dialog = $<HTMLDialogElement>('#dialog');
 const content = $('#dialog-content');
+let modalSession: AbortController | undefined;
+dialog.addEventListener('close', () => {
+  // A close event can arrive after a new view has opened the shared dialog.
+  if (dialog.open) return;
+  modalSession?.abort();
+  modalSession = undefined;
+});
 let current: Document;
 let dirty = false;
 let timer: ReturnType<typeof setTimeout> | undefined;
@@ -95,7 +102,14 @@ function escape(value: unknown) { return String(value).replace(/[&<>"']/g, ch =>
 function toast(message: string) { $('#toast').textContent = message; $('#toast').hidden = false; clearTimeout(toastTimer); toastTimer = setTimeout(() => $('#toast').hidden = true, 6500); }
 function error(reason: unknown) { toast(reason instanceof Error ? reason.message : String(reason)); }
 function action(id: string, fn: () => void | Promise<void>) { $(id).addEventListener('click', () => { Promise.resolve().then(fn).catch(error); }); }
-function modal(title: string, body: string) { content.innerHTML = `<div class="eyebrow">CLEARCELL WORKSPACE</div><h1>${title}</h1>${body}`; dialog.showModal(); }
+function modal(title: string, body: string): AbortSignal {
+  modalSession?.abort();
+  const session = new AbortController();
+  content.innerHTML = `<div class="eyebrow">CLEARCELL WORKSPACE</div><h1>${title}</h1>${body}`;
+  dialog.showModal();
+  modalSession = session;
+  return session.signal;
+}
 function snapshot(): Document {
   const data = workbook().save();
   return structuredClone({
@@ -664,13 +678,15 @@ function editPivot(pivot: PivotSpec) {
     <div id="pivot-extra-rows"></div>
     <button id="pivot-add-row" class="quiet">Add row field</button>
     <label>Columns<select id="pivot-columns"><option value="">None</option>${fieldOptions}</select></label>
+    <div id="pivot-extra-columns"></div>
+    <button id="pivot-add-column" class="quiet">Add column field</button>
     <label>Values<select id="pivot-values">${fieldOptions}</select></label>
     <label>Summarize by<select id="pivot-aggregate">${Object.entries(aggregates).map(([key, title]) =>
       `<option value="${key}">${title}</option>`
     ).join('')}</select></label>
     <label class="checkbox-label"><input type="checkbox" id="pivot-row-totals"> Show the grand total column</label>
     <label class="checkbox-label"><input type="checkbox" id="pivot-column-totals"> Show the grand total row</label>
-    ${(pivot.hiddenRows?.length || pivot.hiddenRowItems?.length || pivot.hiddenColumns?.length) ? '<label class="checkbox-label"><input type="checkbox" id="pivot-clear-filters"> Clear imported item filters</label>' : ''}
+    ${(pivot.hiddenRows?.length || pivot.hiddenRowItems?.length || pivot.hiddenColumns?.length || pivot.hiddenColumnItems?.length) ? '<label class="checkbox-label"><input type="checkbox" id="pivot-clear-filters"> Clear imported item filters</label>' : ''}
     <section id="pivot-report-filters"></section>
     <button id="pivot-save" class="primary full">Save pivot table</button>
     <p id="pivot-form-error" role="alert" class="compatibility-note" hidden></p>
@@ -683,60 +699,75 @@ function editPivot(pivot: PivotSpec) {
   $<HTMLInputElement>('#pivot-row-totals').checked = pivot.rowTotals ?? pivot.totals;
   $<HTMLInputElement>('#pivot-column-totals').checked = pivot.columnTotals ?? pivot.totals;
   const extraRows: (number | undefined)[] = [...(pivot.additionalRowFields ?? [])];
-  const rowFields = () => extraRows.flatMap(index => index === undefined ? [] : [index]);
+  const extraColumns: (number | undefined)[] = [...(pivot.additionalColumnFields ?? [])];
+  const chosenFields = (fields: (number | undefined)[]) => fields.filter((index): index is number => index !== undefined);
+  const columnField = field('#pivot-columns');
   const reportFilters = bindPivotFilters({
     host: $('#pivot-report-filters'), data, labels, filters: pivot.reportFilters ?? [], escape,
-    occupiedFields: () => [Number(field('#pivot-rows').value), ...rowFields(), ...(
-      field('#pivot-columns').value === '' ? [] : [Number(field('#pivot-columns').value)]
+    occupiedFields: () => [Number(field('#pivot-rows').value), ...chosenFields(extraRows), ...(
+      columnField.value === '' ? [] : [Number(columnField.value), ...chosenFields(extraColumns)]
     )],
     displayNames: index => {
       const column = pivot.range.startColumn + index;
       return sourceRange(pivot.sheetId, { ...pivot.range, startColumn: column, endColumn: column }).getDisplayValues();
     },
   });
-  const extra = $('#pivot-extra-rows');
-  const addRow = $<HTMLButtonElement>('#pivot-add-row');
-  const renderRowFields = () => {
-    extra.innerHTML = extraRows.map((value, index) => `<div class="pivot-extra-row">
-      <label>Row field ${index + 2}<select data-pivot-row="${index}">
-        <option value="">Select field</option>${fieldOptions}
-      </select></label>
-      <button type="button" class="quiet" data-remove-row="${index}" aria-label="Remove row field ${index + 2}">Remove</button>
-    </div>`).join('');
-    extra.querySelectorAll<HTMLSelectElement>('select').forEach((select, index) => {
-      select.value = extraRows[index] === undefined ? '' : String(extraRows[index]);
-      select.addEventListener('change', () => {
-        extraRows[index] = select.value ? Number(select.value) : undefined;
-        reportFilters.render();
+  const bindAxis = (axis: 'row' | 'column', fields: (number | undefined)[], primary: HTMLSelectElement) => {
+    const extra = $(`#pivot-extra-${axis === 'row' ? 'rows' : 'columns'}`);
+    const add = $<HTMLButtonElement>(`#pivot-add-${axis}`);
+    const render = () => {
+      extra.innerHTML = fields.map((_, index) => `<div class="pivot-extra-row">
+        <label>${axis === 'row' ? 'Row' : 'Column'} field ${index + 2}<select data-pivot-${axis}="${index}">
+          <option value="">Select field</option>${fieldOptions}
+        </select></label>
+        <button type="button" class="quiet" aria-label="Remove ${axis} field ${index + 2}">Remove</button>
+      </div>`).join('');
+      extra.querySelectorAll<HTMLSelectElement>('select').forEach((select, index) => {
+        select.value = fields[index] === undefined ? '' : String(fields[index]);
+        select.addEventListener('change', () => {
+          fields[index] = select.value ? Number(select.value) : undefined;
+          reportFilters.render();
+        });
       });
-    });
-    extra.querySelectorAll<HTMLButtonElement>('button').forEach((button, index) => {
-      button.addEventListener('click', () => {
-        extraRows.splice(index, 1);
-        renderRowFields();
-        reportFilters.render();
+      extra.querySelectorAll<HTMLButtonElement>('button').forEach((button, index) => {
+        button.addEventListener('click', () => {
+          fields.splice(index, 1);
+          render();
+          reportFilters.render();
+        });
       });
+      add.disabled = !primary.value || fields.length + 1 >= labels.length;
+    };
+    render();
+    primary.addEventListener('change', () => {
+      if (!primary.value) fields.length = 0;
+      render();
+      reportFilters.render();
     });
-    addRow.disabled = extraRows.length + 1 >= labels.length;
+    action(`#pivot-add-${axis}`, () => {
+      fields.push(undefined);
+      render();
+      [...extra.querySelectorAll<HTMLSelectElement>('select')].at(-1)?.focus();
+    });
   };
-  renderRowFields();
-  action('#pivot-add-row', () => {
-    extraRows.push(undefined);
-    renderRowFields();
-    [...extra.querySelectorAll<HTMLSelectElement>('select')].at(-1)?.focus();
-  });
-  for (const selector of ['#pivot-rows', '#pivot-columns']) field(selector).addEventListener('change', reportFilters.render);
+  bindAxis('row', extraRows, field('#pivot-rows'));
+  bindAxis('column', extraColumns, columnField);
   action('#pivot-save', () => {
     const feedback = $('#pivot-form-error');
     feedback.hidden = true;
     try {
-      const column = field('#pivot-columns').value;
+      const column = columnField.value;
+      const rows = chosenFields(extraRows);
+      const columns = chosenFields(extraColumns);
+      const occupied = [Number(field('#pivot-rows').value), ...rows, ...(column ? [Number(column), ...columns] : [])];
+      if (new Set(occupied).size !== occupied.length) throw new Error('Choose distinct row and column fields.');
       const updated: PivotSpec = {
         ...pivot,
         title: $<HTMLInputElement>('#pivot-title').value.trim() || 'Pivot table',
         rowField: Number(field('#pivot-rows').value),
-        additionalRowFields: rowFields().length ? rowFields() : undefined,
+        additionalRowFields: rows.length ? rows : undefined,
         columnField: column === '' ? null : Number(column),
+        additionalColumnFields: columns.length ? columns : undefined,
         valueField: Number(field('#pivot-values').value),
         aggregate: field('#pivot-aggregate').value as Aggregate,
         rowTotals: $<HTMLInputElement>('#pivot-row-totals').checked,
@@ -747,6 +778,7 @@ function editPivot(pivot: PivotSpec) {
       if (clearFilters || updated.rowField !== pivot.rowField) updated.hiddenRows = undefined;
       if (clearFilters || updated.columnField !== pivot.columnField) updated.hiddenColumns = undefined;
       updated.hiddenRowItems = clearFilters ? undefined : pivot.hiddenRowItems?.filter(entry => updated.additionalRowFields?.includes(entry.field));
+      updated.hiddenColumnItems = clearFilters ? undefined : pivot.hiddenColumnItems?.filter(entry => updated.additionalColumnFields?.includes(entry.field));
       buildPivot(typedRangeValues(updated.sheetId, updated.range), updated);
       const pivots = current.pivots ?? [];
       current.pivots = pivots.some(entry => entry.id === pivot.id)

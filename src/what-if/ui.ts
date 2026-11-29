@@ -15,7 +15,7 @@ type Controls = {
   $: <T extends HTMLElement = HTMLElement>(selector: string) => T;
   action: (selector: string, handler: () => void | Promise<void>) => void;
   panel: (title: string, body: string) => void;
-  modal: (title: string, body: string) => void;
+  modal: (title: string, body: string) => AbortSignal;
   dialog: HTMLDialogElement;
   toast: (message: string) => void;
   escape: (value: unknown) => string;
@@ -116,7 +116,7 @@ export function showWhatIf(ui: Controls) {
 }
 
 function openAnalysis(ui: Controls, book: FWorkbook, sheet: FWorksheet, title: string, fields: string, makeRequest: () => AnalysisRequest) {
-  ui.modal(title, `
+  const modalSignal = ui.modal(title, `
     ${fields}
     <div class="pivot-actions">
       <button id="what-if-calculate" class="primary">Calculate</button>
@@ -140,14 +140,13 @@ function openAnalysis(ui: Controls, book: FWorkbook, sheet: FWorksheet, title: s
     invalidate();
     status.textContent = '';
   }));
-  ui.dialog.addEventListener('close', () => pending?.abort(), { once: true });
-
   ui.action('#what-if-cancel', () => pending?.abort());
   ui.action('#what-if-calculate', async () => {
     if (pending) return;
     invalidate();
     if (!active()) throw new Error('Reopen What-if analysis on the active worksheet.');
     const controller = new AbortController();
+    const signal = AbortSignal.any([controller.signal, modalSignal]);
     pending = controller;
     calculate.disabled = true;
     cancel.hidden = false;
@@ -155,7 +154,7 @@ function openAnalysis(ui: Controls, book: FWorkbook, sheet: FWorksheet, title: s
     try {
       const request = makeRequest();
       const revision = ui.revision();
-      const result = await runAnalysis(book.save(), request, controller.signal);
+      const result = await runAnalysis(book.save(), request, signal);
       if (!active() || revision !== ui.revision()) throw new Error('The workbook changed during calculation. Calculate again.');
       if (result.kind === 'goal-seek' && request.kind === 'goal-seek') {
         const best = result.best;
@@ -190,7 +189,7 @@ function openAnalysis(ui: Controls, book: FWorkbook, sheet: FWorksheet, title: s
       }
       apply.hidden = !ready;
     } catch (reason) {
-      status.textContent = controller.signal.aborted ? 'Calculation canceled.' : reason instanceof Error ? reason.message : String(reason);
+      status.textContent = signal.aborted ? 'Calculation canceled.' : reason instanceof Error ? reason.message : String(reason);
     } finally {
       pending = undefined;
       calculate.disabled = false;

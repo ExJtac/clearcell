@@ -191,3 +191,41 @@ it('round-trips hierarchical rows and independently filtered row levels in an ed
   expect(output.cellData?.[5]?.[5]?.v).toBe(57);
   expect(parseDocument(JSON.stringify(reopened.value)).ok).toBe(true);
 });
+
+it('exports nested column groups with their own headers, cache vectors, and item filters', async () => {
+  const book = blankWorkbook('Channel sales');
+  const [sheetId] = book.sheetOrder;
+  const values = [
+    ['Region', 'Division', 'Period', 'Amount'],
+    ['East', 'Retail', 'Q1', 10], ['West', 'Trade', 'Q1', 20], ['East', 'Retail', 'Q2', 30],
+    ['West', 'Retail', 'Q1', 14], ['East', 'Trade', 'Q1', 40], ['East', 'Retail', 'Archived', 99],
+    ['East', 'Online', 'Q1', 12], ['East', 'Trade', 'Q1', 50],
+  ];
+  const data = book.sheets[sheetId].cellData!;
+  values.forEach((row, r) => row.forEach((v, c) => { (data[r] ??= {})[c] = { v }; }));
+  const pivot: PivotSpec = {
+    id: 'channels', title: 'Sales by division', sheetId,
+    range: { startRow: 0, endRow: 8, startColumn: 0, endColumn: 3 },
+    rowField: 0, columnField: 1, additionalColumnFields: [2], valueField: 3, aggregate: 'sum', totals: true,
+    hiddenColumnItems: [{ field: 2, items: ['Archived'] }],
+  };
+  expect(buildPivot(values, pivot)).toEqual([
+    ['Region', 'Retail / Q1', 'Retail / Q2', 'Trade / Q1', 'Online / Q1', 'Grand total'],
+    ['East', 10, 30, 90, 12, 142], ['West', 14, null, 20, null, 34], ['Grand total', 24, 30, 110, 12, 176],
+  ]);
+  const bytes = await exportXlsx(book, undefined, [pivot]);
+  const zip = await JSZip.loadAsync(bytes);
+  const definition = await zip.file('xl/pivotTables/pivotTable1.xml')!.async('string');
+  expect(definition).toContain('<location ref="A1:F6" firstHeaderRow="1" firstDataRow="3" firstDataCol="1"/>');
+  expect(definition).toContain('<colFields count="2"><field x="1"/><field x="2"/></colFields>');
+  expect(definition).toContain('<colItems count="5"><i><x v="0"/><x v="0"/></i><i><x v="0"/><x v="1"/></i>');
+  const reopened = await importXlsx(bytes, 'channels.xlsx');
+  if (!reopened.ok) throw new Error(reopened.error);
+  expect(reopened.value.pivots).toMatchObject([{ columnField: 1, additionalColumnFields: [2], hiddenColumnItems: pivot.hiddenColumnItems }]);
+  expect(parseDocument(JSON.stringify(reopened.value)).ok).toBe(true);
+  const excel = new ExcelJS.Workbook();
+  await excel.xlsx.load(bytes);
+  const output = excel.getWorksheet(pivot.title)!;
+  expect(['B2', 'C2', 'D2', 'E2', 'D4', 'F6'].map(address => output.getCell(address).value))
+    .toEqual(['Retail', null, 'Trade', 'Online', 90, 176]);
+});

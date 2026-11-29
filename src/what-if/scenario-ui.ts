@@ -19,7 +19,7 @@ type Controls = {
   $: <T extends HTMLElement = HTMLElement>(selector: string) => T;
   action: (selector: string, handler: () => void | Promise<void>) => void;
   panel: (title: string, body: string) => void;
-  modal: (title: string, body: string) => void;
+  modal: (title: string, body: string) => AbortSignal;
   dialog: HTMLDialogElement;
   toast: (message: string) => void;
   escape: (value: unknown) => string;
@@ -178,7 +178,7 @@ export function showScenarios(ui: Controls) {
   ui.action('#scenario-summary', () => {
     if (!stillActive()) throw new Error('Reopen Scenario Manager on the active worksheet.');
     const initial = catalog().resultRanges?.map(scenarioRangeReference).join(', ') ?? '';
-    ui.modal('Scenario summary', `
+    const modalSignal = ui.modal('Scenario summary', `
       <label>Result cells<input id="scenario-results" value="${ui.escape(initial)}" placeholder="D1, E4:E6" spellcheck="false"></label>
       <p class="fineprint">Result cells are optional. The summary compares current values with each saved scenario.</p>
       <button id="scenario-calculate" class="primary">Calculate summary</button>
@@ -192,10 +192,10 @@ export function showScenarios(ui: Controls) {
     let pending: AbortController | undefined;
     const invalidate = () => { pending?.abort(); preview.replaceChildren(); };
     field.addEventListener('input', invalidate);
-    ui.dialog.addEventListener('close', invalidate, { once: true });
     ui.action('#scenario-calculate', async () => {
       invalidate();
       const controller = new AbortController();
+      const signal = AbortSignal.any([controller.signal, modalSignal]);
       pending = controller;
       calculate.disabled = true;
       status.textContent = 'Calculating scenarios…';
@@ -209,7 +209,7 @@ export function showScenarios(ui: Controls) {
         const positions = scenarioPositions(data);
         const scenarios = visible.map(scenario => resolveScenario(scenario, positions).map(({ row, column, value }) => ({ cell: { sheetId, row, column }, value })));
         const revision = ui.revision();
-        const result = await runAnalysis(book.save(), { kind: 'scenario-summary', scenarios, results }, controller.signal);
+        const result = await runAnalysis(book.save(), { kind: 'scenario-summary', scenarios, results }, signal);
         if (result.kind !== 'scenario-summary' || !stillActive() || revision !== ui.revision()) {
           throw new Error('The workbook changed during calculation. Calculate again.');
         }
@@ -255,7 +255,7 @@ export function showScenarios(ui: Controls) {
           ui.pivotOutput(data);
         }, 'Scenario PivotTable added to a new worksheet.'));
       } catch (reason) {
-        status.textContent = controller.signal.aborted ? '' : reason instanceof Error ? reason.message : String(reason);
+        status.textContent = signal.aborted ? '' : reason instanceof Error ? reason.message : String(reason);
       } finally {
         if (pending === controller) pending = undefined;
         calculate.disabled = false;
