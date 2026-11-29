@@ -77,6 +77,67 @@ it('keeps the cached output of an unsupported Excel pivot layout as cells', asyn
   expect(result.value.workbook.sheets[output].cellData?.[4]?.[1]?.v).toBe(130 / 3);
 });
 
+it('summarizes numeric counts, product, sample and population statistics across subtotals and XLSX', async () => {
+  const book = blankWorkbook('Measure statistics');
+  const [sheetId] = book.sheetOrder;
+  const sheet = book.sheets[sheetId];
+  const source = [
+    ['Group', 'City', 'Channel', 'Amount'],
+    ['A', 'North', 'Web', 2], ['A', 'South', 'Web', 4], ['A', 'North', 'Store', 6],
+    ['B', 'West', 'Web', 5], ['B', 'West', 'Web', '7'], ['B', 'West', 'Web', true],
+    ['#DIV/0!', 'East', 'Store', null],
+  ];
+  for (const [r, values] of source.entries()) for (const [c, v] of values.entries()) {
+    if (v !== null) (sheet.cellData![r] ??= {})[c] = { v };
+  }
+  const pivot: PivotSpec = {
+    id: 'stats', title: 'Numeric summaries', sheetId, rowField: 0, additionalRowFields: [1], columnField: 2,
+    valueField: 3, aggregate: 'countNums', totals: true, rowSubtotals: [{ field: 0, position: 'after' }],
+    additionalMeasures: (['product', 'stdDev', 'stdDevp', 'var', 'varp'] as const).map(aggregate => ({ field: 3, aggregate })),
+    range: { startRow: 0, endRow: source.length - 1, startColumn: 0, endColumn: 3 },
+  };
+  const summary = summarizePivot(source, pivot);
+  expect(summary.output.find(row => row[0] === 'A Total')?.slice(-6)).toEqual([3, 48, 2, Math.sqrt(8 / 3), 4, 8 / 3]);
+  const b = summary.output.findIndex(row => row[0] === 'B Total');
+  expect(summary.output[b].slice(-6)).toEqual([1, 5, '#DIV/0!', 0, '#DIV/0!', 0]);
+  const empty = summary.output.findIndex(row => row[0] === '#DIV/0!');
+  expect(summary.output[empty].slice(-6)).toEqual([0, 0, '#DIV/0!', '#DIV/0!', '#DIV/0!', '#DIV/0!']);
+  const grand = summary.output.at(-1)!.slice(-6);
+  expect(grand.slice(0, 2)).toEqual([4, 240]);
+  [Math.sqrt(35 / 12), Math.sqrt(35 / 16), 35 / 12, 35 / 16].forEach((value, index) => expect(grand[index + 2]).toBeCloseTo(value));
+
+  const bytes = await exportXlsx(book, undefined, [pivot]);
+  const exported = new ExcelJS.Workbook();
+  await exported.xlsx.load(bytes);
+  const output = exported.getWorksheet(pivot.title)!;
+  const sampleColumn = summary.output[0].length - 3;
+  expect(output.getCell(b + summary.headerRows, sampleColumn).value).toEqual({ error: '#DIV/0!' });
+  expect(output.getCell(empty + summary.headerRows, 1).value).toBe('#DIV/0!');
+  const imported = await importXlsx(bytes, 'statistics.xlsx');
+  if (!imported.ok) throw new Error(imported.error);
+  expect(imported.value.pivots?.[0]).toMatchObject({ aggregate: 'countNums', additionalMeasures: pivot.additionalMeasures });
+  expect(parseDocument(JSON.stringify(imported.value))).toMatchObject({ ok: true });
+});
+
+it('ranks and filters population variance with large values and a small spread', () => {
+  const base = 1_000_000_000_000;
+  const source = [
+    ['Group', 'Category', 'Amount'],
+    ['Narrow', 'Shop', base + 1], ['Narrow', 'Web', base + 2],
+    ['Wide', 'Shop', base + 1], ['Wide', 'Web', base + 5],
+  ];
+  const layout = {
+    rowField: 0, additionalRowFields: [1], columnField: null, valueField: 2, aggregate: 'varp' as const, totals: true,
+    rowSubtotals: [{ field: 0, position: 'before' as const }],
+    measureSorts: [{ field: 0, measure: 0, direction: 'descending' as const }],
+  };
+  expect(buildPivot(source, layout).filter(row => String(row[0]).endsWith(' Total'))).toEqual([
+    ['Wide Total', null, 4], ['Narrow Total', null, 0.25],
+  ]);
+  expect(buildPivot(source, { ...layout, valueFilters: [{ field: 0, measure: 0, operator: 'valueGreaterThan', value: 1 }] }).at(-1))
+    .toEqual(['Grand total', null, 4]);
+});
+
 it('applies case-insensitive label conditions, ranges, and Excel wildcard escapes', () => {
   const tests: [PivotLabelOperator, string, string, boolean, string?][] = [
     ['captionEqual', 'R*i?', 'rIVeR', false],

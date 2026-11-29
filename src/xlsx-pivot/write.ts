@@ -5,7 +5,7 @@ import { cellText } from '../model';
 import { hiddenPivotItems, insertAxisItem, pivotCategory, pivotColumnFields, pivotRowFields, selectedPivotItems, summarizePivot, type PivotSpec } from '../pivot';
 import { isPivotDateSerial, pivotTimestampFormat } from '../pivot-dates';
 import { writePivotFilters } from './advanced-filters';
-import { pivotPercentageErrorKey } from '../pivot-values';
+import { isPivotResultError, pivotResultErrorKey } from '../pivot-values';
 import { addRootChildren, contentTypesPart, officeRelationshipNamespace, readPart, scanXml, workbookPart, xmlText, xstring } from '../xlsx-package';
 import {
   addRelationship, cellCount, isPartTag, maxColumns, maxRows, reference, relationType, spreadsheetNamespace, target,
@@ -151,7 +151,7 @@ function place(sheet: Worksheet, blocks: GridBlock[], styles: IWorkbookData['sty
         : typeof value === 'number' ? CellValueType.NUMBER : CellValueType.STRING,
       s: applyFormat ? { ...styleData, n: { pattern } }
         : style ?? (r === 0 ? { bl: 1 } : undefined),
-      ...(value === '#DIV/0!' && pattern && pattern !== 'General' ? { custom: { [pivotPercentageErrorKey]: true } } : {}),
+      ...(pattern && isPivotResultError(value) ? { custom: { [pivotResultErrorKey]: true } } : {}),
     };
     target[columnIndex] = cell;
   }));

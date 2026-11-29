@@ -20,7 +20,8 @@ export const isPivotValueDisplay = (display: unknown): display is PivotValueDisp
   typeof display === 'string' && Object.hasOwn(pivotValueDisplays, display);
 export const pivotPercentFormat = '0.00%';
 export type PivotPercentFormat = '0%' | typeof pivotPercentFormat;
-export const pivotPercentageErrorKey = 'clearcellPivotPercentageError';
+export const pivotResultErrorKey = 'clearcellPivotPercentageError';
+export const isPivotResultError = (value: unknown): value is '#DIV/0!' | '#NUM!' => value === '#DIV/0!' || value === '#NUM!';
 export const isPivotValueOperator = (operator: unknown): operator is PivotValueOperator =>
   typeof operator === 'string' && Object.hasOwn(pivotValueOperators, operator);
 export const isPivotValueRange = (operator: PivotValueOperator) => operator === 'valueBetween' || operator === 'valueNotBetween';

@@ -136,6 +136,10 @@ async function testPivotFilter(page) {
   await dates.locator('[data-start]').waitFor({ state: 'hidden' });
   await page.locator('#pivot-save').click();
   await preview.getByRole('row', { name: 'Grand total 22' }).waitFor();
+  await page.locator('#pivot-edit').click();
+  await page.locator('#pivot-aggregate').selectOption('product');
+  await page.locator('#pivot-save').click();
+  await preview.getByRole('row', { name: 'Grand total 120' }).waitFor();
 }
 
 async function openSpreadsheet(browser, url) {
@@ -299,11 +303,11 @@ async function testDownloadDuringOpen(page) {
   await page.evaluate(bytes => {
     const input = document.querySelector('#file');
     const transfer = new DataTransfer();
-    transfer.items.add(new File([Uint8Array.from(bytes)], 'Replacement workbook.xlsx'));
+    transfer.items.add(new File([Uint8Array.from(bytes)], 'Replacement-workbook.xlsx'));
     const ready = new Promise(resolve => document.addEventListener('release-workbook-fixture', resolve, { once: true }));
     const read = File.prototype.arrayBuffer;
     File.prototype.arrayBuffer = async function () {
-      if (this.name === 'Replacement workbook.xlsx') {
+      if (this.name === 'Replacement-workbook.xlsx') {
         File.prototype.arrayBuffer = read;
         input.dataset.fixtureReading = 'true';
         await ready;
@@ -318,12 +322,12 @@ async function testDownloadDuringOpen(page) {
   await page.locator('#download').click();
   await page.locator('dialog[open] #save-xlsx').waitFor();
   await page.evaluate(() => document.dispatchEvent(new Event('release-workbook-fixture')));
-  await waitForCell(page, 0, 0, 'Replacement contents', 'Replacement workbook');
+  await waitForCell(page, 0, 0, 'Replacement contents', 'Replacement-workbook');
   await page.locator('dialog[open] #save-xlsx').waitFor({ state: 'hidden', timeout: 4_000 });
 
   await page.locator('#download').click();
   const [download] = await Promise.all([page.waitForEvent('download'), page.locator('#save-xlsx').click()]);
-  assert.equal(download.suggestedFilename(), 'Replacement workbook.xlsx');
+  assert.equal(download.suggestedFilename(), 'Replacement-workbook.xlsx');
   const parts = [];
   for await (const chunk of await download.createReadStream()) parts.push(chunk);
   const result = new ExcelJS.Workbook();

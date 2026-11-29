@@ -7,9 +7,15 @@ import { isPivotRank, isPivotRankLimit, isPivotValueDisplay, isPivotValueOperand
 export const aggregates = {
   sum: 'Sum',
   count: 'Count nonempty',
+  countNums: 'Count numbers',
   average: 'Average',
   min: 'Minimum',
   max: 'Maximum',
+  product: 'Product',
+  stdDev: 'Standard deviation (sample)',
+  stdDevp: 'Standard deviation (population)',
+  var: 'Variance (sample)',
+  varp: 'Variance (population)',
 } as const;
 export type Aggregate = keyof typeof aggregates;
 export type PivotMeasure = { field: number; aggregate: Aggregate; name?: string; display?: PivotValueDisplay; percentFormat?: PivotPercentFormat };
@@ -63,15 +69,26 @@ type Accumulator = {
   sum: number;
   min: number;
   max: number;
+  product?: number;
+  moments?: { mean: number; squaredDeviations: number };
 };
 
-const empty = (): Accumulator => ({
+const isVarianceAggregate = (aggregate: Aggregate) =>
+  aggregate === 'stdDev' || aggregate === 'stdDevp' || aggregate === 'var' || aggregate === 'varp';
+
+const empty = (functions: Aggregate[]): Accumulator => ({
   count: 0,
   numbers: 0,
   sum: 0,
   min: Infinity,
   max: -Infinity,
+  product: functions.includes('product') ? 1 : undefined,
+  moments: functions.some(isVarianceAggregate) ? { mean: 0, squaredDeviations: 0 } : undefined,
 });
+
+function multiply(left: number, right: number) {
+  return left === 0 || right === 0 ? 0 : left * right;
+}
 
 function accumulate(acc: Accumulator, value: Scalar) {
   if (value !== null && value !== '') acc.count++;
@@ -80,14 +97,30 @@ function accumulate(acc: Accumulator, value: Scalar) {
   acc.sum += value;
   acc.min = Math.min(acc.min, value);
   acc.max = Math.max(acc.max, value);
+  if (acc.product !== undefined) acc.product = multiply(acc.product, value);
+  if (acc.moments) {
+    const delta = value - acc.moments.mean;
+    acc.moments.mean += delta / acc.numbers;
+    acc.moments.squaredDeviations += delta * (value - acc.moments.mean);
+  }
 }
 
 function result(acc: Accumulator | undefined, aggregate: Aggregate): Scalar {
   if (!acc) return null;
   if (aggregate === 'count' || aggregate === 'sum') return acc[aggregate];
+  if (aggregate === 'countNums') return acc.numbers;
+  if (aggregate === 'product') return !acc.numbers ? 0 : Number.isFinite(acc.product) ? acc.product! : '#NUM!';
+  if (isVarianceAggregate(aggregate)) {
+    const sample = aggregate === 'stdDev' || aggregate === 'var';
+    const size = acc.numbers - Number(sample);
+    if (size < 1) return '#DIV/0!';
+    const variance = Math.max(0, acc.moments!.squaredDeviations / size);
+    if (!Number.isFinite(variance)) return '#NUM!';
+    return aggregate === 'stdDev' || aggregate === 'stdDevp' ? Math.sqrt(variance) : variance;
+  }
   if (!acc.numbers) return null;
   if (aggregate === 'average') return acc.sum / acc.numbers;
-  return acc[aggregate];
+  return aggregate === 'min' ? acc.min : acc.max;
 }
 
 export const pivotCategory = (value: Scalar | undefined): Scalar => value === '' ? null : value ?? null;
@@ -258,6 +291,14 @@ function mergeAccumulators(target: Accumulator[], values: Accumulator[]) {
 }
 
 function mergeAccumulator(target: Accumulator, value: Accumulator) {
+  if (target.product !== undefined && value.product !== undefined) target.product = multiply(target.product, value.product);
+  if (target.moments && value.moments && value.numbers) {
+    const combined = target.numbers + value.numbers;
+    const delta = value.moments.mean - target.moments.mean;
+    const betweenGroups = target.numbers ? delta ** 2 * (target.numbers / combined) * value.numbers : 0;
+    target.moments.mean += delta * (value.numbers / combined);
+    target.moments.squaredDeviations += value.moments.squaredDeviations + betweenGroups;
+  }
   target.count += value.count;
   target.numbers += value.numbers;
   target.sum += value.sum;
@@ -269,13 +310,14 @@ function filterPivotValues(rows: readonly Scalar[][], rule: PivotValueFilter, ax
   const parents = axis.slice(0, axis.indexOf(rule.field));
   const parentKey = (row: Scalar[]) => parents.length ? JSON.stringify(parents.map(field => pivotCategory(row[field]))) : '';
   const groups = new Map<string, Map<Scalar, Accumulator>>();
+  const functions = [measure.aggregate];
   for (const row of rows) {
     const parent = parentKey(row);
     let siblings = groups.get(parent);
     if (!siblings) groups.set(parent, siblings = new Map());
     const item = pivotCategory(row[rule.field]);
     let acc = siblings.get(item);
-    if (!acc) siblings.set(item, acc = empty());
+    if (!acc) siblings.set(item, acc = empty(functions));
     accumulate(acc, row[measure.field] ?? null);
   }
   const allowed = new Map<string, Set<Scalar>>();
@@ -301,6 +343,8 @@ function orderByMeasure(
   for (const { field, measure, direction } of sorts) {
     const depth = fields.indexOf(field) + 1;
     if (!depth) continue;
+    const aggregate = measures[measure].aggregate;
+    const functions = [aggregate];
     const siblings = new Map<string, Map<string, Accumulator>>();
     for (const group of groups.values()) {
       const parent = JSON.stringify(group.values.slice(0, depth - 1));
@@ -308,11 +352,14 @@ function orderByMeasure(
       let childRanks = siblings.get(parent);
       if (!childRanks) siblings.set(parent, childRanks = new Map());
       let score = childRanks.get(key);
-      if (!score) childRanks.set(key, score = empty());
+      if (!score) childRanks.set(key, score = empty(functions));
       mergeAccumulator(score, group.totals[indexes[measure]]);
     }
     for (const children of siblings.values()) {
-      const ranked = [...children].map(([key, score]) => ({ key, value: result(score, measures[measure].aggregate) as number | null }));
+      const ranked = [...children].map(([key, score]) => {
+        const value = result(score, aggregate);
+        return { key, value: typeof value === 'number' && Number.isFinite(value) ? value : null };
+      });
       const comparison = direction === 'ascending' ? 1 : -1;
       ranked.sort((a, b) => (a.value === null || b.value === null ? Number(a.value === null) - Number(b.value === null)
         : comparison * (a.value - b.value)) || ranks.get(a.key)! - ranks.get(b.key)!);
@@ -400,7 +447,8 @@ export function summarizePivot(rows: readonly Scalar[][], layout: PivotLayout, d
   const showRowTotal = rowTotals && columnFields.length > 0;
   const valueFields = [...new Set(measures.map(measure => measure.field))];
   const measureIndexes = measures.map(measure => valueFields.indexOf(measure.field));
-  const newAccumulators = () => valueFields.map(empty);
+  const valueFunctions = valueFields.map(field => measures.filter(measure => measure.field === field).map(measure => measure.aggregate));
+  const newAccumulators = () => valueFunctions.map(empty);
   const grand = newAccumulators();
   const renderValues = (cell: Accumulator[] | undefined, measure: number | undefined, row: Accumulator[], column?: Accumulator[]) => {
     const render = (index: number) => {
