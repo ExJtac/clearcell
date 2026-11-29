@@ -44,3 +44,16 @@ it('round-trips structured Excel tables and recalculates formulas against their 
     name: 'InvoicesTable', range: tables[0].range, columns: tables[0].columns, showHeader: true, showTotals: true, style: tables[0].style,
   });
 });
+
+it('uses totals row count to identify active totals and preserves the historical flag', async () => {
+  const excel = new ExcelJS.Workbook();
+  excel.addWorksheet('Items').addTable({
+    name: 'ItemsTable', ref: 'A1', totalsRow: false, columns: [{ name: 'Amount' }], rows: [[10], [20]],
+  });
+  const original = await importXlsx(await excel.xlsx.writeBuffer() as unknown as ArrayBuffer, 'tables-history.xlsx');
+  if (!original.ok) throw new Error(original.error);
+  expect(workbookTables(original.value.workbook)[0]).toMatchObject({ showTotals: false, totalsRowShown: true });
+  const output = await exportXlsx(original.value.workbook);
+  const zip = await JSZip.loadAsync(output);
+  expect(await zip.file('xl/tables/table1.xml')!.async('string')).toContain('totalsRowCount="0" totalsRowShown="1"');
+});

@@ -57,7 +57,8 @@ export async function loadExcelTables(zip: JSZip, book: IWorkbookData) {
         omittedFilters += filters;
         const spec: WorkbookTable = {
           id: crypto.randomUUID(), name: tableName, ...(alias && alias !== tableName ? { matchName: alias } : {}),
-          sheetId, range, columns, showHeader: headerRowCount !== '0', showTotals: Number(totalsRowCount) > 0 || on(totalsRowShown),
+          sheetId, range, columns, showHeader: headerRowCount !== '0', showTotals: Number(totalsRowCount ?? 0) === 1,
+          ...(on(totalsRowShown) ? { totalsRowShown: true } : {}),
           ...(style ? { style: { name: style.name, firstColumn: on(style.showFirstColumn), lastColumn: on(style.showLastColumn),
             rowStripes: on(style.showRowStripes), columnStripes: on(style.showColumnStripes) } } : {}),
           ...(filter ? { filter } : {}),
@@ -87,7 +88,7 @@ function tableXml(table: WorkbookTable, id: number, query?: ExcelQueryTableBindi
   const look = style ? `<tableStyleInfo${attr('name', style.name)} showFirstColumn="${bit(style.firstColumn)}" showLastColumn="${bit(style.lastColumn)}"
     showRowStripes="${bit(style.rowStripes)}" showColumnStripes="${bit(style.columnStripes)}"/>` : '';
   return xmlDeclaration + `<table xmlns="${spreadsheetNamespace}" id="${id}" name="${xstring(matchName ?? name)}" displayName="${xstring(name)}"
-    ref="${sqrefRange(table.range)}"${query ? ' tableType="queryTable"' : ''} headerRowCount="${bit(showHeader)}" totalsRowCount="${bit(showTotals)}" totalsRowShown="${bit(showTotals)}">
+    ref="${sqrefRange(table.range)}"${query ? ' tableType="queryTable"' : ''} headerRowCount="${bit(showHeader)}" totalsRowCount="${bit(showTotals)}" totalsRowShown="${bit(showTotals || table.totalsRowShown)}">
     ${showHeader && filter ? filterXml(filter, true) : ''}<tableColumns count="${table.columns.length}">${columns}</tableColumns>${look}</table>`;
 }
 

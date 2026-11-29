@@ -20,6 +20,7 @@ export type WorkbookTable = {
   columns: TableColumn[];
   showHeader: boolean;
   showTotals: boolean;
+  totalsRowShown?: boolean;
   style?: { name?: string; firstColumn?: boolean; lastColumn?: boolean; rowStripes?: boolean; columnStripes?: boolean };
   filter?: IAutoFilter;
 };
