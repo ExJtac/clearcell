@@ -1,6 +1,7 @@
 import type { IRange } from '@univerjs/core';
 
 export type Scalar = string | number | boolean | null;
+export const maxQueryCells = 250_000;
 
 export const transforms = {
   trim: 'Trim surrounding whitespace',
@@ -11,12 +12,14 @@ export const transforms = {
   lowercase: 'Lowercase text',
 } as const;
 export type Transform = keyof typeof transforms;
+export type QueryLoad = { sheetId: string; row: number; column: number };
 type QuerySource = {
   id: string;
   title: string;
   sheetId: string;
   range: IRange;
   hasHeader: boolean;
+  load?: QueryLoad;
 };
 export type StepQuery = QuerySource & { language?: undefined; steps: Transform[] };
 export type PowerQuery = QuerySource & { language: 'm'; source: string; excelMember?: { group: string; name: string; shared?: boolean } };

@@ -166,6 +166,16 @@ export function parseDocument(text: string): Result<Document> {
     for (const query of value.queries ?? []) {
       if (!record(query) || !validRangeSource(query, b.sheets) || typeof query.hasHeader !== 'boolean'
         || queryIds.has(String(query.id))) throw new Error('Query data is invalid.');
+      if (query.load !== undefined) {
+        const destination = query.load;
+        if (!record(destination) || typeof destination.sheetId !== 'string' || !Object.hasOwn(b.sheets, destination.sheetId)
+          || !Number.isSafeInteger(destination.row) || Number(destination.row) < 0
+          || !Number.isSafeInteger(destination.column) || Number(destination.column) < 0) throw new Error('Query worksheet destination is invalid.');
+        const target = b.sheets[destination.sheetId];
+        if (!record(target) || Number(destination.row) >= Number(target.rowCount) || Number(destination.column) >= Number(target.columnCount)) {
+          throw new Error('Query worksheet destination is outside its worksheet.');
+        }
+      }
       if (query.language === 'm') {
         if (typeof query.source !== 'string' || !query.source.trim()) throw new Error('Power Query source is invalid.');
         if (query.excelMember !== undefined && (!record(query.excelMember) || typeof query.excelMember.group !== 'string'

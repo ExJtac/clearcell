@@ -1,5 +1,5 @@
 import { DefaultSettings, Language, ResultKind, TaskUtils } from '@microsoft/powerquery-parser';
-import type { Scalar } from './analytics';
+import { maxQueryCells, type Scalar } from './analytics';
 
 import Ast = Language.Ast;
 
@@ -10,7 +10,6 @@ type MFunction = (args: Value[]) => Value;
 type Value = Scalar | Value[] | MTable | MType | MRecord | MFunction;
 type Environment = Map<string, () => Value>;
 
-const maxCells = 250_000;
 const maxEvaluations = 2_000_000;
 const isScalar = (value: Value): value is Scalar => value === null || ['number', 'string', 'boolean'].includes(typeof value);
 
@@ -34,7 +33,7 @@ function compareScalars(a: Value, b: Value) {
 }
 
 function checkTableSize(width: number, height: number) {
-  if (width > maxCells || width * height > maxCells) throw new Error('This query exceeds the 250,000-cell table limit.');
+  if (width > maxQueryCells || width * height > maxQueryCells) throw new Error('This query exceeds the 250,000-cell table limit.');
 }
 
 function list(value: Value): Value[] {

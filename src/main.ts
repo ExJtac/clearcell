@@ -39,6 +39,7 @@ import type { WorkbookQuerySource } from './power-query';
 import { exportSnapshot } from './export-snapshot';
 import { watchDataTables } from './what-if/live';
 import { isTransform, parseAutomation, runQuery, transforms, type PowerQuery, type QuerySpec, type Scalar, type StepQuery } from './analytics';
+import { queryOutputMetadata, refreshQueryOutput } from './queries/load';
 import { bindPivotFilters } from './pivot-filters-ui';
 import { aggregates, buildPivot, maxPivotMeasures, type Aggregate, type PivotMeasure, type PivotSpec, type PivotSubtotal } from './pivot';
 import { isProcedureName, parseVba } from './vba/parser';
@@ -124,8 +125,12 @@ function snapshot(): Document {
     pivots: current.pivots?.filter(pivot => Object.hasOwn(data.sheets, pivot.sheetId)).map(pivot =>
       pivot.destination && !Object.hasOwn(data.sheets, pivot.destination.sheetId) ? { ...pivot, destination: undefined } : pivot
     ),
-    queries: current.queries?.flatMap<QuerySpec>(query => Object.hasOwn(data.sheets, query.sheetId) ? [query]
-      : query.language === 'm' && query.excelMember ? [{ ...query, sheetId: data.sheetOrder[0] }] : []),
+    queries: current.queries?.flatMap<QuerySpec>(query => {
+      const source = Object.hasOwn(data.sheets, query.sheetId) ? query
+        : query.language === 'm' && query.excelMember ? { ...query, sheetId: data.sheetOrder[0] } : undefined;
+      if (!source) return [];
+      return [source.load && !Object.hasOwn(data.sheets, source.load.sheetId) ? { ...source, load: undefined } : source];
+    }),
     updatedAt: new Date().toISOString(),
   });
 }
@@ -260,7 +265,7 @@ function selected() {
   return { range, values: rangeValues(sheetId, range.getRange()), sheetId };
 }
 
-function addOutput(name: string, rows: Scalar[][], hasHeader = true) {
+function addOutput(name: string, rows: Scalar[][], hasHeader = true, anchorCustom?: ICellData['custom']) {
   if (!rows.length || !rows[0].length) throw new Error('No output rows.');
   const book = workbook();
   const names = new Set(book.getSheets().map(sheet => sheet.getSheetName().toLowerCase()));
@@ -280,6 +285,7 @@ function addOutput(name: string, rows: Scalar[][], hasHeader = true) {
     });
     cellData[r] = cells;
   });
+  if (anchorCustom) cellData[0][0] = { ...cellData[0][0], custom: anchorCustom };
   const created = book.insertSheet(`${name} ${index}`, {
     sheet: { cellData, columnData, rowCount: Math.max(1000, rows.length), columnCount: Math.max(52, width) },
   });
@@ -1016,6 +1022,8 @@ action('#data-model', async () => {
 function showQueries(activeId?: string) {
   const queries = current.queries ?? [];
   const active = queries.find(query => query.id === activeId) ?? queries[0];
+  const load = active?.load;
+  const outputSheet = load ? workbook().getSheetBySheetId(load.sheetId) : undefined;
   openPanel('Data queries', `
     <button id="query-new" class="primary full">＋ Query from selection</button>
     <button id="m-query-new" class="quiet full">＋ Power Query (M)</button>
@@ -1025,9 +1033,12 @@ function showQueries(activeId?: string) {
       ).join('')}</select></label>
       <p>${active.language === 'm' && active.excelMember ? 'Excel workbook sources' : escape(sourceLabel(active.sheetId, active.range))}</p>
       ${active.language === 'm' ? '<p>Power Query (M)</p>' : `<ol class="query-steps">${active.steps.map(step => `<li>${transforms[step]}</li>`).join('')}</ol>`}
-      <button id="query-run" class="primary full">Run and copy to new sheet</button>
+      ${outputSheet ? `<p>Output on ${escape(outputSheet.getSheetName())}</p>` : ''}
+      <button id="query-load" class="primary full">${outputSheet ? 'Refresh output worksheet' : 'Load to worksheet'}</button>
+      <button id="query-run" class="quiet full">Run and copy to new sheet</button>
       <div class="pivot-actions">
         <button id="query-edit" class="quiet">${active.language === 'm' ? 'Edit M code' : 'Edit steps'}</button>
+        ${outputSheet ? '<button id="query-unlink" class="quiet">Unlink output</button>' : ''}
         <button id="query-remove" class="quiet">Remove</button>
       </div>
     ` : '<p>Select a worksheet range to save a sequence of transformations.</p>'}
@@ -1046,10 +1057,12 @@ function showQueries(activeId?: string) {
   if (!active) return;
   const saved = $<HTMLSelectElement>('#query-saved');
   saved.addEventListener('change', () => showQueries(saved.value));
-  action('#query-run', async () => {
-    const running = $<HTMLButtonElement>('#query-run');
+  const runButton = $<HTMLButtonElement>('#query-run');
+  const loadButton = $<HTMLButtonElement>('#query-load');
+  const execute = async (linked: boolean) => {
+    if (runButton.disabled) return;
     const bookId = workbook().getId();
-    running.disabled = true;
+    runButton.disabled = loadButton.disabled = true;
     try {
       const source = active.language === 'm' && active.excelMember ? [[null]] : rangeValues(active.sheetId, active.range);
       const isM = active.language === 'm';
@@ -1066,11 +1079,29 @@ function showQueries(activeId?: string) {
         rows = runQuery(source, active);
       }
       if (workbook().getId() !== bookId) throw new Error('The active workbook changed during the query.');
-      addOutput('Query', rows, isM || active.hasHeader);
-      toast('Query results copied to a new worksheet.');
+      if (!runButton.isConnected) return;
+      if (!linked) {
+        addOutput('Query', rows, isM || active.hasHeader);
+        toast('Query results copied to a new worksheet.');
+      } else if (load && outputSheet) {
+        refreshQueryOutput(univerAPI, outputSheet, load, active.id, rows);
+        markDirty();
+        toast('Query output refreshed.');
+      } else {
+        const created = addOutput('Query', rows, isM || active.hasHeader, queryOutputMetadata(active.id, rows));
+        storeQuery({ ...active, load: { sheetId: created.getSheetId(), row: 0, column: 0 } });
+        showQueries(active.id);
+        toast('Query output loaded to a worksheet.');
+      }
     } finally {
-      running.disabled = false;
+      runButton.disabled = loadButton.disabled = false;
     }
+  };
+  action('#query-run', () => execute(false));
+  action('#query-load', () => execute(true));
+  if (outputSheet) action('#query-unlink', () => {
+    storeQuery({ ...active, load: undefined });
+    showQueries(active.id);
   });
   action('#query-edit', () => {
     if (active.language === 'm') editMQuery(active);
@@ -1133,12 +1164,16 @@ function editStepQuery(query: StepQuery) {
   });
 }
 
-function saveQuery(updated: QuerySpec) {
+function storeQuery(updated: QuerySpec) {
   const queries = current.queries ?? [];
   current.queries = queries.some(entry => entry.id === updated.id)
     ? queries.map(entry => entry.id === updated.id ? updated : entry)
     : [...queries, updated];
   markDirty();
+}
+
+function saveQuery(updated: QuerySpec) {
+  storeQuery(updated);
   dialog.close();
   showQueries(updated.id);
 }
@@ -1173,7 +1208,7 @@ function editMQuery(query: PowerQuery) {
     <label>Name<input id="query-title" value="${escape(query.title)}" maxlength="100"></label>
     <label class="checkbox-label"><input type="checkbox" id="query-header"> First row of Source is a header</label>
     <label>M code<textarea id="m-query-source" rows="12" maxlength="65536" spellcheck="false">${escape(query.source)}</textarea></label>
-    <p class="fineprint">Supports local tables, column selection, removal, renaming and types, row filters, and computed columns. Results are written to a new worksheet.</p>
+    <p class="fineprint">Supports local tables, column selection, removal, renaming and types, row filters, and computed columns.</p>
     <button id="query-save" class="primary full">Save query</button>
   `);
   $<HTMLInputElement>('#query-header').checked = query.hasHeader;

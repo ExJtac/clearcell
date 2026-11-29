@@ -24,6 +24,7 @@ import { defaultSolver, readSolverSetup, saveSolverSetup } from '../src/what-if/
 import { watchDataTables } from '../src/what-if/live';
 import { tableMarker, tableInputMarker, workbookDataTables, type DataTable } from '../src/what-if/tables';
 import { applyWorksheetWrites } from '../src/worksheet-writes';
+import { queryOutputMetadata, refreshQueryOutput } from '../src/queries/load';
 
 vi.mock('../src/what-if/client', async () => {
   const { analyzeWorkbook } = await import('../src/what-if/analysis');
@@ -157,6 +158,33 @@ End Sub` },
   expect(() => runWorksheetMacro(api, sheet, macro, 'AddTotal')).toThrow();
   expect(sheet.getRange('A1:A2').getValues()).toEqual([[10], [20]]);
 
+});
+
+it('refreshes a linked query range in one undoable edit without overwriting adjacent worksheet data', async () => {
+  const api = startEngine();
+  const workbook = api.createWorkbook(blankWorkbook());
+  const sheet = workbook.getActiveSheet();
+  const load = { sheetId: sheet.getSheetId(), row: 0, column: 0 };
+  const source = [['Item', 'Amount'], ['Pear', 45]];
+  expect(applyWorksheetWrites(api, sheet, [
+    { row: 0, column: 0, kind: 'value', value: 'Item', custom: queryOutputMetadata('produce', source) },
+    { row: 0, column: 1, kind: 'value', value: 'Amount' },
+    { row: 1, column: 0, kind: 'value', value: 'Pear' },
+    { row: 1, column: 1, kind: 'value', value: 45 },
+    { row: 2, column: 1, kind: 'value', value: 'Keep' },
+  ])).toBe(true);
+
+  expect(() => refreshQueryOutput(api, sheet, load, 'produce', [['Item', 'Amount'], ['Pear', 70], ['Plum', 8]]))
+    .toThrow('overwrite cells next to the query output');
+  expect(sheet.getRange('A1:B3').getValues()).toEqual([['Item', 'Amount'], ['Pear', 45], [null, 'Keep']]);
+  expect(() => refreshQueryOutput(api, sheet, load, 'other', [['Item']])).toThrow('its anchor was cleared');
+
+  refreshQueryOutput(api, sheet, load, 'produce', [['Name'], ['Plum'], ['Pear']]);
+  expect(sheet.getRange('A1:B3').getValues()).toEqual([['Name', null], ['Plum', null], ['Pear', 'Keep']]);
+  expect(sheet.getRange('A1').getCellData()?.custom).toEqual(queryOutputMetadata('produce', [['Name'], ['Plum'], ['Pear']]));
+  workbook.undo();
+  await expect.poll(() => sheet.getRange('A1:B3').getValues()).toEqual([['Item', 'Amount'], ['Pear', 45], [null, 'Keep']]);
+  expect(sheet.getRange('A1').getCellData()?.custom).toEqual(queryOutputMetadata('produce', source));
 });
 
 

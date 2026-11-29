@@ -548,7 +548,7 @@ async function testPowerQuery(window) {
   const result = await view.executeJavaScript(`(async () => {
     const wait = async test => {
       for (let attempt = 0; attempt < 160; attempt++) {
-        const value = test();
+        const value = await test();
         if (value) return value;
         await new Promise(resolve => setTimeout(resolve, 50));
       }
@@ -564,10 +564,44 @@ async function testPowerQuery(window) {
     const run = await wait(() => document.querySelector('#query-run'));
     run.click();
     await wait(() => document.querySelector('#toast').textContent === 'Query results copied to a new worksheet.');
-    return await wait(() => [...document.querySelectorAll('[aria-label="Sheet tabs"] [role="tab"]')]
+    await wait(() => [...document.querySelectorAll('[aria-label="Sheet tabs"] [role="tab"]')]
       .some(tab => tab.getAttribute('aria-selected') === 'true' && tab.textContent.startsWith('Query')));
+    document.querySelector('#query-load').click();
+    await wait(() => document.querySelector('#toast').textContent === 'Query output loaded to a worksheet.');
+    document.querySelector('#query-edit').click();
+    const updatedSource = await wait(() => {
+      const field = document.querySelector('#m-query-source');
+      return field !== source && field;
+    });
+    updatedSource.value = updatedSource.value.replace('35', '60');
+    const oldRefresh = document.querySelector('#query-load');
+    document.querySelector('#query-save').click();
+    const refresh = await wait(() => {
+      const button = document.querySelector('#query-load');
+      return button !== oldRefresh && button?.textContent === 'Refresh output worksheet' && button;
+    });
+    refresh.click();
+    await wait(() => document.querySelector('#toast').textContent === 'Query output refreshed.');
+    await wait(() => document.querySelector('#save-state').textContent === 'Saved on this device');
+    const database = await new Promise((resolve, reject) => {
+      const request = indexedDB.open('clearcell');
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(request.error);
+    });
+    try {
+      const documents = await new Promise((resolve, reject) => {
+        const request = database.transaction('workbooks').objectStore('workbooks').getAll();
+        request.onsuccess = () => resolve(request.result);
+        request.onerror = () => reject(request.error);
+      });
+      const document = documents.find(book => book.queries?.some(query => query.load));
+      const query = document?.queries.find(query => query.load);
+      return document?.workbook.sheets[query.load.sheetId].cellData[1]?.[1]?.v === 70;
+    } finally {
+      database.close();
+    }
   })()`, true);
-  if (!result) throw new Error('Power Query did not open the generated worksheet.');
+  if (!result) throw new Error('Power Query did not save the updated value on the linked worksheet.');
 
   const exportPath = path.join(profile, 'query-smoke.xlsx');
   const downloaded = waitForWorkbookDownload(view, exportPath);
