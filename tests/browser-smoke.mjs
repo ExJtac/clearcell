@@ -137,6 +137,12 @@ async function testPivotFilter(page) {
   await preview.getByRole('row', { name: 'Northeast 100.00%', exact: true }).waitFor();
 
   await page.locator('#pivot-edit').click();
+  await page.locator('#pivot-display').selectOption('percentOfParentRow');
+  await base.waitFor({ state: 'hidden' });
+  await page.locator('#pivot-save').click();
+  await preview.getByRole('row', { name: 'Northeast 100.00%', exact: true }).waitFor();
+
+  await page.locator('#pivot-edit').click();
   await page.locator('#pivot-display').selectOption('percent');
   const baseItem = page.locator('#pivot-base-item');
   await baseItem.selectOption({ label: 'Northeast' });

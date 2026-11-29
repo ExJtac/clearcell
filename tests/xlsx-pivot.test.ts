@@ -811,6 +811,40 @@ it('distinguishes a missing previous baseline from a missing current value in pe
   expect(copy.value.pivots![0]).toMatchObject({ errorCaption: '#N/A', valueBaseItem: { value: 'Removed from source' } });
 });
 
+it('uses underlying sibling records for PivotTable parent percentages with hidden subtotals', async () => {
+  const { pivot } = fixture();
+  const grid = [
+    ['Category', 'Product', 'Year', 'Month', 'Sales'],
+    ['A', 'X', 2025, 'Jan', 10], ['A', 'X', 2025, 'Jan', 30], ['A', 'X', 2025, 'Feb', 60],
+    ['A', 'Y', 2025, 'Jan', 30], ['B', 'Z', 2025, 'Jan', 40], ['B', 'Z', 2026, 'Jan', 50],
+  ];
+  const book = blankWorkbook('Parent percentages');
+  const sheetId = book.sheetOrder[0];
+  const sheet = book.sheets[sheetId];
+  grid.forEach((row, r) => row.forEach((v, c) => { (sheet.cellData![r] ??= {})[c] = { v }; }));
+  const layout: PivotSpec = {
+    ...pivot, sheetId, rowField: 0, additionalRowFields: [1], columnField: 2, additionalColumnFields: [3],
+    range: { startRow: 0, endRow: 6, startColumn: 0, endColumn: 4 },
+    valueField: 4, valueDisplay: 'percentOfParentRow', rowTotals: true,
+    additionalMeasures: [
+      { field: 4, aggregate: 'average', display: 'percentOfParentCol' },
+      { field: 4, aggregate: 'average', display: 'percentOfParent', baseField: 1 },
+    ],
+  };
+  const { output } = summarizePivot(grid, layout);
+  expect(output[1]).toEqual(['A', 'X', 20 / (70 / 3), 20 / (100 / 3), 1, 1, 60 / (100 / 3), 1,
+    null, null, null, (100 / 3) / (130 / 4), 1, 1]);
+  expect(output[2]).toEqual(['A', 'Y', 30 / (70 / 3), 1, 1, 0, 0, null, null, null, null, 30 / (130 / 4), 1, 1]);
+  expect(output.at(-1)?.slice(-3)).toEqual([1, 1, null]);
+  const bytes = await exportXlsx(book, undefined, [layout]);
+  const xml = await (await JSZip.loadAsync(bytes)).file('xl/pivotTables/pivotTable1.xml')!.async('string');
+  for (const mode of ['percentOfParentRow', 'percentOfParentCol', 'percentOfParent']) expect(xml).toContain(`pivotShowAs="${mode}"`);
+  const copy = await importXlsx(bytes, 'parent-displays.xlsx');
+  if (!copy.ok) throw new Error(copy.error);
+  expect(copy.value.pivots![0]).toMatchObject({ valueDisplay: layout.valueDisplay, additionalMeasures: layout.additionalMeasures });
+  expect(buildPivot(grid, copy.value.pivots![0])).toEqual(output);
+});
+
 it('moves a growing pivot to a new export sheet without overwriting adjacent workbook data', async () => {
   const { book, pivot } = fixture();
   const result = await importXlsx(await exportXlsx(book, undefined, [pivot]), 'existing.xlsx');

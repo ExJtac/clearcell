@@ -16,10 +16,16 @@ export const pivotValueOperators = {
 export type PivotValueOperator = keyof typeof pivotValueOperators;
 export type PivotValueFilter = { field: number; measure: number; operator: PivotValueOperator; value: number; end?: number; bottom?: boolean };
 export type PivotMeasureSort = { field: number; measure: number; direction: 'ascending' | 'descending' };
+const pivotParentDisplays = {
+  percentOfParentRow: '% of Parent row total',
+  percentOfParentCol: '% of Parent column total',
+  percentOfParent: '% of Parent total',
+} as const;
 const extendedPivotValueDisplays = {
   percentOfRunningTotal: '% Running total',
   rankAscending: 'Rank smallest to largest',
   rankDescending: 'Rank largest to smallest',
+  ...pivotParentDisplays,
 } as const;
 const pivotComparisonDisplays = {
   percent: '% of selected item',
@@ -37,7 +43,9 @@ export const pivotValueDisplays = {
 } as const;
 export type PivotValueDisplay = keyof typeof pivotValueDisplays;
 export type PivotComparisonDisplay = keyof typeof pivotComparisonDisplays;
-export type PivotBaseDisplay = 'runTotal' | keyof typeof extendedPivotValueDisplays | PivotComparisonDisplay;
+export type PivotParentDisplay = keyof typeof pivotParentDisplays;
+type PivotSeriesDisplay = 'runTotal' | 'percentOfRunningTotal' | 'rankAscending' | 'rankDescending' | PivotComparisonDisplay;
+export type PivotBaseDisplay = PivotSeriesDisplay | 'percentOfParent';
 export type PivotBaseItem = 'previous' | 'next' | { value: Scalar };
 export const isPivotValueDisplay = (display: unknown): display is PivotValueDisplay =>
   typeof display === 'string' && Object.hasOwn(pivotValueDisplays, display);
@@ -45,8 +53,13 @@ export const isExtendedPivotValueDisplay = (display: unknown): display is keyof 
   typeof display === 'string' && Object.hasOwn(extendedPivotValueDisplays, display);
 export const isPivotComparisonDisplay = (display: unknown): display is PivotComparisonDisplay =>
   typeof display === 'string' && Object.hasOwn(pivotComparisonDisplays, display);
+export const isPivotParentDisplay = (display: unknown): display is PivotParentDisplay =>
+  typeof display === 'string' && Object.hasOwn(pivotParentDisplays, display);
+export const isPivotSeriesDisplay = (display: unknown): display is PivotSeriesDisplay =>
+  display === 'runTotal' || display === 'percentOfRunningTotal' || display === 'rankAscending'
+  || display === 'rankDescending' || isPivotComparisonDisplay(display);
 export const hasPivotDisplayBaseField = (display: unknown): display is PivotBaseDisplay =>
-  display === 'runTotal' || isExtendedPivotValueDisplay(display) || isPivotComparisonDisplay(display);
+  display === 'percentOfParent' || isPivotSeriesDisplay(display);
 export const pivotPercentFormat = '0.00%';
 export type PivotPercentFormat = '0%' | typeof pivotPercentFormat;
 export const pivotIndexFormat = '#,##0.00';
@@ -72,7 +85,7 @@ export function comparePivotBaseValue(value: Scalar, base: Scalar, display: Pivo
   return Number.isFinite(percent) ? percent : '#NUM!';
 }
 
-export function showPivotBaseValues(values: Scalar[], display: Exclude<PivotBaseDisplay, PivotComparisonDisplay>): Scalar[] {
+export function showPivotBaseValues(values: Scalar[], display: Exclude<PivotSeriesDisplay, PivotComparisonDisplay>): Scalar[] {
   if (display === 'rankAscending' || display === 'rankDescending') {
     const direction = display === 'rankAscending' ? 1 : -1;
     const scores = values.filter(isPivotValueOperand).sort((left, right) => direction * (left - right));

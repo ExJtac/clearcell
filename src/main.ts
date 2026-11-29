@@ -1162,7 +1162,7 @@ function editPivot(pivot: PivotSpec) {
       if (new Set(occupied).size !== occupied.length) throw new Error('Choose distinct row and column fields.');
       const primary = primaryMeasure();
       if ([primary, ...measures].some(measure => hasPivotDisplayBaseField(measure.display) && measure.baseField === undefined)) {
-        throw new Error('Choose a base field for each item comparison, running total, or rank.');
+        throw new Error('Choose a base field for each calculation that uses one.');
       }
       const updated: PivotSpec = {
         ...pivot,
