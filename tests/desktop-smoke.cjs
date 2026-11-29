@@ -190,7 +190,7 @@ app.once('browser-window-created', (_event, window) => {
       })()`, true);
       if (solver !== 'Optimal solution · Objective 24') throw new Error(`Unexpected Solver result: ${solver}`);
       await testValidation(window);
-      console.log(`Desktop startup, IndexedDB, Goal Seek, live data tables, scenario summaries, Solver, and data validation passed on ${process.platform}.`);
+      console.log(`Desktop startup, IndexedDB, Goal Seek, live data tables, scenario summaries, Solver, validation, and charts passed on ${process.platform}.`);
       clearTimeout(timeout);
       app.exit(0);
     } catch (error) {
@@ -222,7 +222,11 @@ async function testValidation(window) {
       errorStyle: 1, errorTitle: 'Unknown plan', showErrorMessage: true },
   ];
   const data = {
-    format: 'clearcell', version: 1, updatedAt: new Date().toISOString(), charts: [], warnings: [],
+    format: 'clearcell', version: 1, updatedAt: new Date().toISOString(), warnings: [],
+    charts: [{
+      id: 'chart', title: 'Time log', sheetId: 'orders', type: 'horizontalBar',
+      series: [{ title: 'Entry time', values: { sheetId: 'orders', range: cell(1)[0] }, categories: { points: ['Current order'] } }],
+    }],
     workbook: {
       id: 'validation-smoke', name: 'Validation smoke', appVersion: '1.6.2', locale: 'enUS', styles: {}, sheetOrder: ['orders', 'options'],
       sheets: {
@@ -298,6 +302,13 @@ async function testValidation(window) {
     throw new Error(`Unexpected validated cells: ${JSON.stringify(values)}`);
   }
   view.debugger.detach();
+  await evaluate("document.querySelector('#chart').click()");
+  await wait(`() => {
+    const canvas = document.querySelector('canvas[aria-label="Time log"]');
+    if (!canvas?.width || !canvas.height) return false;
+    const data = canvas.getContext('2d').getImageData(0, 0, canvas.width, canvas.height).data;
+    return data.some((value, index) => index % 4 === 3 && value > 0);
+  }`, 'The linked chart did not render in the desktop editor.');
 }
 
 require('../desktop/main.cjs');

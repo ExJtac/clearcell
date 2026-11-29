@@ -2,6 +2,9 @@ import ExcelJS from 'exceljs';
 import Papa from 'papaparse';
 import { CellValueType, DateSystem, type ICellData, type IStyleData, type IWorkbookData, type ISheetDataValidationRule } from '@univerjs/core';
 import { readVbaProject, writeVbaProject, type VbaProject } from './xlsx-vba';
+import type { ChartSpec } from './charts';
+import { loadChartSheetTabs, readExcelCharts } from './xlsx-charts/read';
+import { writeExcelCharts } from './xlsx-charts/write';
 import { readExcelPivots } from './xlsx-pivot/read';
 import { prepareExcelPivots, writeExcelPivots } from './xlsx-pivot/write';
 import type { PivotSpec } from './pivot';
@@ -14,8 +17,8 @@ import { extractDefinedNames, loadDefinedNames, writeDefinedNames } from './xlsx
 import { blankWorkbook, cellText, documentFor, uid, type Document, type Result } from './model';
 
 const borders = ['none', 'thin', 'hair', 'dotted', 'dashed', 'dashDot', 'dashDotDot', 'double', 'medium', 'mediumDashed', 'mediumDashDot', 'mediumDashDotDot', 'slantDashDot', 'thick'] as const;
-const importNotice = 'Excel compatibility is partial: cells, formulas, basic styles, merges, dimensions, hidden sheets, frozen panes, defined names, supported what-if data tables, scenarios, and data validation rules are imported. Charts, macro controls, queries, external links, conditional formats, and other workbook metadata are not imported. The original file is retained separately on this device.';
-export const exportNotice = 'XLSX exports include cells, formulas, basic styles, merges, dimensions, frozen panes, and defined names. Supported worksheet PivotTables and live what-if data tables export with their saved results. Scenarios and standard Excel validation rules are included. Clearcell charts, data queries, the data model, multi-select and checkbox rules, conditional formats, images, and other plugin data require the .clearcell format. Excel will recalculate formulas when opened.';
+const importNotice = 'Excel compatibility is partial: cells, formulas, basic styles, merges, dimensions, hidden sheets, frozen panes, defined names, supported what-if data tables, scenarios, data validation rules, and supported charts are imported. Macro controls, queries, external links, conditional formats, and other workbook metadata are not imported. The original file is retained separately on this device.';
+export const exportNotice = 'XLSX exports include cells, formulas, basic styles, merges, dimensions, frozen panes, and defined names. Supported worksheet PivotTables and live what-if data tables export with their saved results. Scenarios, standard Excel validation rules, and supported charts are included. Clearcell data queries, the data model, multi-select and checkbox rules, conditional formats, images, and other plugin data require the .clearcell format. Excel will recalculate formulas when opened.';
 
 function color(value: Partial<ExcelJS.Color> | undefined): string | undefined {
   return value?.argb ? `#${value.argb.slice(-6)}` : undefined;
@@ -102,7 +105,6 @@ export async function importXlsx(bytes: ArrayBuffer, name: string): Promise<Resu
     }
     const readable = patchedSheets ? await source.zip.generateAsync({ type: 'arraybuffer', compression: 'DEFLATE' }) : source.bytes;
     await excel.xlsx.load(readable);
-    if (!excel.worksheets.length) return { ok: false, error: 'This workbook has no worksheets.' };
     const book = blankWorkbook(name.replace(/\.xls[xm]$/i, ''));
     book.sheetOrder = []; book.sheets = {};
     const date1904 = Boolean(excel.properties.date1904);
@@ -148,6 +150,8 @@ export async function importXlsx(bytes: ArrayBuffer, name: string): Promise<Resu
       const view = ws.views?.find(v => v.state === 'frozen');
       if (view?.state === 'frozen') sheet.freeze = { startRow: view.ySplit || -1, startColumn: view.xSplit || -1, xSplit: view.xSplit ?? 0, ySplit: view.ySplit ?? 0 };
     });
+    const chartTabs = await loadChartSheetTabs(source.zip, book);
+    if (!book.sheetOrder.length) return { ok: false, error: 'This workbook has no worksheets or chart sheets.' };
     loadExcelValidation(book, validation);
     if (omittedValidation) warnings.push(`${omittedValidation} incomplete or unsupported data validation rule(s) were omitted.`);
     const omittedTables = loadDataTables(book, dataTables);
@@ -161,7 +165,9 @@ export async function importXlsx(bytes: ArrayBuffer, name: string): Promise<Resu
     if (vba) warnings.push('Clearcell preserves the embedded VBA project for XLSM export. Open VBA to inspect its modules and run supported worksheet procedures. Workbook controls and signature verification are outside the current support.');
     const { pivots, omitted: omittedPivots } = await readExcelPivots(source.zip, book);
     if (omittedPivots) warnings.push(`${omittedPivots} PivotTable(s) use an unsupported layout or source. Their saved results remain in the worksheet cells.`);
-    return { ok: true, value: { ...documentFor(book), warnings, ...(vba ? { vba } : {}), ...(pivots.length ? { pivots } : {}) } };
+    const { charts, omitted: omittedCharts } = await readExcelCharts(source.zip, book, chartTabs);
+    if (omittedCharts) warnings.push(`${omittedCharts} chart(s) with unsupported sources or layouts were omitted.`);
+    return { ok: true, value: { ...documentFor(book), charts, warnings, ...(vba ? { vba } : {}), ...(pivots.length ? { pivots } : {}) } };
   } catch (error) { return { ok: false, error: `Cannot open this XLSX workbook: ${error instanceof Error ? error.message : 'invalid file'}` }; }
 }
 
@@ -180,7 +186,7 @@ function exportStyle(style: IStyleData, target: ExcelJS.Cell) {
   }
 }
 
-export async function exportXlsx(workbook: IWorkbookData, vba?: VbaProject, pivots: PivotSpec[] = []): Promise<ArrayBuffer> {
+export async function exportXlsx(workbook: IWorkbookData, vba?: VbaProject, pivots: PivotSpec[] = [], charts: ChartSpec[] = []): Promise<ArrayBuffer> {
   const { book: pivotBook, plans } = prepareExcelPivots(workbook, pivots);
   const book = prepareExcelValidation(pivotBook);
   const excel = new ExcelJS.Workbook();
@@ -215,7 +221,8 @@ export async function exportXlsx(workbook: IWorkbookData, vba?: VbaProject, pivo
   const withPivots = await writeExcelPivots(withNames, plans);
   const withTables = await writeDataTables(withPivots, book);
   const withScenarios = await writeExcelScenarios(withTables, book);
-  const bytes = await writeExcelValidation(withScenarios, book);
+  const withValidation = await writeExcelValidation(withScenarios, book);
+  const bytes = await writeExcelCharts(withValidation, book, charts, !vba);
   return vba ? writeVbaProject(bytes, book, vba) : bytes;
 }
 

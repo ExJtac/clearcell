@@ -26,7 +26,8 @@ import '@univerjs/preset-sheets-conditional-formatting/lib/index.css';
 import '@univerjs/preset-sheets-find-replace/lib/index.css';
 import '@univerjs/preset-sheets-hyper-link/lib/index.css';
 import '@univerjs/preset-sheets-drawing/lib/index.css';
-import { Chart, registerables } from 'chart.js';
+import { Chart, registerables, type ChartConfiguration } from 'chart.js';
+import { chartSeries, chartSheetKey, chartSheets, chartTypes, legendPositions, type ChartLegend, type ChartPoint, type ChartSpec, type ChartType, type ChartVector } from './charts';
 import { merge as mergeStreams } from 'rxjs';
 import { SheetsSelectionsService } from '@univerjs/sheets';
 import { blankWorkbook, demoWorkbook, documentFor, parseDocument, uid, type Document, type Macro } from './model';
@@ -74,6 +75,7 @@ let subscription: { dispose(): void } | undefined;
 let validationSelection: { dispose(): void } | undefined;
 let liveTables: ReturnType<typeof watchDataTables> | undefined;
 let chartInstances: Chart[] = [];
+let chartRefresh: ReturnType<typeof setTimeout> | undefined;
 let loading = false;
 let toastTimer: ReturnType<typeof setTimeout>;
 
@@ -94,7 +96,7 @@ function snapshot(): Document {
   return structuredClone({
     ...current,
     workbook: data,
-    charts: current.charts.filter(chart => Object.hasOwn(data.sheets, chart.sheetId)),
+    charts: current.charts.filter(chart => [...chartSheets(chart)].every(sheetId => Object.hasOwn(data.sheets, sheetId))),
     pivots: current.pivots?.filter(pivot => Object.hasOwn(data.sheets, pivot.sheetId)).map(pivot =>
       pivot.destination && !Object.hasOwn(data.sheets, pivot.destination.sheetId) ? { ...pivot, destination: undefined } : pivot
     ),
@@ -135,7 +137,14 @@ async function openDocument(document: Document) {
   nameInput.value = document.workbook.name;
   $('#notice').hidden = !document.warnings.length;
   $('#notice').textContent = document.warnings.length ? 'Imported with compatibility limits. Open Guide to review them; your original file is retained.' : '';
-  subscription = book.onCommandExecuted(command => { if (command.type === CommandType.MUTATION) markDirty(); });
+  subscription = book.onCommandExecuted(command => {
+    if (command.type !== CommandType.MUTATION) return;
+    markDirty();
+    if (panel.dataset.chartPanel === 'open') {
+      clearTimeout(chartRefresh);
+      chartRefresh = setTimeout(() => renderCharts(panel.dataset.chartTab), 150);
+    }
+  });
   const updateValidationPrompt = () => {
     const rule = book.getActiveSheet()?.getActiveCell()?.getDataValidation()?.rule;
     const prompt = $('#validation-prompt');
@@ -151,13 +160,23 @@ async function openDocument(document: Document) {
   updateValidationPrompt();
   liveTables = watchDataTables(univerAPI, book, error);
   loading = false; closePanel(); markDirty(); await flush();
+  const active = book.getActiveSheet()?.getSheetId();
+  if (active && current.workbook.sheets[active]?.custom?.[chartSheetKey] === true) renderCharts(active);
 }
 function download(data: BlobPart, filename: string, mime = 'application/octet-stream') {
   const blob = new Blob([data], { type: mime }); const url = URL.createObjectURL(blob);
   const a = document.createElement('a'); a.href = url; a.download = filename; a.click(); setTimeout(() => URL.revokeObjectURL(url), 30000);
 }
 function filename(extension: string) { return `${workbook().getName().replace(/[<>:"/\\|?*]/g, '_')}.${extension}`; }
-function closePanel() { chartInstances.forEach(chart => chart.destroy()); chartInstances = []; panel.hidden = true; panel.innerHTML = ''; }
+function closePanel() {
+  clearTimeout(chartRefresh);
+  chartInstances.forEach(chart => chart.destroy());
+  chartInstances = [];
+  delete panel.dataset.chartTab;
+  delete panel.dataset.chartPanel;
+  panel.hidden = true;
+  panel.innerHTML = '';
+}
 function openPanel(title: string, body: string) {
   closePanel(); panel.hidden = false;
   panel.innerHTML = `<div class="panel-heading"><div><div class="eyebrow">YOUR WORKBOOK</div><h2>${title}</h2></div><button id="close-panel" aria-label="Close panel">×</button></div>${body}`;
@@ -277,7 +296,9 @@ action('#download', () => {
         const pivots = $<HTMLInputElement>('#save-pivots')?.checked
           ? current.pivots?.filter(pivot => workbook().getSheetBySheetId(pivot.sheetId)) : undefined;
         await liveTables?.settle();
-        const bytes = await exportXlsx(exportSnapshot(workbook()), format === 'xlsm' ? vba : undefined, pivots);
+        const book = exportSnapshot(workbook());
+        const charts = current.charts.filter(chart => [...chartSheets(chart)].every(id => Object.hasOwn(book.sheets, id)));
+        const bytes = await exportXlsx(book, format === 'xlsm' ? vba : undefined, pivots, charts);
         const mime = format === 'xlsm' ? 'application/vnd.ms-excel.sheet.macroEnabled.12'
           : 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
         download(bytes, name, mime);
@@ -304,33 +325,143 @@ action('#library', async () => {
   panel.querySelectorAll<HTMLButtonElement>('[data-book]').forEach(button => button.onclick = () => { void openDocument(docs[Number(button.dataset.book)]).catch(error); });
 });
 
-function renderCharts() {
-  openPanel('Workbook charts', `<p class="panel-description">Charts read their source range when this panel opens or when you press Refresh. Charts are saved in .clearcell files.</p><button id="chart-new" class="primary full">＋ Chart from selection</button><button id="chart-refresh" class="quiet full">Refresh charts</button><div id="charts"></div>`);
-  action('#chart-new', createChart); action('#chart-refresh', renderCharts);
+function chartVector(vector: ChartVector, display: boolean): ChartPoint[] {
+  if ('points' in vector) return vector.points;
+  const source = sourceRange(vector.sheetId, vector.range);
+  const values = display ? source.getDisplayValues() : source.getValues();
+  return values.flat().map(value => typeof value === 'number' || typeof value === 'string' ? value : null);
+}
+
+function chartTitle(spec: ChartSpec) {
+  return spec.titleRef ? String(chartVector(spec.titleRef, true)[0] || spec.title) : spec.title;
+}
+
+function chartConfiguration(spec: ChartSpec): ChartConfiguration {
+  const scatter = spec.type === 'scatter';
+  const horizontal = spec.type === 'horizontalBar';
+  const area = spec.type === 'area';
+  const round = spec.type === 'pie' || spec.type === 'doughnut';
+  const stacked = spec.grouping === 'stacked' && !round && !scatter;
+  const palette = ['#21835b','#5c8fd3','#ddab50','#9c79ba','#dc8670','#6db9b3'];
+  const number = (value: ChartPoint | undefined) => typeof value === 'number' && Number.isFinite(value) ? value : null;
+  const series = chartSeries(spec).map((item, index) => ({
+    label: item.titleRef ? String(chartVector(item.titleRef, true)[0] || `Series ${index + 1}`) : item.title ?? `Series ${index + 1}`,
+    values: chartVector(item.values, false),
+    categories: item.categories ? chartVector(item.categories, !scatter) : [],
+  }));
+  const categoryLabels = series.find(item => item.categories.length)?.categories ?? [];
+  const length = series.reduce((total, item) => Math.max(total, item.values.length), categoryLabels.length);
+  const options = {
+    responsive: true, maintainAspectRatio: false,
+    plugins: { legend: { display: spec.legend !== 'none', position: spec.legend === 'none' ? 'bottom' as const : spec.legend ?? 'bottom' as const,
+      labels: { boxWidth: 10, font: { size: 10 } } } },
+  };
+  if (scatter) return {
+    type: 'scatter',
+    data: { datasets: series.map((item, index) => ({
+      label: item.label, backgroundColor: palette[index % palette.length], borderColor: palette[index % palette.length],
+      showLine: spec.scatterStyle !== undefined && spec.scatterStyle !== 'marker',
+      pointRadius: spec.scatterStyle === 'line' || spec.scatterStyle === 'smooth' ? 0 : 3,
+      tension: spec.scatterStyle === 'smooth' || spec.scatterStyle === 'smoothMarker' ? 0.3 : 0,
+      data: item.values.flatMap((y, point) => {
+        const x = number(item.categories[point]);
+        return x !== null && number(y) !== null ? [{ x, y: number(y)! }] : [];
+      }),
+    })) },
+    options,
+  };
+  return {
+    type: spec.type === 'area' ? 'line' : spec.type === 'horizontalBar' ? 'bar' : spec.type,
+    data: {
+      labels: Array.from({ length }, (_, index) => String(categoryLabels.length ? categoryLabels[index] ?? '' : index + 1)),
+      datasets: series.map((item, index) => ({
+        label: item.label, data: item.values.map(number),
+        backgroundColor: round ? palette : area ? palette[index % palette.length] + '44' : palette[index % palette.length],
+        borderColor: palette[index % palette.length], borderWidth: spec.type === 'line' || area ? 2 : 0,
+        ...(area ? { fill: stacked ? '-1' : 'origin' } : {}),
+      })),
+    },
+    options: { ...options, indexAxis: horizontal ? 'y' : 'x', ...(stacked ? { scales: { x: { stacked: true }, y: { stacked: true } } } : {}) },
+  };
+}
+
+function renderCharts(chartTab?: string) {
+  openPanel('Workbook charts', `<button id="chart-new" class="primary full">＋ Chart from selection</button><button id="chart-refresh" class="quiet full">Refresh charts</button><div id="charts"></div>`);
+  action('#chart-new', () => editChart());
+  action('#chart-refresh', () => renderCharts(chartTab));
+  panel.dataset.chartPanel = 'open';
+  if (chartTab) panel.dataset.chartTab = chartTab;
   const list = $('#charts');
-  for (const spec of current.charts) {
-    const sheet = workbook().getSheetBySheetId(spec.sheetId); if (!sheet) continue;
-    const values = sheet.getRange(spec.range).getValues();
-    const card = document.createElement('section'); card.className = 'chart-card';
-    card.innerHTML = `<div class="chart-heading"><h3>${escape(spec.title)}</h3><button aria-label="Delete ${escape(spec.title)}">×</button></div><div class="chart-canvas"><canvas></canvas></div><small>${escape(sheet.getSheetName())}</small>`;
+  const specs = chartTab ? current.charts.filter(chart => chart.sheetId === chartTab) : current.charts;
+  for (const spec of specs) {
+    const sheet = workbook().getSheetBySheetId(spec.sheetId);
+    if (!sheet) continue;
+    let title = spec.title;
+    try { title = chartTitle(spec); } catch { /* Keep the saved title when its source is unavailable. */ }
+    const card = document.createElement('section');
+    card.className = 'chart-card';
+    card.innerHTML = `<div class="chart-heading"><h3>${escape(title)}</h3><button data-edit>Edit</button><button data-delete aria-label="Delete ${escape(title)}">×</button></div><div class="chart-canvas"><canvas role="img" aria-label="${escape(title)}"></canvas></div><small>${escape(sheet.getSheetName())} · ${chartTypes[spec.type]}</small>`;
     list.append(card);
-    card.querySelector('button')!.onclick = () => { current.charts = current.charts.filter(c => c.id !== spec.id); markDirty(); renderCharts(); };
-    const palette = ['#21835b','#5c8fd3','#ddab50','#9c79ba','#dc8670','#6db9b3'];
-    chartInstances.push(new Chart(card.querySelector('canvas')!, {
-      type: spec.type,
-      data: { labels: values.slice(1).map(row => String(row[0] ?? '')), datasets: Array.from({ length: Math.max(0, (values[0]?.length ?? 1) - 1) }, (_, c) => ({ label: String(values[0]?.[c + 1] ?? `Series ${c + 1}`), data: values.slice(1).map(row => typeof row[c + 1] === 'number' ? row[c + 1] as number : null), backgroundColor: spec.type === 'pie' ? palette : palette[c % palette.length], borderColor: palette[c % palette.length], borderWidth: spec.type === 'line' ? 2 : 0 })) },
-      options: { responsive: true, maintainAspectRatio: false, plugins: { legend: { position: 'bottom', labels: { boxWidth: 10, font: { size: 10 } } } } },
-    }));
+    card.querySelector<HTMLButtonElement>('[data-edit]')!.onclick = () => {
+      try { editChart(spec); } catch (reason) { error(reason); }
+    };
+    card.querySelector<HTMLButtonElement>('[data-delete]')!.onclick = () => {
+      current.charts = current.charts.filter(chart => chart.id !== spec.id);
+      markDirty();
+      renderCharts(chartTab);
+    };
+    try { chartInstances.push(new Chart(card.querySelector('canvas')!, chartConfiguration(spec))); }
+    catch (reason) { card.querySelector('.chart-canvas')!.textContent = reason instanceof Error ? reason.message : 'Chart data is unavailable.'; }
   }
-  if (!current.charts.length) list.innerHTML = '<div class="empty"><span>▥</span><h3>Let your numbers speak.</h3><p>Select a table with column headers and at least two columns, then create a chart.</p></div>';
+  if (!specs.length) list.innerHTML = '<div class="empty"><p>Select a table with column headers, a category column, and at least one value column.</p></div>';
 }
-function createChart() {
-  const { range, values, sheetId } = selected();
-  if (values.length < 2 || values[0].length < 2) throw new Error('Select at least two rows and two columns, including headers.');
-  modal('Create a chart', `<p>Source: ${escape(range.getA1Notation())}. The first column supplies labels; remaining numeric columns supply series.</p><label>Chart title<input id="chart-title" value="${escape(values[0][1] ?? 'New chart')}"></label><label>Chart type<select id="chart-type"><option value="bar">Column</option><option value="line">Line</option><option value="pie">Pie</option></select></label><button id="chart-create" class="primary full">Create chart</button>`);
-  action('#chart-create', () => { current.charts.push({ id: uid(), title: $<HTMLInputElement>('#chart-title').value || 'Chart', type: $<HTMLSelectElement>('#chart-type').value as 'bar' | 'line' | 'pie', sheetId, range: range.getRange() }); markDirty(); dialog.close(); renderCharts(); });
+
+function editChart(existing?: ChartSpec) {
+  let spec = existing;
+  if (!spec) {
+    const { range, values, sheetId } = selected();
+    if (values.length < 2 || values[0].length < 2) throw new Error('Select at least two rows and two columns, including headers.');
+    spec = { id: uid(), title: String(values[0][1] ?? 'New chart'), sheetId, type: 'bar', range: range.getRange() };
+  }
+  const chart = spec;
+  const resolvedTitle = chartTitle(chart);
+  modal(existing ? 'Edit chart' : 'Create a chart', `
+    <form id="chart-form">
+      <label>Chart title<input id="chart-title" value="${escape(resolvedTitle)}"></label>
+      <label>Chart type<select id="chart-type">${Object.entries(chartTypes).map(([value, label]) =>
+        `<option value="${value}" ${value === chart.type ? 'selected' : ''}>${label}</option>`).join('')}</select></label>
+      <label>Legend<select id="chart-legend">${legendPositions.map(position =>
+        `<option value="${position}" ${position === (chart.legend ?? 'bottom') ? 'selected' : ''}>${position[0].toUpperCase() + position.slice(1)}</option>`).join('')}</select></label>
+      <label class="checkbox-label"><input id="chart-title-visible" type="checkbox" ${chart.showTitle !== false ? 'checked' : ''}> Show title in Excel</label>
+      <label class="checkbox-label" id="chart-stack-option"><input id="chart-stacked" type="checkbox" ${chart.grouping === 'stacked' ? 'checked' : ''}> Stack series</label>
+      <button class="primary full" type="submit">${existing ? 'Save chart' : 'Create chart'}</button>
+    </form>`);
+  const typeSelect = $<HTMLSelectElement>('#chart-type');
+  const update = () => { $('#chart-stack-option').hidden = !['bar', 'horizontalBar', 'area', 'line'].includes(typeSelect.value); };
+  typeSelect.addEventListener('change', update);
+  update();
+  $<HTMLFormElement>('#chart-form').addEventListener('submit', event => {
+    event.preventDefault();
+    try {
+      const title = $<HTMLInputElement>('#chart-title').value.trim() || 'Chart';
+      const type = typeSelect.value as ChartType;
+      if (type === 'scatter' && chartSeries(chart).some(item => !item.categories)) {
+        throw new Error('A scatter chart needs X values for every series.');
+      }
+      const edited = { ...chart, title, titleRef: title === resolvedTitle ? chart.titleRef : undefined, type,
+        legend: $<HTMLSelectElement>('#chart-legend').value as ChartLegend,
+        grouping: (!$('#chart-stack-option').hidden && $<HTMLInputElement>('#chart-stacked').checked ? 'stacked' : undefined) as ChartSpec['grouping'],
+        showTitle: $<HTMLInputElement>('#chart-title-visible').checked,
+      };
+      current.charts = existing ? current.charts.map(item => item.id === chart.id ? edited : item) : [...current.charts, edited];
+      markDirty();
+      dialog.close();
+      renderCharts(panel.dataset.chartTab);
+    } catch (reason) { error(reason); }
+  });
 }
-action('#chart', renderCharts);
+action('#chart', () => renderCharts());
+
 function showPivots(activeId?: string) {
   const pivots = current.pivots ?? [];
   const active = pivots.find(pivot => pivot.id === activeId) ?? pivots[0];
@@ -971,6 +1102,12 @@ async function start() {
   let initial: Document | undefined;
   try { initial = await loadLast(); } catch { toast('Device storage is unavailable. Download your workbook to keep changes.'); }
   await openDocument(initial ?? documentFor(demoWorkbook()));
+  univerAPI.addEvent(univerAPI.Event.ActiveSheetChanged, ({ workbook: active, activeSheet }) => {
+    if (loading || active.getId() !== current.workbook.id) return;
+    const id = activeSheet.getSheetId();
+    if (current.workbook.sheets[id]?.custom?.[chartSheetKey] === true) renderCharts(id);
+    else if (panel.dataset.chartTab) closePanel();
+  });
   univerAPI.createMenu({
     id: 'clearcell.validation.messages', title: 'Validation messages', action: editValidationMessages,
   }).appendTo('ribbon.data.rules');

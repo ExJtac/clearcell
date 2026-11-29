@@ -6,7 +6,7 @@ import { isProcedureName } from './vba/parser';
 import { isScenarioCatalog, scenarioCatalogKey } from './what-if/scenarios';
 import { isVbaProject, type VbaProject } from './xlsx-vba';
 
-export type ChartSpec = { id: string; title: string; sheetId: string; range: IRange; type: 'bar' | 'line' | 'pie' };
+import { chartTypes, legendPositions, type ChartSpec } from './charts';
 export type Macro = { id: string; title: string; procedure: string; source: string };
 export type Document = { format: 'clearcell'; version: 1; workbook: IWorkbookData; charts: ChartSpec[]; pivots?: PivotSpec[]; queries?: QuerySpec[]; dataModel?: DataModel; vba?: VbaProject; macros?: Macro[]; updatedAt: string; warnings: string[] };
 export type Result<T> = { ok: true; value: T } | { ok: false; error: string };
@@ -98,6 +98,32 @@ function validRangeSource(source: Record<string, unknown>, sheets: Record<string
     && validSheetRange(source, sheets);
 }
 
+function validChart(source: unknown, sheets: Record<string, unknown>): boolean {
+  if (!record(source) || typeof source.id !== 'string' || !source.id || typeof source.title !== 'string'
+    || typeof source.sheetId !== 'string' || !Object.hasOwn(sheets, source.sheetId)
+    || typeof source.type !== 'string' || !Object.hasOwn(chartTypes, source.type)) return false;
+  if (source.legend !== undefined && !legendPositions.includes(source.legend as typeof legendPositions[number])) return false;
+  if (source.showTitle !== undefined && typeof source.showTitle !== 'boolean') return false;
+  if (source.titleRef !== undefined && (!record(source.titleRef) || !validSheetRange(source.titleRef, sheets))) return false;
+  if (source.scatterStyle !== undefined && !['marker', 'line', 'lineMarker', 'smooth', 'smoothMarker'].includes(String(source.scatterStyle))) return false;
+  if (source.grouping !== undefined && source.grouping !== 'standard' && source.grouping !== 'stacked') return false;
+  if (source.anchor !== undefined) {
+    if (!record(source.anchor) || ![source.anchor.from, source.anchor.to].every(marker => record(marker)
+      && ['row', 'column', 'rowOffset', 'columnOffset'].every(key => Number.isSafeInteger(marker[key]) && Number(marker[key]) >= 0))) return false;
+  }
+  if (source.series === undefined) return validSheetRange(source, sheets);
+  if (source.range !== undefined || !Array.isArray(source.series) || !source.series.length) return false;
+  const reference = (vector: Record<string, unknown>) => validSheetRange(vector, sheets) && record(vector.range)
+    && (vector.range.startRow === vector.range.endRow || vector.range.startColumn === vector.range.endColumn);
+  const vector = (input: unknown) => record(input) && (Array.isArray(input.points)
+    ? input.points.every(point => point === null || typeof point === 'string' || typeof point === 'number' && Number.isFinite(point))
+    : reference(input));
+  return source.series.every(item => record(item)
+    && (item.title === undefined || typeof item.title === 'string')
+    && (item.titleRef === undefined || record(item.titleRef) && reference(item.titleRef))
+    && vector(item.values) && (item.categories === undefined || vector(item.categories)));
+}
+
 /** Validate the persisted boundary before passing a snapshot to the editor. Unknown plugin fields are retained. */
 export function parseDocument(text: string): Result<Document> {
   try {
@@ -123,7 +149,7 @@ export function parseDocument(text: string): Result<Document> {
     if (!Array.isArray(value.charts) || !Array.isArray(value.warnings) || !value.warnings.every(w => typeof w === 'string') || typeof value.updatedAt !== 'string') throw new Error('Workbook metadata is invalid.');
     if (value.pivots !== undefined && !Array.isArray(value.pivots)) throw new Error('Pivot table data is invalid.');
     for (const chart of value.charts) {
-      if (!record(chart) || !validRangeSource(chart, b.sheets) || !['bar','line','pie'].includes(String(chart.type))) {
+      if (!validChart(chart, b.sheets)) {
         throw new Error('Chart data is invalid.');
       }
     }
