@@ -32,6 +32,7 @@ Builds, developer caches, and desktop packages go in a per-checkout folder under
 
 - Edit cells directly or use the formula bar. Formulas begin with `=`. Use the editor ribbon and context menus for formatting, rows/columns, worksheets, sorting, filtering, validation, conditional formatting, images, and hyperlinks.
 - Use `TRIMRANGE(A2:D100)` to trim blank outer rows and columns while keeping blanks inside the data. Excel trim references such as `A2:.D100` trim trailing blanks. Use `ISOMITTED` inside a `LAMBDA` to supply a default when an argument is skipped.
+- Use `PIVOTBY(A2:A100,B2:B100,C2:C100,SUM)` to summarize values by row and column. The formula spills into the worksheet and recalculates when the source data changes. It supports nested categories, totals, sorting, filters, aggregations such as `AVERAGE` and `PERCENTOF`, and one- or two-argument `LAMBDA` aggregations. Use `JIS` or `DBCS` to convert half-width Latin characters and Japanese katakana to full width.
 - **Data → Validation messages** configures input prompts and the Stop, Warning, or Information alert for the active cell’s validation rule. Use **Data validation** to set the rule criteria and cell range.
 - **Workbooks** lists documents saved on this device. **New** and **Sample** preserve the previous workbook in that list.
 - **Tables** creates a named worksheet table from a selection with unique text headers. Enter formulas such as `=SUM(Table1[Amount])` to refer to a table column. Use the panel to select a saved table or remove its definition from the workbook.

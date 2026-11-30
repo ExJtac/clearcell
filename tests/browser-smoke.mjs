@@ -39,6 +39,15 @@ async function arrayWorkbook() {
   sheet.getCell('H1').value = { formula: 'ROWS(_xlfn.TRIMRANGE(B1:B10))', result: 0 };
   sheet.getCell('H2').value = { formula: 'ROWS(_xlfn._TRO_TRAILING(B1:B10))', result: 0 };
   sheet.getCell('H3').value = { formula: '_xlfn.LAMBDA(_xlpm.x,_xlpm.y,IF(_xlfn.ISOMITTED(_xlpm.y),"missing",_xlpm.x+_xlpm.y))(1,)', result: 'stale cache' };
+  sheet.getCell('J2').value = 'East';
+  sheet.getCell('K2').value = 'Q1';
+  sheet.getCell('L2').value = 4;
+  sheet.getCell('J3').value = 'West';
+  sheet.getCell('K3').value = 'Q2';
+  sheet.getCell('L3').value = 7;
+  sheet.getCell('N1').value = { formula: '_xlfn.PIVOTBY(J2:J3,K2:K3,L2:L3,_xleta.SUM)', result: 'stale cache' };
+  sheet.getCell('S1').value = { formula: 'INDEX(_xlfn.ANCHORARRAY(N1),4,4)', result: 0 };
+  sheet.getCell('S2').value = { formula: 'DBCS("ﾊﾟﾝ")', result: 'stale cache' };
   return Buffer.from(await workbook.xlsx.writeBuffer());
 }
 
@@ -644,6 +653,8 @@ async function testBrowser(browser, url, endpoint, source, arraySource, projectB
   await waitForCell(formulaPage, 0, 7, 3, 'Dynamic arrays');
   await waitForCell(formulaPage, 1, 7, 3, 'Dynamic arrays');
   await waitForCell(formulaPage, 2, 7, 'missing', 'Dynamic arrays');
+  await waitForCell(formulaPage, 0, 18, 11, 'Dynamic arrays');
+  await waitForCell(formulaPage, 1, 18, 'パン', 'Dynamic arrays');
   await formulaPage.waitForFunction(() => document.querySelector('#document-name').value === 'Dynamic arrays');
   await testDownloadDuringOpen(formulaPage);
   await formulaPage.close();

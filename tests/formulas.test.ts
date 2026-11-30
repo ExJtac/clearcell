@@ -22,6 +22,7 @@ import { applyScenario, saveScenarioCatalog, setupChangingCells } from '../src/w
 import { resolveScenario, scenarioCatalog, scenarioPositions } from '../src/what-if/scenarios';
 import { defaultSolver, readSolverSetup, saveSolverSetup } from '../src/what-if/solver/model';
 import { watchDataTables } from '../src/what-if/live';
+import { analyzeWorkbook } from '../src/what-if/analysis';
 import { tableMarker, tableInputMarker, workbookDataTables, type DataTable } from '../src/what-if/tables';
 import { applyWorksheetWrites } from '../src/worksheet-writes';
 import { queryOutputMetadata, refreshQueryOutput } from '../src/queries/load';
@@ -66,6 +67,14 @@ it('normalizes trim references for Excel exchange and preserves similarly spelle
   expect(decodeExcelFormula(source)).toBe(decoded);
   expect(encodeExcelFormula(decoded)).toBe(`=IF(A1="A1.:.B5",_xlfn.TRIMRANGE(_xlfn._TRO_ALL('O''Brien Q1'!$B$2:$C$9)),SUM(_xlfn._TRO_TRAILING($D:$D),_xlfn._TRO_LEADING($2:$9),Table1[A1:.B5]))`);
   expect(decodeExcelFormula('=_xlfn.ISOMITTED(argument)+_xlfn._TRO_TRAILING(B:B)')).toBe('=ISOMITTED(argument)+_TRO_TRAILING(B:B)');
+});
+
+it('writes Excel aggregation tokens only in PIVOTBY reducer positions', () => {
+  const source = '=IF(A1="PIVOTBY(A,B,C,SUM)",SUM(D1),PIVOTBY({1,2},T[Data, Plan],C1,VSTACK(SUM,AVERAGE),0))';
+  const encoded = '=IF(A1="PIVOTBY(A,B,C,SUM)",SUM(D1),_xlfn.PIVOTBY({1,2},T[Data, Plan],C1,_xlfn.VSTACK(_xleta.SUM,_xleta.AVERAGE),0))';
+  expect(encodeExcelFormula(source)).toBe(encoded);
+  expect(encodeExcelFormula(encoded)).toBe(encoded);
+  expect(encodeExcelFormula('=PIVOTBY(A:A,B:B,C:C,LAMBDA(vals,SUM(vals)))')).toBe('=_xlfn.PIVOTBY(A:A,B:B,C:C,_xlfn.LAMBDA(vals,SUM(vals)))');
 });
 
 it('trims worksheet edges and distinguishes omitted LAMBDA arguments from supplied values', async () => {
@@ -154,6 +163,51 @@ it('tracks live spill ranges and preserves dynamic array formulas and results th
   await external.xlsx.load(blockedBytes);
   expect(external.worksheets[0].getCell('A3').value).toBe(99);
   expect(external.worksheets[0].getCell('B3').value).toBeNull();
+}, 10000);
+
+it('spills PIVOTBY summaries, recalculates edited values, and applies Japanese full-width conversion', async () => {
+  const api = startEngine();
+  const workbook = api.createWorkbook(blankWorkbook());
+  const sheet = workbook.getActiveSheet();
+  sheet.getRange('A1:C5').setValues([
+    ['Region', 'Quarter', 'Sales'], ['East', 'Q1', 2], ['West', 'Q2', 9], ['East', 'Q2', 3], ['East', 'Q2', 5],
+  ]);
+  sheet.getRange('E1').setFormula('=PIVOTBY(A2:A5,B2:B5,C2:C5,SUM)');
+  sheet.getRange('J1').setFormula('=PIVOTBY(A2:A5,B2:B5,C2:C5,_xleta.PERCENTOF,0,0,,0,,,2)');
+  sheet.getRange('N1').setFormula('=PIVOTBY(A2:A5,,C2:C5,HSTACK(SUM,AVERAGE))');
+  sheet.getRange('R1').setFormula('=PIVOTBY(A2:A5,B2:B5,C2:C5,LAMBDA(vals,SUM(vals)*2),0,0,,0)');
+  sheet.getRange('V1:V3').setValues([['=JIS("ABC ﾊﾟﾝ ｶﾞｰﾃﾞﾝ ①")'], ['=DBCS("ｶﾀｶﾅ")'], ['=JIS(NA())']]);
+  await expect.poll(() => sheet.getRange('E1:H4').getValues()).toEqual([
+    ['', 'Q1', 'Q2', 'Total'], ['East', 2, 8, 10], ['West', '', 9, 9], ['Total', 2, 17, 19],
+  ]);
+  expect(sheet.getRange('K2').getValue()).toBeCloseTo(2 / 19);
+  expect(sheet.getRange('N1:O4').getValues()).toEqual([['', 'SUM'], ['East', 10], ['West', 9], ['Total', 19]]);
+  expect(sheet.getRange('P1').getValue()).toBe('AVERAGE');
+  expect(sheet.getRange('P2').getValue()).toBeCloseTo(10 / 3, 10);
+  expect(sheet.getRange('P3:P4').getValues()).toEqual([[9], [4.75]]);
+  expect(sheet.getRange('R1:T3').getValues()).toEqual([['', 'Q1', 'Q2'], ['East', 4, 16], ['West', '', 18]]);
+  expect(sheet.getRange('V1:V3').getValues()).toEqual([['ＡＢＣ　パン　ガーデン　①'], ['カタカナ'], ['#N/A']]);
+  sheet.getRange('C2').setValue(12);
+  await expect.poll(() => sheet.getRange('H4').getValue()).toBe(29);
+  sheet.getRange('Y1').setFormula('=PIVOTBY(A2:B5,,C2:C5,SUM,0,-2,3)');
+  await expect.poll(() => sheet.getRange('Y1:AA6').getValues()).toEqual([
+    ['Grand Total', '', 29], ['West', '', 9], ['West', 'Q2', 9], ['East', '', 20], ['East', 'Q1', 12], ['East', 'Q2', 8],
+  ]);
+  sheet.getRange('AB1').setFormula('=INDEX(E1#,4,4)');
+  await expect.poll(() => sheet.getRange('AB1').getValue()).toBe(29);
+  const sheetId = sheet.getSheetId();
+  await expect(analyzeWorkbook(workbook.save(), {
+    kind: 'scenario-summary',
+    scenarios: [[{ cell: { sheetId, row: 1, column: 2 }, value: 22 }]],
+    results: [{ sheetId, row: 0, column: 27 }],
+  })).resolves.toMatchObject({ results: [[29], [39]] });
+  const exported = new ExcelJS.Workbook();
+  await exported.xlsx.load(await exportXlsx(exportSnapshot(workbook, univer!.__getInjector().get(FormulaDataModel))));
+  expect(exported.worksheets[0].getCell('E1').value).toMatchObject({
+    formula: '_xlfn.PIVOTBY(A2:A5,B2:B5,C2:C5,_xleta.SUM)', shareType: 'array', ref: 'E1:H4',
+  });
+  expect(exported.worksheets[0].getCell('H4').value).toBe(29);
+  expect(exported.worksheets[0].getCell('V1').value).toMatchObject({ formula: 'DBCS("ABC ﾊﾟﾝ ｶﾞｰﾃﾞﾝ ①")', result: 'ＡＢＣ　パン　ガーデン　①' });
 }, 10000);
 
 it('calculates representative Excel formulas and propagates dependent edits through the real engine', async () => {

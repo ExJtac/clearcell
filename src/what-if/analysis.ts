@@ -1,5 +1,6 @@
 import { ClearcellTablesPlugin } from '../workbook-tables';
 import { ClearcellSpillPlugin } from '../formulas/spill';
+import { ClearcellWorksheetFunctionsPlugin } from '../formulas/worksheet-functions';
 import { CellValueType, LocaleType, Univer, type IRange, type IWorkbookData } from '@univerjs/core';
 import { FUniver } from '@univerjs/core/facade';
 import { UniverDocsPlugin } from '@univerjs/docs';
@@ -43,6 +44,7 @@ export async function analyzeWorkbook(snapshot: IWorkbookData, request: Analysis
     engine.registerPlugin(UniverSheetsNumfmtPlugin);
     engine.registerPlugin(ClearcellTablesPlugin);
     engine.registerPlugin(ClearcellSpillPlugin);
+    engine.registerPlugin(ClearcellWorksheetFunctionsPlugin);
     const api = FUniver.newAPI(engine);
     const book = api.createWorkbook(structuredClone(snapshot));
     // Browser workers have no rendering lifecycle to start the calculation queue.

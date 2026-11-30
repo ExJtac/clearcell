@@ -93,6 +93,16 @@ async function testWorkbookExchange(page) {
   const lambdaFormula = '_xlfn.LAMBDA(_xlpm.x,_xlpm.y,IF(_xlfn.ISOMITTED(_xlpm.y),"missing",_xlpm.x+_xlpm.y))(1,)';
   sheet.getCell('C2').value = { formula: trimFormula, result: 0 };
   sheet.getCell('D2').value = { formula: lambdaFormula, result: 'stale cache' };
+  sheet.getCell('F2').value = 'East';
+  sheet.getCell('G2').value = 'Q1';
+  sheet.getCell('H2').value = 4;
+  sheet.getCell('F3').value = 'West';
+  sheet.getCell('G3').value = 'Q2';
+  sheet.getCell('H3').value = 7;
+  const pivotFormula = '_xlfn.PIVOTBY(F2:F3,G2:G3,H2:H3,_xleta.SUM)';
+  sheet.getCell('J2').value = { formula: pivotFormula, result: 'stale cache' };
+  sheet.getCell('O2').value = { formula: 'INDEX(_xlfn.ANCHORARRAY(J2),4,4)', result: 0 };
+  sheet.getCell('P2').value = { formula: 'DBCS("ﾊﾟﾝ")', result: 'stale cache' };
   const attach = (name, bytes) => page.locator('#file').setInputFiles({
     name, mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', buffer: Buffer.from(bytes),
   });
@@ -101,6 +111,8 @@ async function testWorkbookExchange(page) {
   await waitForSavedCell(page, 1, 1, 29, 'Packaged inventory', 'Stock');
   await waitForSavedCell(page, 1, 2, 1, 'Packaged inventory', 'Stock');
   await waitForSavedCell(page, 1, 3, 'missing', 'Packaged inventory', 'Stock');
+  await waitForSavedCell(page, 1, 14, 11, 'Packaged inventory', 'Stock');
+  await waitForSavedCell(page, 1, 15, 'パン', 'Packaged inventory', 'Stock');
 
   const exported = new ExcelJS.Workbook();
   await exported.xlsx.load(await downloadWorkbook(page, 'Packaged inventory.xlsx'));
@@ -109,6 +121,10 @@ async function testWorkbookExchange(page) {
   assert.deepEqual(exportedSheet.getCell('B2').value, { formula: 'SUM(A2,10)', result: 29 });
   assert.deepEqual(exportedSheet.getCell('C2').value, { formula: trimFormula, result: 1 });
   assert.deepEqual(exportedSheet.getCell('D2').value, { formula: lambdaFormula, result: 'missing' });
+  assert.equal(exportedSheet.getCell('J2').formula, pivotFormula);
+  assert.equal(exportedSheet.getCell('J2').value.ref, 'J2:M5');
+  assert.equal(exportedSheet.getCell('M5').value, 11);
+  assert.deepEqual(exportedSheet.getCell('P2').value, { formula: 'DBCS("ﾊﾟﾝ")', result: 'パン' });
 
   const password = 'Synthetic packaged workbook test';
   const encrypted = await downloadWorkbook(page, 'Packaged inventory.xlsx', password);
